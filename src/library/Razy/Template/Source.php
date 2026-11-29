@@ -68,12 +68,12 @@ class Source
      */
     public function __construct(string $tplPath, private Template $template, private readonly ?ModuleInfo $module = null)
     {
-        if (!\is_file($tplPath)) {
+        if (!\is_file($tplPath) || false === ($path = \realpath($tplPath))) {
             throw new TemplateException('Template file ' . $tplPath . ' is not exists.');
         }
 
-        $this->fileDirectory = \dirname(\realpath($tplPath));
-        $this->rootEntity = new Entity(($this->rootBlock = new Block($this, '_ROOT', new FileReader($tplPath))));
+        $this->fileDirectory = \dirname($path);
+        $this->rootEntity = new Entity(($this->rootBlock = new Block($this, '_ROOT', new FileReader($path))));
     }
 
     /**

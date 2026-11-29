@@ -490,7 +490,8 @@ class TemplateIncludeTest extends TestCase
 
         $this->expectException(TemplateException::class);
         $this->expectExceptionMessage("{/if} at {$part}:2 closes {@if} opened at {$page}:1 while {@each} opened at {$part}:1 is still open");
-        $this->template()->load($page);
+        $pageWithDotSegment = \dirname($page) . DIRECTORY_SEPARATOR . '.' . DIRECTORY_SEPARATOR . \basename($page);
+        $this->template()->load($pageWithDotSegment);
     }
 
     public function testAnEscapedQuoteKeepsACloserInsideTheArgument(): void
@@ -683,7 +684,7 @@ class TemplateIncludeTest extends TestCase
         $path = $this->dir . '/' . $relative;
         \file_put_contents($path, $content);
 
-        return $path;
+        return \realpath($path) ?: $path;
     }
 
     private function rmdir(string $dir): void
