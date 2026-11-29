@@ -36,11 +36,20 @@ use Razy\Exception\TemplateException;
  */
 final class FunctionTagScope
 {
-    /**
-     * One tag in a line, as Entity::FUNCTION_TAG_PATTERN reads it: a quoted argument is part of its tag,
-     * so a `{/name}` inside quotes closes nothing. An opening tag may continue on the next line.
-     */
-    private const TAG_PATTERN = '/\.(*SKIP)(*FAIL)|{(?:@(?<open>\w+)(?:(?<q>[\'"])(?:\\\.|(?!\k<q>).)*\k<q>|[^{}])*}?|\/(?<close>\w+)}|#[^}]*(?:}|$))/';
+    /** @internal Shared with the renderer so quoted arguments have the same boundaries. */
+    public const TAG_PATTERN = '~' . self::OPEN_TAG . '}|' . self::CLOSE_TAG . '|' . self::COMMENT . '}~s';
+
+    // A quoted argument consumes escapes and braces before the scanner can see another tag.
+    private const OPEN_TAG = <<<'REGEX'
+        {@(?<open>\w+)(?<args>(?:"(?:\\.|[^"\\])*+"|'(?:\\.|[^'\\])*+'|[^{}"'])*+)
+        REGEX;
+
+    private const CLOSE_TAG = '{/(?<close>\w+)}';
+
+    private const COMMENT = '{#(?<comment>[^}]*)';
+
+    // A line can end inside the argument list or a comment. Leave the incomplete token open.
+    private const LINE_PATTERN = '~' . self::OPEN_TAG . '(?:}|(?<unquotedBrace>(?=\{))|(?<pending>["\'].*|)\z)|' . self::CLOSE_TAG . '|' . self::COMMENT . '(?:}|\z)~s';
 
     /** Function tags that print at most one branch of their body, unchanged: a block may sit inside them */
     private const BRANCH_TAGS = ['if'];
@@ -50,6 +59,9 @@ final class FunctionTagScope
 
     /** True while a {#comment} tag continues onto the next line */
     private bool $inTagComment = false;
+
+    /** @var array{tag: string, text: string, where: string, quoted: bool}|null */
+    private ?array $pending = null;
 
     /**
      * @param Source $source Plugin lookup
@@ -65,7 +77,7 @@ final class FunctionTagScope
      */
     public function isOpen(): bool
     {
-        return [] !== $this->open;
+        return [] !== $this->open || null !== $this->pending;
     }
 
     /**
@@ -90,6 +102,9 @@ final class FunctionTagScope
     public function admit(string $kind, string $name, string $where): void
     {
         $tag = \sprintf("'%s BLOCK: %s'", $kind, $name);
+        if (null !== $this->pending) {
+            throw new TemplateException(\sprintf('%s at %s interrupts {@%s} started at %s. Finish the function tag before the block directive.', $tag, $where, $this->pending['tag'], $this->pending['where']));
+        }
         [$fn, $at] = \end($this->open);
         if ('END' === $kind) {
             throw new TemplateException(\sprintf('%s at %s is inside {@%s} opened at %s. Close {/%s} before the block ends.', $tag, $where, $fn, $at, $fn));
@@ -115,12 +130,15 @@ final class FunctionTagScope
     }
 
     /**
-     * At the end of the block: a function tag that wraps an include or a block must be closed.
+     * At the end of the block, check unfinished quoted arguments and unclosed tags around structural directives.
      *
      * @throws TemplateException
      */
     public function assertClosed(): void
     {
+        if ($this->pending['quoted'] ?? false) {
+            throw new TemplateException(\sprintf('Unterminated quoted argument in {@%s} started at %s.', $this->pending['tag'], $this->pending['where']));
+        }
         foreach ($this->open as [$fn, $at, $held]) {
             if (null !== $held) {
                 throw new TemplateException(\sprintf('{@%s} opened at %s is never closed, and it wraps %s. Close it with {/%s}.', $fn, $at, $held, $fn));
@@ -134,7 +152,7 @@ final class FunctionTagScope
      * Only tags whose plugin encloses content count ({@if}, {@push}, {@repeat}, …).
      * Unknown tags print as text at render time, so they are ignored here too.
      *
-     * @throws TemplateException When the line closes or splits a tag opened outside this block
+     * @throws TemplateException For a crossing closer, malformed arguments, or a tag from outside this block
      */
     public function track(string $line, string $where): void
     {
@@ -147,36 +165,54 @@ final class FunctionTagScope
             $this->inTagComment = false;
             $line = \substr($line, $end + 1);
         }
+        $pending = $this->pending;
+        $this->pending = null;
+        $line = ($pending['text'] ?? '') . $line;
         if (!\str_contains($line, '{@') && !\str_contains($line, '{/') && !\str_contains($line, '{#')) {
             return;
         }
-        if (!\preg_match_all(self::TAG_PATTERN, $line, $tags, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL)) {
+        if (!\preg_match_all(self::LINE_PATTERN, $line, $tags, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL | PREG_OFFSET_CAPTURE)) {
             return;
         }
-        foreach ($tags as $tag) {
-            if (\str_starts_with($tag[0], '{#')) {
-                $this->inTagComment = !\str_ends_with($tag[0], '}');
+        foreach ($tags as $match) {
+            [$tag, $offset] = $match[0];
+            if (null !== $match['comment'][0]) {
+                $this->inTagComment = !\str_ends_with($tag, '}');
                 continue;
             }
-            if (null !== $tag['close']) {
-                $this->close($tag['close'], $where);
+            $tagWhere = 0 === $offset ? ($pending['where'] ?? $where) : $where;
+            $open = $match['open'][0];
+            if (null !== $match['pending'][0]) {
+                $quote = $match['pending'][0][0] ?? '';
+                // An LF already consumed any preceding escape. Keep only the opener and quote
+                // to avoid rescanning earlier argument text on every continuation line.
+                $prefix = \str_ends_with($tag, "\n") ? '{@' . $open . ' ' . $quote : $tag;
+                $this->pending = ['tag' => $open, 'text' => $prefix, 'where' => $tagWhere, 'quoted' => '' !== $quote];
                 continue;
             }
-            if ('else' === $tag['open'] && !$this->has('if')) {
-                $this->assertNotOuter('if', '{@else}', 'belongs to', $where);
+            if (null !== $match['close'][0]) {
+                $this->close($match['close'][0], $tagWhere);
+                continue;
             }
-            $plugin = $this->source->loadPlugin('function', $tag['open']);
+            $plugin = $this->source->loadPlugin('function', $open);
+            if (null !== $match['unquotedBrace'][0]) {
+                if ($plugin || 'else' === $open) {
+                    throw new TemplateException(\sprintf("Unexpected '{' in {@%s} opened at %s, at %s. Quote arguments that contain braces.", $open, $tagWhere, $where));
+                }
+
+                continue;
+            }
+            if ('else' === $open && !$this->has('if')) {
+                $this->assertNotOuter('if', '{@else}', 'belongs to', $tagWhere);
+            }
             if ($plugin && $plugin->isEncloseContent()) {
-                $this->open[] = [$tag['open'], $where, null];
+                $this->open[] = [$open, $tagWhere, null];
             }
         }
     }
 
     /**
-     * A closing tag closes the innermost open tag when the names match. As at render time
-     * (Entity::parseFunctionTag()), one that crosses a still-open inner tag closes nothing;
-     * when the tags it crosses wrap an include or a block, that is a parse error. One that
-     * matches only a tag opened outside this block would cut the block in two.
+     * A closer must match the innermost open tag. A closer with no matching opener leaves the stack alone.
      *
      * @throws TemplateException
      */
@@ -188,29 +224,14 @@ final class FunctionTagScope
 
             return;
         }
-        for ($i = $top - 1; $i >= 0; --$i) {
-            if ($this->open[$i][0] === $name) {
-                $this->assertNotCrossing($i, $where);
-
-                return;
+        $frames = $this->frames();
+        $inner = \array_pop($frames);
+        foreach (\array_reverse($frames) as [$fn, $at]) {
+            if ($fn === $name) {
+                throw new TemplateException(\sprintf('{/%s} at %s closes {@%s} opened at %s while {@%s} opened at %s is still open. Close {/%s} first.', $name, $where, $name, $at, $inner[0], $inner[1], $inner[0]));
             }
         }
         $this->assertNotOuter($name, '{/' . $name . '}', 'closes', $where);
-    }
-
-    /**
-     * @throws TemplateException When the frames from $i up wrap an include or a block
-     */
-    private function assertNotCrossing(int $i, string $where): void
-    {
-        foreach (\array_slice($this->open, $i) as [, , $held]) {
-            if (null !== $held) {
-                [$fn, $at] = $this->open[$i];
-                [$inner, $innerAt] = \end($this->open);
-
-                throw new TemplateException(\sprintf('{/%s} at %s closes {@%s} opened at %s while {@%s} opened at %s is still open, and they wrap %s. Close {/%s} first.', $fn, $where, $fn, $at, $inner, $innerAt, $held, $inner));
-            }
-        }
     }
 
     private function has(string $name): bool

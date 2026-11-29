@@ -42,12 +42,6 @@ class Entity
 {
     use ParameterBagTrait;
 
-    /**
-     * Function tags `{@name}`, closers `{/name}`, and comments `{#...}`.
-     * A leading `.` is skipped, matching the historical tag scanner.
-     */
-    private const FUNCTION_TAG_PATTERN = '/\.(*SKIP)(*FAIL)|{(?:@(\w+)((?:(?:\.|(?<q>[\'"])(?:\.(*SKIP)|(?!\k<q>).)*\k<q>)(*SKIP)|[^{}])*)|\/(\w+)|#[^}]*?)}/s';
-
     /** @var array<string, array<string, mixed>> Cached parsed parameter values keyed by name and path */
     private array $caches = [];
 
@@ -553,12 +547,12 @@ class Entity
         $rest = $content;
         $true = '';
         $stack = [];
-        while (\preg_match(self::FUNCTION_TAG_PATTERN, $rest, $matches, PREG_OFFSET_CAPTURE)) {
+        while (\preg_match(FunctionTagScope::TAG_PATTERN, $rest, $matches, PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL)) {
             $tag = $matches[0][0];
             $pos = (int) $matches[0][1];
-            $isClosing = isset($matches[4][0]);
-            $isComment = \str_starts_with($tag, '{#');
-            $name = $matches[4][0] ?? $matches[1][0] ?? '';
+            $isClosing = isset($matches['close'][0]);
+            $isComment = isset($matches['comment'][0]);
+            $name = $matches['close'][0] ?? $matches['open'][0] ?? '';
 
             $true .= \substr($rest, 0, $pos);
             $rest = \substr($rest, $pos + \strlen($tag));
@@ -738,43 +732,40 @@ class Entity
      *
      * @param string $content A clip of block content
      * @param TFunction|TFunctionCustom|null $enclosure
+     * @param bool|null $closed Whether a matching closer was found in enclosure mode
      *
      * @return string The block content which has replaced the function tag
      *
      * @throws Error
      * @throws Throwable
      */
-    private function parseFunctionTag(string &$content, TFunction|TFunctionCustom|null $enclosure = null): string
+    private function parseFunctionTag(string &$content, TFunction|TFunctionCustom|null $enclosure = null, ?bool &$closed = null): string
     {
-        // Stack to track nested enclosure function tags during parsing
         $stacking = [];
         $result = '';
-        // Match function tags {@name...}, closing tags {/name}, and comment tags {#...}
-        while (\preg_match(self::FUNCTION_TAG_PATTERN, $content, $matches, PREG_OFFSET_CAPTURE)) {
+        while (\preg_match(FunctionTagScope::TAG_PATTERN, $content, $matches, PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL)) {
             $offset = (int) $matches[0][1];
 
-            $isClosingTag = isset($matches[4][0]);
-            $isCommentTag = \str_starts_with($matches[0][0], '{#');
-            $functionName = $matches[4][0] ?? $matches[1][0] ?? '';
+            $isClosingTag = isset($matches['close'][0]);
+            $isCommentTag = isset($matches['comment'][0]);
+            $functionName = $matches['close'][0] ?? $matches['open'][0] ?? '';
 
             // Append the content before the matched tag into result; outside an enclosure the
             // blocks of a kept {@if} branch (1148) print here, in template order
             $result .= null === $enclosure ? $this->block->fillSlots(\substr($content, 0, $offset), fn (string $name): string => $this->hold($this->processEntity($name))) : \substr($content, 0, $offset);
 
-            // Crop the content after the matched element
             $content = \substr($content, $offset + \strlen($matches[0][0]));
 
-            // Handle inline comment blocks {#...} - skip entire block
             if ($isCommentTag) {
                 continue;
             }
 
             if (null !== $enclosure) {
                 // Enclosure mode: collect content until matching closing tag is found
-                if ($isClosingTag) {
-                    if (empty($stacking) && $enclosure->getName() === $functionName) {
-                        return $result;
-                    }
+                if ($isClosingTag && [] === $stacking && $enclosure->getName() === $functionName) {
+                    $closed = true;
+
+                    return $result;
                 }
 
                 $result .= $matches[0][0];
@@ -792,18 +783,20 @@ class Entity
 
                 if ($plugin) {
                     if ($plugin->isEncloseContent()) {
-                        $wrapped = '';
-
-                        if (\str_contains($content, '{/' . $matches[1][0] . '}')) {
-                            $wrapped = $this->parseFunctionTag($content, $plugin);
-                            $wrapped = $plugin->parse($this, $matches[2][0] ?? '', $wrapped);
+                        $output = '';
+                        if (\str_contains($content, '{/' . ($matches['open'][0] ?? '') . '}')) {
+                            $remaining = $content;
+                            $closed = false;
+                            $body = $this->parseFunctionTag($remaining, $plugin, $closed);
+                            if ($closed) {
+                                $content = $remaining;
+                                $output = (string) $plugin->parse($this, $matches['args'][0] ?? '', $body);
+                            }
                         }
-
-                        $result .= $plugin->returnsTemplate() ? $this->templateSource((string) $wrapped) : $this->hold((string) $wrapped);
                     } else {
-                        $output = (string) $plugin->parse($this, $matches[2][0] ?? '');
-                        $result .= $plugin->returnsTemplate() ? $this->templateSource($output) : $this->hold($output);
+                        $output = (string) $plugin->parse($this, $matches['args'][0] ?? '');
                     }
+                    $result .= $plugin->returnsTemplate() ? $this->templateSource($output) : $this->hold($output);
                 } else {
                     $result .= $matches[0][0];
                 }

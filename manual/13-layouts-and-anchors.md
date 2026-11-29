@@ -140,7 +140,7 @@ names the line of the block comment and the line of the open tag:
 | `END BLOCK` while a tag opened in that block is open | close the tag first |
 | An open tag around an include or a block that is never closed | close it |
 | One block name in both branches of an `{@if}` (a `START` twice, or `USE` / `RECURSION` naming two different blocks) | one name per parent; the same `RECURSION` in both branches is fine |
-| A closer that crosses an open tag, such as `{/if}` while an inner `{@each}` is open, when they wrap an include or a block | close the inner tag first (around plain text it closes nothing, as at render time) |
+| A closer that crosses an open tag, such as `{/if}` while an inner `{@each}` is open | close tags innermost-first. This applies around plain text too |
 | A `START BLOCK` with no `END BLOCK` before the end of the file | add it (before, PHP failed with an `Error`) |
 
 ```
@@ -149,7 +149,7 @@ names the line of the block comment and the line of the open tag:
 
 Only tags whose plugin encloses content count (`{@if}`, `{@push}`, `{@repeat}`, …). An unknown
 `{@tag}` prints as text, as before. A `{/name}` inside a quoted argument (`{@def "x" "{/if}"}`) is part
-of its tag and closes nothing, as at render time.
+of its argument, including after an escaped quote or on a subsequent line. Finish the function tag\nbefore a block or INCLUDE directive.
 
 ## 6. API
 
