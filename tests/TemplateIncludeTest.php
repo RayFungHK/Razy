@@ -14,8 +14,12 @@ use PHPUnit\Framework\TestCase;
 use Razy\Exception\ConfigurationException;
 use Razy\Exception\TemplateException;
 use Razy\Template;
+use Razy\Template\Block;
+use Razy\Template\BranchSlots;
+use Razy\Template\Entity;
 use Razy\Template\IncludeResolver;
 use Razy\Template\Source;
+use ReflectionProperty;
 
 #[CoversClass(IncludeResolver::class)]
 #[CoversClass(Source::class)]
@@ -297,12 +301,23 @@ class TemplateIncludeTest extends TestCase
 
     public function testAValueCannotForgeABlockSlot(): void
     {
-        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n<i>row</i>\n<!-- END BLOCK: row -->\n{\$v}\n{/if}\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n<i>row</i>\n<!-- END BLOCK: row -->\n[{\$v}]\n{/if}\n");
         $source = $this->template()->load($page);
-        $source->getRoot()->assign(['x' => true, 'v' => "\x1Brz-block:0000000000000000:row\x1B"]);
+        // the real marker of this parse: a value carrying it is substituted after the slots are filled
+        $marker = $this->slotPrefix($source) . "row\x1B";
+        $source->getRoot()->assign(['x' => true, 'v' => $marker]);
         $source->getRoot()->newBlock('row');
 
-        $this->assertSame(1, \substr_count($source->output(), '<i>row</i>'));
+        $this->assertSame("\n<i>row</i>\n[{$marker}]\n\n", $source->output());
+    }
+
+    public function testTheSlotTokenIsRandomPerParse(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n<!-- END BLOCK: row -->\n{/if}\n");
+
+        $a = $this->slotPrefix($this->template()->load($page));
+        $this->assertMatchesRegularExpression('/^\x1Brz-block:[0-9a-f]{16}:$/', $a);
+        $this->assertNotSame($a, $this->slotPrefix($this->template()->load($page)));
     }
 
     public function testABlockInsideAnEachIsStillAParseErrorNamingBothLines(): void
@@ -395,6 +410,14 @@ class TemplateIncludeTest extends TestCase
         $source->getRoot()->assign($vars);
 
         return $source->output();
+    }
+
+    private function slotPrefix(Source $source): string
+    {
+        $block = (new ReflectionProperty(Entity::class, 'block'))->getValue($source->getRoot());
+        $slots = (new ReflectionProperty(Block::class, 'slots'))->getValue($block);
+
+        return (new ReflectionProperty(BranchSlots::class, 'prefix'))->getValue($slots);
     }
 
     private function resolver(): IncludeResolver
