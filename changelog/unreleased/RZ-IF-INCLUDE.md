@@ -19,11 +19,23 @@
 - `END BLOCK` while a tag opened inside that block is still open.
 - An enclosing tag that wraps an include or a block and is never closed (an unclosed tag around plain
   text drops it, as before).
-- The same block name twice in one parent, also in the two branches of one `{@if}` (as before).
+- The same block name twice in one parent, also in the two branches of one `{@if}` (as before), and a
+  `USE` / `RECURSION` in a branch that names a different block than one already under that name (the
+  same `RECURSION` in both branches is fine).
+- A closer that crosses a still-open inner tag (`{/if}` while `{@each}` is open) when they wrap an
+  include or a block. Around plain text it closes nothing, as at render time.
+- A `START BLOCK` with no `END BLOCK` before the end of the input (before, PHP failed with
+  `Error: Call to a member function valid() on null`).
 
 ## Notes
 - An include is resolved while the file is parsed, also inside a branch that will not be taken: a path
-  that does not resolve throws as before (RZ-11).
-- Templates that parsed before this change render byte for byte the same.
+  that does not resolve throws in strict mode (the default) and is skipped with `E_USER_DEPRECATED`
+  when `strict_include` is false, as before (RZ-11).
+- Blocks in a kept branch print in template order with the text around them, so their `{@push}`es
+  register in template order (for one `key`, the first in template order wins).
+- The parse-time check now reads tags as the renderer does: a `{/name}` inside a quoted argument
+  closes nothing, and a closer that crosses an open inner tag does not close it. A template where the
+  old check was misled by either now gets the meaning above.
+- Other templates that parsed before this change render byte for byte the same.
 
 Manual: `manual/13-layouts-and-anchors.md` §5, `manual/05-templates.md`.

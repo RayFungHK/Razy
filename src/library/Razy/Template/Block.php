@@ -96,6 +96,8 @@ class Block
         // block's text. While one is open, an INCLUDE joins the enclosed text and a
         // block becomes a marker in it (BranchSlots); what cannot work there throws.
         $scope = new FunctionTagScope($source, $blockName, $outer);
+        // A child block must meet its END tag; reaching the end of the input is only valid for the root
+        $openedAt = $parent ? $reader->where() : null;
 
         while (($line = $reader->fetch()) !== null) {
             // RZ-22: the body of a multi-line comment is dropped up to (and including) the
@@ -149,8 +151,7 @@ class Block
                                 throw new TemplateException('No parent block ' . $matches[3] . ' is found to declare as a recursion block.');
                             }
 
-                            $this->blocks[$matches[3]] = $parent;
-                            $this->place($matches[3], $concat, $nested);
+                            $this->place($matches[3], $concat, $nested, $parent, $line, $reader->where());
                         } elseif (\str_starts_with($matches[1], 'USE ')) {
                             // USE directive: reuse a named block from a parent block's scope
                             $found = false;
@@ -162,8 +163,7 @@ class Block
                                 }
                                 if ($parent->hasBlock($matches[2])) {
                                     $found = true;
-                                    $this->blocks[$matches[3]] = $parent->getBlock($matches[2]);
-                                    $this->place($matches[3], $concat, $nested);
+                                    $this->place($matches[3], $concat, $nested, $parent->getBlock($matches[2]), $line, $reader->where());
 
                                     break;
                                 }
@@ -176,6 +176,7 @@ class Block
                         } elseif ('END' === $matches[1]) {
                             // END tag must match current block name to close parsing
                             if ($blockName === $matches[3]) {
+                                $openedAt = null;
                                 break;
                             }
 
@@ -192,6 +193,9 @@ class Block
 
             $concat .= $line;
             $scope->track($line, $reader->where());
+        }
+        if (null !== $openedAt) {
+            throw new TemplateException(\sprintf("'%s BLOCK: %s' at %s has no 'END BLOCK: %s'.", $type, $blockName, $openedAt, $blockName));
         }
         $scope->assertClosed();
 
@@ -492,9 +496,19 @@ class Block
 
     /**
      * Put a child block in the structure, or (inside a function tag) its marker in the enclosed text.
+     * A USE or RECURSION reference ($target) may repeat a name only for the same block when either
+     * place is in a branch: one marker per name, so a second block would replace the first.
+     *
+     * @throws TemplateException
      */
-    private function place(string $name, string &$concat, bool $nested): void
+    private function place(string $name, string &$concat, bool $nested, ?self $target = null, string $tag = '', string $where = ''): void
     {
+        if ($target) {
+            if (isset($this->blocks[$name]) && $this->blocks[$name] !== $target && ($nested || $this->slots->has($name))) {
+                throw new TemplateException(\sprintf("'%s' at %s names a different block than the '%s' already in %s. Give each its own name.", \trim(\substr(\trim($tag), 5, -4)), $where, $name, $this->path));
+            }
+            $this->blocks[$name] = $target;
+        }
         if ($nested) {
             $concat .= $this->slots->mark($name);
         } else {

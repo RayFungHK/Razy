@@ -57,6 +57,14 @@ final class BranchSlots
     }
 
     /**
+     * Whether block $name already has a marker.
+     */
+    public function has(string $name): bool
+    {
+        return \in_array($name, $this->markers, true);
+    }
+
+    /**
      * Replace the markers left in $content with $render(block name).
      *
      * @param Closure(string): string $render

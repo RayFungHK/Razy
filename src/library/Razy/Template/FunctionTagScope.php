@@ -36,6 +36,12 @@ use Razy\Exception\TemplateException;
  */
 final class FunctionTagScope
 {
+    /**
+     * One tag in a line, as Entity::FUNCTION_TAG_PATTERN reads it: a quoted argument is part of its tag,
+     * so a `{/name}` inside quotes closes nothing. An opening tag may continue on the next line.
+     */
+    private const TAG_PATTERN = '/\.(*SKIP)(*FAIL)|{(?:@(?<open>\w+)(?:(?<q>[\'"])(?:\\\\.|(?!\k<q>).)*\k<q>|[^{}])*}?|\/(?<close>\w+)}|#[^}]*(?:}|$))/';
+
     /** Function tags that print at most one branch of their body, unchanged: a block may sit inside them */
     private const BRANCH_TAGS = ['if'];
 
@@ -144,7 +150,7 @@ final class FunctionTagScope
         if (!\str_contains($line, '{@') && !\str_contains($line, '{/') && !\str_contains($line, '{#')) {
             return;
         }
-        if (!\preg_match_all('/\.(*SKIP)(*FAIL)|{(?:@(\w+)|\/(\w+)}|#[^}]*(?:}|$))/', $line, $tags, PREG_SET_ORDER)) {
+        if (!\preg_match_all(self::TAG_PATTERN, $line, $tags, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL)) {
             return;
         }
         foreach ($tags as $tag) {
@@ -152,34 +158,59 @@ final class FunctionTagScope
                 $this->inTagComment = !\str_ends_with($tag[0], '}');
                 continue;
             }
-            if (isset($tag[2]) && '' !== $tag[2]) {
-                $this->close($tag[2], $where);
+            if (null !== $tag['close']) {
+                $this->close($tag['close'], $where);
                 continue;
             }
-            if ('else' === $tag[1] && !$this->has('if')) {
+            if ('else' === $tag['open'] && !$this->has('if')) {
                 $this->assertNotOuter('if', '{@else}', 'belongs to', $where);
             }
-            $plugin = $this->source->loadPlugin('function', $tag[1]);
+            $plugin = $this->source->loadPlugin('function', $tag['open']);
             if ($plugin && $plugin->isEncloseContent()) {
-                $this->open[] = [$tag[1], $where, null];
+                $this->open[] = [$tag['open'], $where, null];
             }
         }
     }
 
     /**
-     * A closing tag pops the innermost matching open tag; one that matches only a tag
-     * opened outside this block would cut the block in two.
+     * A closing tag closes the innermost open tag when the names match. As at render time
+     * (Entity::parseFunctionTag()), one that crosses a still-open inner tag closes nothing;
+     * when the tags it crosses wrap an include or a block, that is a parse error. One that
+     * matches only a tag opened outside this block would cut the block in two.
+     *
+     * @throws TemplateException
      */
     private function close(string $name, string $where): void
     {
-        for ($i = \count($this->open) - 1; $i >= 0; --$i) {
+        $top = \count($this->open) - 1;
+        if ($top >= 0 && $this->open[$top][0] === $name) {
+            \array_pop($this->open);
+
+            return;
+        }
+        for ($i = $top - 1; $i >= 0; --$i) {
             if ($this->open[$i][0] === $name) {
-                \array_splice($this->open, $i);
+                $this->assertNotCrossing($i, $where);
 
                 return;
             }
         }
         $this->assertNotOuter($name, '{/' . $name . '}', 'closes', $where);
+    }
+
+    /**
+     * @throws TemplateException When the frames from $i up wrap an include or a block
+     */
+    private function assertNotCrossing(int $i, string $where): void
+    {
+        foreach (\array_slice($this->open, $i) as [, , $held]) {
+            if (null !== $held) {
+                [$fn, $at] = $this->open[$i];
+                [$inner, $innerAt] = \end($this->open);
+
+                throw new TemplateException(\sprintf('{/%s} at %s closes {@%s} opened at %s while {@%s} opened at %s is still open, and they wrap %s. Close {/%s} first.', $fn, $where, $fn, $at, $inner, $innerAt, $held, $inner));
+            }
+        }
     }
 
     private function has(string $name): bool

@@ -110,11 +110,14 @@ resolved while the file is **parsed**, before any `{@if}` runs. Inside an open f
 
 - **An include** joins the enclosed text, as if its lines were written in place. Inside `{@if}` it
   renders only when the branch is taken (also in `{@else}` and nested `{@if}`s); inside `{@each}` it
-  repeats per item. It is still resolved at parse time, so a missing file throws even in a branch that
-  is not taken.
+  repeats per item. It is still resolved at parse time, also in a branch that is not taken: a missing
+  file throws there in strict mode (the default); with dist.php `'templates' => ['strict_include' =>
+  false]` it is skipped with an `E_USER_DEPRECATED` notice, as for any include (RZ-11).
 - **A block** may sit inside `{@if}`, directly or in an included file. It is parsed as usual
   (`newBlock()` works whatever the condition) and its entities print where it stands only when that
-  branch is taken.
+  branch is taken. They print in template order with the text around them, so a `{@push}` in the block
+  registers after the pushes written before it and before the ones written after it (for one `key`, the
+  first push in template order wins).
 
 Before RZ-26 the include always printed and the `{/if}` was dropped; RZ-27 made every such line a
 parse error; 1148 gives them the meaning above. What cannot work stays a `TemplateException` that
@@ -126,14 +129,17 @@ names the line of the block comment and the line of the open tag:
 | A block whose text has the `{/if}` or `{@else}` of an `{@if}` opened outside it | a block must open and close in one branch |
 | `END BLOCK` while a tag opened in that block is open | close the tag first |
 | An open tag around an include or a block that is never closed | close it |
-| One block name in both branches of an `{@if}` | one name per parent, as everywhere |
+| One block name in both branches of an `{@if}` (a `START` twice, or `USE` / `RECURSION` naming two different blocks) | one name per parent; the same `RECURSION` in both branches is fine |
+| A closer that crosses an open tag, such as `{/if}` while an inner `{@each}` is open, when they wrap an include or a block | close the inner tag first (around plain text it closes nothing, as at render time) |
+| A `START BLOCK` with no `END BLOCK` before the end of the file | add it (before, PHP failed with an `Error`) |
 
 ```
 'START BLOCK: row' at …/page.tpl:3 is inside {@each} opened at …/page.tpl:2. Only {@if} can wrap a block: …
 ```
 
 Only tags whose plugin encloses content count (`{@if}`, `{@push}`, `{@repeat}`, …). An unknown
-`{@tag}` prints as text, as before.
+`{@tag}` prints as text, as before. A `{/name}` inside a quoted argument (`{@def "x" "{/if}"}`) is part
+of its tag and closes nothing, as at render time.
 
 ## 6. API
 

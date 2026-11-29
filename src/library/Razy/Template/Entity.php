@@ -445,7 +445,7 @@ class Entity
         }
 
         try {
-            $content = $this->block->fillSlots($this->parseFunctionTag($content), fn (string $name): string => $this->hold($this->processEntity($name)));
+            $content = $this->parseFunctionTag($content);
 
             return $this->splice($this->substitute($content));
         } finally {
@@ -757,8 +757,9 @@ class Entity
             $isCommentTag = \str_starts_with($matches[0][0], '{#');
             $functionName = $matches[4][0] ?? $matches[1][0] ?? '';
 
-            // Append the content before the matched tag into result
-            $result .= \substr($content, 0, $offset);
+            // Append the content before the matched tag into result; outside an enclosure the
+            // blocks of a kept {@if} branch (1148) print here, in template order
+            $result .= null === $enclosure ? $this->block->fillSlots(\substr($content, 0, $offset), fn (string $name): string => $this->hold($this->processEntity($name))) : \substr($content, 0, $offset);
 
             // Crop the content after the matched element
             $content = \substr($content, $offset + \strlen($matches[0][0]));
@@ -809,9 +810,7 @@ class Entity
             }
         }
 
-        $result .= $content;
-
-        return $result;
+        return $result . (null === $enclosure ? $this->block->fillSlots($content, fn (string $name): string => $this->hold($this->processEntity($name))) : $content);
     }
 
     /**
