@@ -381,6 +381,22 @@ class TemplateIncludeTest extends TestCase
         $this->template()->load($page);
     }
 
+    public function testACloserInsideABlockNamesTheNearestOuterIf(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@if $x}
+            {@if $y}
+            <!-- START BLOCK: row -->
+            {/if}
+            <!-- END BLOCK: row -->
+            {/if}
+            TPL);
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("{/if} at {$page}:4 closes {@if} opened at {$page}:2, outside block 'row'. A block inside {@if} must open and close in one branch.");
+        $this->template()->load($page);
+    }
+
     public function testABlockThatClosesTheOuterIfIsAParseError(): void
     {
         $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n<i></i>\n{/if}\n<!-- END BLOCK: row -->\n");

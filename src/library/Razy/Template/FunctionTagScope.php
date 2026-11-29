@@ -216,16 +216,18 @@ final class FunctionTagScope
     private function close(string $name, string $where): void
     {
         $top = \count($this->open) - 1;
-        if ($top >= 0 && $this->open[$top][0] === $name) {
-            \array_pop($this->open);
+        if ($top >= 0) {
+            if ($this->open[$top][0] === $name) {
+                \array_pop($this->open);
 
-            return;
-        }
-        $frames = $this->frames();
-        $inner = \array_pop($frames);
-        foreach (\array_reverse($frames) as [$fn, $at]) {
-            if ($fn === $name) {
-                throw new TemplateException(\sprintf('{/%s} at %s closes {@%s} opened at %s while {@%s} opened at %s is still open. Close the inner {/%s} from %s first.', $name, $where, $name, $at, $inner[0], $inner[1], $inner[0], $inner[1]));
+                return;
+            }
+            $frames = $this->frames();
+            $inner = \array_pop($frames);
+            foreach (\array_reverse($frames) as [$fn, $at]) {
+                if ($fn === $name) {
+                    throw new TemplateException(\sprintf('{/%s} at %s closes {@%s} opened at %s while {@%s} opened at %s is still open. Close the inner {/%s} from %s first.', $name, $where, $name, $at, $inner[0], $inner[1], $inner[0], $inner[1]));
+                }
             }
         }
         $this->assertNotOuter($name, '{/' . $name . '}', 'closes', $where);
