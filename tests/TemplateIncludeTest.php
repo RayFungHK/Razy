@@ -30,6 +30,7 @@ class TemplateIncludeTest extends TestCase
         \mkdir($this->dir . '/dist/layout/part', 0o755, true);
         \mkdir($this->dir . '/dist/mod_a/view/include', 0o755, true);
         \mkdir($this->dir . '/dist/mod_b/view', 0o755, true);
+        Template::addPluginFolder(SYSTEM_ROOT . '/src/plugins/Template');
     }
 
     protected function tearDown(): void
@@ -207,6 +208,60 @@ class TemplateIncludeTest extends TestCase
     {
         $this->expectException(ConfigurationException::class);
         IncludeResolver::fromConfig(['templates' => $templates], 'd', '/srv/sites/d');
+    }
+
+    // ── RZ-26: structural comments inside a function tag ────────────────
+
+    public function testAnIncludeInsideAnIfIsAParseErrorNamingBothLines(): void
+    {
+        $this->put('dist/mod_a/view/part.tpl', "<b>part</b>\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "<p>\n{@if \$show}\n<!-- INCLUDE BLOCK: part.tpl -->\n{/if}\n</p>\n");
+
+        try {
+            $this->template()->load($page);
+            $this->fail('expected a TemplateException');
+        } catch (TemplateException $e) {
+            $this->assertStringContainsString("'INCLUDE BLOCK: part.tpl' at {$page}:3 is inside {@if} opened at {$page}:2", $e->getMessage());
+        }
+    }
+
+    public function testABlockInsideAnIfIsAParseError(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n<i></i>\n<!-- END BLOCK: row -->\n{/if}\n");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("'START BLOCK: row'");
+        $this->template()->load($page);
+    }
+
+    public function testACommentMentioningAClosingTagDoesNotHideTheError(): void
+    {
+        $this->put('dist/mod_a/view/part.tpl', "<b>part</b>\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n{# old: {/if} }\n<!-- INCLUDE BLOCK: part.tpl -->\n{/if}\n");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage('is inside {@if}');
+        $this->template()->load($page);
+    }
+
+    public function testACommentedOutIfDoesNotMakeALaterIncludeAnError(): void
+    {
+        $this->put('dist/mod_a/view/part.tpl', "<b>part</b>\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "{# {@if \$x} was here\nand continued }\n<!-- INCLUDE BLOCK: part.tpl -->\n");
+
+        // the engine ends a {#comment} at the first '}' (here: the one of "{@if $x}"); no parse error
+        $this->assertStringContainsString('<b>part</b>', $this->template()->load($page)->output());
+    }
+
+    public function testAClosedIfBeforeAnIncludeIsFine(): void
+    {
+        $this->put('dist/mod_a/view/part.tpl', "<b>part</b>\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}x{/if}\n{@unknown}\n<!-- INCLUDE BLOCK: part.tpl -->\n");
+
+        $source = $this->template()->load($page);
+        $source->assign('x', true);
+
+        $this->assertSame("x\n{@unknown}\n<b>part</b>\n", $source->output());
     }
 
     private function resolver(): IncludeResolver
