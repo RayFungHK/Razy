@@ -20,7 +20,7 @@ namespace Razy\Template\Plugin;
 
 use Razy\Controller;
 use Razy\Template\Entity;
-use Razy\Template\FunctionTagScope;
+use Razy\Template\FunctionTagTokenizer;
 use Throwable;
 
 /**
@@ -98,14 +98,14 @@ class TFunction
             $parameters = $this->allowedParameters;
         } else {
             $syntax = ' ' . $syntax;
-            if (\preg_match('/^\s((?::\w+)*)((?:\s+\w+=(?:(?<value>\$\w+(?:\.(?:\w+|(?<rq>(?<q>[\'"])' . FunctionTagScope::QUOTED_BODY . '\k<q>)))*|-?\d+(?:\.\d+)?|(?P>rq))|true|false))+)|((?:\s+(?P>value))+)$/', $syntax, $matches)) {
+            if (\preg_match('/^\s((?::\w+)*)((?:\s+\w+=(?:(?<value>\$\w+(?:\.(?:\w+|(?<rq>(?<q>[\'"])' . FunctionTagTokenizer::QUOTED_BODY . '\k<q>)))*|-?\d+(?:\.\d+)?|(?P>rq))|true|false))+)|((?:\s+(?P>value))+)$/', $syntax, $matches)) {
                 $parameters = $this->allowedParameters;
                 $arguments = \explode(':', \ltrim(\trim($matches[1]), ':'));
                 // Group 2 is the named `key=value` list. A positional call
                 // matches group 6 instead, and group 2 is empty, so `{@each $items}`
                 // never bound `source` (RZ-31).
                 $syntax = \trim(($matches[6] ?? '') !== '' ? $matches[6] : ($matches[2] ?? ''));
-                $clips = \preg_split('/(?:(?<q>[\'"])' . FunctionTagScope::QUOTED_BODY . '\k<q>|\.)(*SKIP)(*FAIL)|\s+/', $syntax);
+                $clips = \preg_split('/(?:(?<q>[\'"])' . FunctionTagTokenizer::QUOTED_BODY . '\k<q>|\.)(*SKIP)(*FAIL)|\s+/', $syntax);
 
                 if (isset($matches[6])) {
                     // Positional parameters: assign values in order to allowedParameters
@@ -122,7 +122,7 @@ class TFunction
                 } else {
                     // Named parameters: parse key=value pairs
                     foreach ($clips as $param) {
-                        [$parameter, $value] = \explode('=', $param);
+                        [$parameter, $value] = \explode('=', $param, 2);
                         if ($this->extendedParameter || \array_key_exists($parameter, $this->allowedParameters)) {
                             $parameters[$parameter] = $entity->parseValue($value);
                         }

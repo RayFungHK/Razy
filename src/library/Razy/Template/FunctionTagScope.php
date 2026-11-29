@@ -36,28 +36,10 @@ use Razy\Exception\TemplateException;
  */
 final class FunctionTagScope
 {
-    /** @internal Shared with the renderer so quoted arguments have the same boundaries. */
-    public const TAG_PATTERN = '~' . self::OPEN_TAG . '}|' . self::CLOSE_TAG . '|' . self::COMMENT . '}~s';
-
-    /** @internal Quoted argument content, with the delimiter captured as q. */
-    public const QUOTED_BODY = <<<'REGEX'
-        (?:(?s:\\.)|(?!\k<q>)[^\\])*+
-        REGEX;
-
-    // Consume the full quoted argument before looking for another tag.
-    private const OPEN_TAG = '{@(?<open>\w+)(?<args>(?:(?<q>["\'])' . self::QUOTED_BODY . '\k<q>|[^{}"\'])*+)';
-
-    private const CLOSE_TAG = '{/(?<close>\w+)}';
-
-    private const COMMENT = '{#(?<comment>[^}]*)';
-
-    // A line can end inside the argument list or a comment. Leave the incomplete token open.
-    private const LINE_PATTERN = '~' . self::OPEN_TAG . '(?:}|(?<unquotedBrace>(?=\{))|(?<pending>["\'].*|)\z)|' . self::CLOSE_TAG . '|' . self::COMMENT . '(?:}|\z)~s';
-
     /** Function tags that print at most one branch of their body, unchanged: a block may sit inside them */
     private const BRANCH_TAGS = ['if'];
 
-    /** @var list<array{0: string, 1: string, 2: string|null}> [tag, opened at, first structural tag it holds] */
+    /** @var list<array{0: string, 1: string, 2: string|null, 3: string|null}> [tag, opened at, first structural tag, first quoted closer] */
     private array $open = [];
 
     /** True while a {#comment} tag continues onto the next line */
@@ -142,9 +124,12 @@ final class FunctionTagScope
         if ($this->pending['quoted'] ?? false) {
             throw new TemplateException(\sprintf('Unterminated quoted argument in {@%s} started at %s.', $this->pending['tag'], $this->pending['where']));
         }
-        foreach ($this->open as [$fn, $at, $held]) {
+        foreach ($this->open as [$fn, $at, $held, $quotedAt]) {
             if (null !== $held) {
                 throw new TemplateException(\sprintf('{@%s} opened at %s is never closed, and it wraps %s. Close it with {/%s}.', $fn, $at, $held, $fn));
+            }
+            if (null !== $quotedAt) {
+                throw new TemplateException(\sprintf('{@%s} opened at %s is never closed. The quoted {/%s} at %s is argument text.', $fn, $at, $fn, $quotedAt));
             }
         }
     }
@@ -171,21 +156,18 @@ final class FunctionTagScope
         $pending = $this->pending;
         $this->pending = null;
         $line = ($pending['text'] ?? '') . $line;
-        if (!\str_contains($line, '{@') && !\str_contains($line, '{/') && !\str_contains($line, '{#')) {
-            return;
-        }
-        if (!\preg_match_all(self::LINE_PATTERN, $line, $tags, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL | PREG_OFFSET_CAPTURE)) {
-            return;
-        }
-        foreach ($tags as $match) {
-            [$tag, $offset] = $match[0];
+        $offset = 0;
+        while (null !== ($match = FunctionTagTokenizer::next($this->source, $line, $offset))) {
+            [$tag, $at] = $match[0];
+            $offset = $at + \strlen($tag);
             if (null !== $match['comment'][0]) {
                 $this->inTagComment = !\str_ends_with($tag, '}');
                 continue;
             }
-            $tagWhere = 0 === $offset ? ($pending['where'] ?? $where) : $where;
+            $tagWhere = 0 === $at ? ($pending['where'] ?? $where) : $where;
             $open = $match['open'][0];
             if (null !== $match['pending'][0]) {
+                $this->noteQuotedClosers($tag, $tagWhere);
                 $quote = $match['pending'][0][0] ?? '';
                 // An LF already consumed any preceding escape. Keep only the opener and quote
                 // to avoid rescanning earlier argument text on every continuation line.
@@ -197,19 +179,31 @@ final class FunctionTagScope
                 $this->close($match['close'][0], $tagWhere);
                 continue;
             }
-            $plugin = $this->source->loadPlugin('function', $open);
-            if (null !== $match['unquotedBrace'][0]) {
-                if ($plugin || 'else' === $open) {
-                    throw new TemplateException(\sprintf("Unexpected '{' in {@%s} opened at %s, at %s. Quote arguments that contain braces.", $open, $tagWhere, $where));
-                }
-
+            if (null === $open) {
                 continue;
             }
+            if (null !== $match['unquotedBrace'][0]) {
+                throw new TemplateException(\sprintf("Unexpected '{' in {@%s} opened at %s, at %s. Quote arguments that contain braces.", $open, $tagWhere, $where));
+            }
+            $plugin = $this->source->loadPlugin('function', $open);
             if ('else' === $open && !$this->has('if')) {
                 $this->assertNotOuter('if', '{@else}', 'belongs to', $tagWhere);
             }
             if ($plugin && $plugin->isEncloseContent()) {
-                $this->open[] = [$open, $tagWhere, null];
+                $this->open[] = [$open, $tagWhere, null, null];
+            }
+            $this->noteQuotedClosers($match['args'][0] ?? '', $tagWhere);
+        }
+    }
+
+    private function noteQuotedClosers(string $args, string $where): void
+    {
+        if (!\str_contains($args, '{/')) {
+            return;
+        }
+        foreach ($this->open as $i => [$name]) {
+            if (\str_contains($args, '{/' . $name . '}')) {
+                $this->open[$i][3] ??= $where;
             }
         }
     }
@@ -231,7 +225,7 @@ final class FunctionTagScope
         $inner = \array_pop($frames);
         foreach (\array_reverse($frames) as [$fn, $at]) {
             if ($fn === $name) {
-                throw new TemplateException(\sprintf('{/%s} at %s closes {@%s} opened at %s while {@%s} opened at %s is still open. Close {/%s} first.', $name, $where, $name, $at, $inner[0], $inner[1], $inner[0]));
+                throw new TemplateException(\sprintf('{/%s} at %s closes {@%s} opened at %s while {@%s} opened at %s is still open. Close the inner {/%s} from %s first.', $name, $where, $name, $at, $inner[0], $inner[1], $inner[0], $inner[1]));
             }
         }
         $this->assertNotOuter($name, '{/' . $name . '}', 'closes', $where);

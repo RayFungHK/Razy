@@ -465,7 +465,7 @@ class Entity
         }
 
         // If the content is a parameter tag
-        if (\preg_match('/^(?:(true|false)|(-?\d+(?:\.\d+)?)|(?<q>[\'"])(' . FunctionTagScope::QUOTED_BODY . ')\k<q>)$/', $content, $matches)) {
+        if (\preg_match('/^(?:(true|false)|(-?\d+(?:\.\d+)?)|(?<q>[\'"])(' . FunctionTagTokenizer::QUOTED_BODY . ')\k<q>)$/', $content, $matches)) {
             if ($matches[1]) {
                 return $matches[1] === 'true';
             }
@@ -547,11 +547,11 @@ class Entity
         $rest = $content;
         $true = '';
         $stack = [];
-        while (\preg_match(FunctionTagScope::TAG_PATTERN, $rest, $matches, PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL)) {
+        while (null !== ($matches = FunctionTagTokenizer::next($this->block, $rest))) {
             $tag = $matches[0][0];
             $pos = (int) $matches[0][1];
             $isClosing = isset($matches['close'][0]);
-            $isComment = isset($matches['comment'][0]);
+            $isComment = isset($matches['comment'][0]) || isset($matches['pending'][0]) || isset($matches['unquotedBrace'][0]);
             $name = $matches['close'][0] ?? $matches['open'][0] ?? '';
 
             $true .= \substr($rest, 0, $pos);
@@ -743,12 +743,12 @@ class Entity
     {
         $stacking = [];
         $result = '';
-        while (\preg_match(FunctionTagScope::TAG_PATTERN, $content, $matches, PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL)) {
+        while (null !== ($matches = FunctionTagTokenizer::next($this->block, $content))) {
             $offset = (int) $matches[0][1];
 
             $isClosingTag = isset($matches['close'][0]);
-            $isCommentTag = isset($matches['comment'][0]);
-            $functionName = $matches['close'][0] ?? $matches['open'][0] ?? '';
+            $isCommentTag = isset($matches['comment'][0]) && \str_ends_with($matches[0][0], '}');
+            $functionName = isset($matches['pending'][0]) || isset($matches['unquotedBrace'][0]) ? '' : ($matches['close'][0] ?? $matches['open'][0] ?? '');
 
             // Append the content before the matched tag into result; outside an enclosure the
             // blocks of a kept {@if} branch (1148) print here, in template order

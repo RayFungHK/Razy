@@ -68,12 +68,19 @@ class Source
      */
     public function __construct(string $tplPath, private Template $template, private readonly ?ModuleInfo $module = null)
     {
-        if (!\is_file($tplPath) || false === ($path = \realpath($tplPath))) {
+        if (!\is_file($tplPath)) {
             throw new TemplateException('Template file ' . $tplPath . ' is not exists.');
         }
 
-        $this->fileDirectory = \dirname($path);
-        $this->rootEntity = new Entity(($this->rootBlock = new Block($this, '_ROOT', new FileReader($path))));
+        // Filesystem paths share the include resolver's canonical form. PHAR paths remain readable as given.
+        $path = self::canonicalLocalPath($tplPath);
+        $this->fileDirectory = \dirname($path ?? '');
+        $this->rootEntity = new Entity(($this->rootBlock = new Block($this, '_ROOT', new FileReader($path ?? $tplPath))));
+    }
+
+    private static function canonicalLocalPath(string $path): ?string
+    {
+        return \preg_match('~^[a-z0-9+.-]+://~i', $path) ? null : (\realpath($path) ?: null);
     }
 
     /**
