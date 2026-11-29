@@ -469,7 +469,7 @@ class Entity
             if ($matches[1]) {
                 return $matches[1] === 'true';
             }
-            return $matches[4] ?? $matches[2] ?? null;
+            return $matches[4] ?? $matches[2];
         }
         if ('$' == $content[0] && \preg_match('/^\$(\w+)((?:\.(?:\w+|(?<rq>(?<q>[\'"])(?:\.(*SKIP)|(?!\k<q>).)*\k<q>)))*)((?:->\w+(?::(?:\w+|(?P>rq)|-?\d+(?:\.\d+)?))*)*)$/', $content, $matches)) {
             return $this->parseParameter($matches[1], $matches[2] ?? '', $matches[5] ?? '');
