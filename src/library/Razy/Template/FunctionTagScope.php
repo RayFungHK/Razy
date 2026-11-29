@@ -207,12 +207,14 @@ final class FunctionTagScope
         }
     }
 
-    private function trackOuterDivider(string $at, string $tail): void
+    private function trackOuterDivider(string $at, string $line, int $offset = 0): void
     {
-        if (\preg_match('/^\s*}/', $tail)) {
+        \preg_match('/\G\s*(}|\z)/', $line, $match, 0, $offset);
+        $end = $match[1] ?? null;
+        if ('}' === $end) {
             $this->assertNotOuter('if', '{@else}', 'belongs to', $at);
         }
-        $this->outerDividerAt = \preg_match('/^\s*\z/', $tail) ? $at : null;
+        $this->outerDividerAt = '' === $end ? $at : null;
     }
 
     private function noteQuotedClosers(string $args, string $where): void
@@ -257,7 +259,7 @@ final class FunctionTagScope
         if (null === $open) {
             // A bare divider in a child block still cannot split its parent's branch.
             if ('{@else' === $tag && [] === $this->open && [] !== $this->outer) {
-                $this->trackOuterDivider($tagWhere, \substr($line, $offset));
+                $this->trackOuterDivider($tagWhere, $line, $offset);
             }
 
             return;
