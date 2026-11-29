@@ -564,6 +564,40 @@ class TemplateIncludeTest extends TestCase
         $this->assertSame(1, \substr_count($source->output(), '<i>row</i>'));
     }
 
+    public function testElseWithArgumentsOutsideAnIfStaysLiteral(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "a {@else don't} b\n{@if \$x}t{/if}");
+
+        $this->assertSame("a {@else don't} b\nt", $this->renderPage($page, ['x' => true]));
+    }
+
+    public function testEscapedQuoteBeforeProseWhitespaceStaysInTheArgument(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@def "l" "say \"hi\" there"}[{$l}]{@def "m" "say \"true\""}[{$m}]
+            TPL);
+
+        $this->assertSame('[say \"hi\" there][say \"true\"]', $this->renderPage($page, []));
+    }
+
+    public function testBraceImmediatelyAfterTheQuoteEndsTheTag(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@def "l" "a\"}"}[{$l}]
+            TPL);
+
+        $this->assertSame('"}[a\]', $this->renderPage($page, []));
+    }
+
+    public function testUnknownTagWithAnApostropheInsideNestedRepeatsTerminates(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@repeat length=2}{$y}'">{@repeat length=2}{@foo it's}{/repeat}{/repeat}'">
+            TPL);
+
+        $this->assertSame("0'\">{@foo it's}{@foo it's}0'\">{@foo it's}{@foo it's}'\">", $this->renderPage($page, ['y' => 0]));
+    }
+
     public function testAQuotedValueCanEndInASingleBackslash(): void
     {
         $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'

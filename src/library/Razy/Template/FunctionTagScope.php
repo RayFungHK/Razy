@@ -157,7 +157,7 @@ final class FunctionTagScope
         $this->pending = null;
         $line = ($pending['text'] ?? '') . $line;
         $offset = 0;
-        while (null !== ($match = FunctionTagTokenizer::next($this->source, $line, $offset))) {
+        while (null !== ($match = FunctionTagTokenizer::next($this->source, $line, $offset, $this->has('if') || [] !== $this->outer))) {
             [$tag, $at] = $match[0];
             $offset = $at + \strlen($tag);
             if (null !== $match['comment'][0]) {

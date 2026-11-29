@@ -45,6 +45,8 @@ class Entity
     /** @var array<string, array<string, mixed>> Cached parsed parameter values keyed by name and path */
     private array $caches = [];
 
+    private bool $inIfBranch = false;
+
     /** @var array<string, array<string, Entity>> Child entities indexed by block name and entity ID */
     private array $entities = [];
 
@@ -527,7 +529,7 @@ class Entity
      */
     public function expandFunctionTags(string $content): string
     {
-        return $this->parseFunctionTag($content);
+        return $this->parseFunctionTag($content, inIf: $this->inIfBranch);
     }
 
     /**
@@ -544,38 +546,26 @@ class Entity
      */
     public function splitTopElse(string $content): array
     {
-        $rest = $content;
-        $true = '';
+        $offset = 0;
         $stack = [];
-        while (null !== ($matches = FunctionTagTokenizer::next($this->block, $rest))) {
-            $tag = $matches[0][0];
-            $pos = (int) $matches[0][1];
-            $isClosing = isset($matches['close'][0]);
-            $isComment = isset($matches['comment'][0]) || isset($matches['pending'][0]) || isset($matches['unquotedBrace'][0]);
-            $name = $matches['close'][0] ?? $matches['open'][0] ?? '';
-
-            $true .= \substr($rest, 0, $pos);
-            $rest = \substr($rest, $pos + \strlen($tag));
-
-            if ($isComment) {
-                $true .= $tag;
-
+        while (null !== ($matches = FunctionTagTokenizer::next($this->block, $content, $offset, inIf: true))) {
+            [$tag, $position] = $matches[0];
+            $offset = $position + \strlen($tag);
+            if (isset($matches['pending'][0]) || isset($matches['unquotedBrace'][0])) {
                 continue;
             }
-
-            // `{@else}` is not a plugin. At depth 0 it is this body's divider.
-            if (!$isClosing && 'else' === $name && [] === $stack) {
-                return [$true, $rest];
-            }
-
-            $true .= $tag;
-            if (!$isClosing) {
+            if (isset($matches['close'][0])) {
+                if ($matches['close'][0] === \end($stack)) {
+                    \array_pop($stack);
+                }
+            } elseif (null !== ($name = $matches['open'][0])) {
+                if ('else' === $name && [] === $stack) {
+                    return [\substr($content, 0, $position), \substr($content, $offset)];
+                }
                 $plugin = $this->block->loadPlugin('function', $name);
                 if ($plugin && $plugin->isEncloseContent()) {
                     $stack[] = $name;
                 }
-            } elseif ([] !== $stack && $name === \end($stack)) {
-                \array_pop($stack);
             }
         }
 
@@ -615,9 +605,9 @@ class Entity
      *
      * @throws Throwable
      */
-    private function templateSource(string $source): string
+    private function templateSource(string $source, bool $inIf): string
     {
-        return \str_contains($source, '{') ? $this->parseFunctionTag($source) : $source;
+        return \str_contains($source, '{') ? $this->parseFunctionTag($source, inIf: $inIf) : $source;
     }
 
     /**
@@ -732,6 +722,7 @@ class Entity
      *
      * @param string $content A clip of block content
      * @param TFunction|TFunctionCustom|null $enclosure
+     * @param int $cursor Byte offset into the original source, advanced past the closer
      * @param bool|null $closed Whether a matching closer was found in enclosure mode
      *
      * @return string The block content which has replaced the function tag
@@ -739,11 +730,12 @@ class Entity
      * @throws Error
      * @throws Throwable
      */
-    private function parseFunctionTag(string &$content, TFunction|TFunctionCustom|null $enclosure = null, ?bool &$closed = null): string
+    private function parseFunctionTag(string $content, TFunction|TFunctionCustom|null $enclosure = null, int &$cursor = 0, ?bool &$closed = null, bool $inIf = false): string
     {
         $stacking = [];
         $result = '';
-        while (null !== ($matches = FunctionTagTokenizer::next($this->block, $content))) {
+        $inIf = $inIf || 'if' === $enclosure?->getName();
+        while (null !== ($matches = FunctionTagTokenizer::next($this->block, $content, $cursor, $inIf || \in_array('if', $stacking, true)))) {
             $offset = (int) $matches[0][1];
 
             $isClosingTag = isset($matches['close'][0]);
@@ -752,9 +744,9 @@ class Entity
 
             // Append the content before the matched tag into result; outside an enclosure the
             // blocks of a kept {@if} branch (1148) print here, in template order
-            $result .= null === $enclosure ? $this->block->fillSlots(\substr($content, 0, $offset), fn (string $name): string => $this->hold($this->processEntity($name))) : \substr($content, 0, $offset);
-
-            $content = \substr($content, $offset + \strlen($matches[0][0]));
+            $before = \substr($content, $cursor, $offset - $cursor);
+            $result .= null === $enclosure ? $this->block->fillSlots($before, fn (string $name): string => $this->hold($this->processEntity($name))) : $before;
+            $cursor = $offset + \strlen($matches[0][0]);
 
             if ($isCommentTag) {
                 continue;
@@ -784,26 +776,39 @@ class Entity
                 if ($plugin) {
                     if ($plugin->isEncloseContent()) {
                         $output = '';
-                        if (\str_contains($content, '{/' . ($matches['open'][0] ?? '') . '}')) {
-                            $remaining = $content;
+                        if (false !== \strpos($content, '{/' . ($matches['open'][0] ?? '') . '}', $cursor)) {
+                            $after = $cursor;
                             $closed = false;
-                            $body = $this->parseFunctionTag($remaining, $plugin, $closed);
+                            $body = $this->parseFunctionTag($content, $plugin, $after, $closed, $inIf);
                             if ($closed) {
-                                $content = $remaining;
-                                $output = (string) $plugin->parse($this, $matches['args'][0] ?? '', $body);
+                                $cursor = $after;
+                                $output = $this->renderEnclosure($plugin, $matches['args'][0] ?? '', $body, $inIf);
                             }
                         }
                     } else {
                         $output = (string) $plugin->parse($this, $matches['args'][0] ?? '');
                     }
-                    $result .= $plugin->returnsTemplate() ? $this->templateSource($output) : $this->hold($output);
+                    $result .= $plugin->returnsTemplate() ? $this->templateSource($output, $inIf || 'if' === $functionName) : $this->hold($output);
                 } else {
                     $result .= $matches[0][0];
                 }
             }
         }
 
-        return $result . (null === $enclosure ? $this->block->fillSlots($content, fn (string $name): string => $this->hold($this->processEntity($name))) : $content);
+        $tail = \substr($content, $cursor);
+
+        return $result . (null === $enclosure ? $this->block->fillSlots($tail, fn (string $name): string => $this->hold($this->processEntity($name))) : $tail);
+    }
+
+    private function renderEnclosure(TFunction|TFunctionCustom $plugin, string $args, string $body, bool $inIf): string
+    {
+        $previous = $this->inIfBranch;
+        $this->inIfBranch = $inIf || 'if' === $plugin->getName();
+        try {
+            return (string) $plugin->parse($this, $args, $body);
+        } finally {
+            $this->inIfBranch = $previous;
+        }
     }
 
     /**

@@ -152,10 +152,13 @@ Only tags whose plugin encloses content count (`{@if}`, `{@push}`, `{@repeat}`, 
 A `{/name}` inside a quoted argument (`{@def "x" "{/if}"}`) is part
 of its argument and closes nothing. This applies after an escaped quote and across line breaks.
 Finish the function tag before a block or INCLUDE directive.
-A quote after a backslash stays within the value when another argument character follows.
-Before whitespace, the tag end, a condition separator or closing parenthesis, or the end of
-the argument, it closes the value and keeps the trailing backslash. The value keeps escapes
-as written.
+An out-of-context `{@else …}` also prints as text. In quotes, a backslash followed by the
+matching quote keeps both characters when the quote is followed by prose, including whitespace
+before prose. For example, `{@def "l" "say \"hi\" there"}` stores `say \"hi\" there`.
+The quote closes the argument when followed by a tag end, condition separator, closing parenthesis,
+line break, another argument, or the end of input. The trailing backslash is kept.
+In `{@def "l" "a\"}"}[{$l}]`, the first `}` ends the tag, so the output is `"}[a\]`.
+To include a double quote and brace within the argument, use single quotes.
 
 ## 6. API
 
