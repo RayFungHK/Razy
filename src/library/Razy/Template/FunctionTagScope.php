@@ -39,11 +39,15 @@ final class FunctionTagScope
     /** Function tags that print at most one branch of their body, unchanged: a block may sit inside them */
     private const BRANCH_TAGS = ['if'];
 
-    /** @var list<array{0: string, 1: string, 2: string|null, 3: string|null}> [tag, opened at, first structural tag, first quoted closer] */
+    /** @var list<array{0: string, 1: string, 2: string|null, 3: string|null, 4: int, 5: bool}> [tag, opened at, first structural tag, first quoted closer, frame ID, else branch] */
     private array $open = [];
+
+    private int $frameId = 0;
 
     /** True while a {#comment} tag continues onto the next line */
     private bool $inTagComment = false;
+
+    private ?string $outerDividerAt = null;
 
     /** @var array{tag: string, text: string, where: string, quoted: bool}|null */
     private ?array $pending = null;
@@ -63,6 +67,16 @@ final class FunctionTagScope
     public function isOpen(): bool
     {
         return [] !== $this->open || null !== $this->pending;
+    }
+
+    /**
+     * @return array{int, bool}|null The current local if and whether its else was reached
+     */
+    public function branch(): ?array
+    {
+        $frame = \end($this->open);
+
+        return $frame && 'if' === $frame[0] ? [$frame[4], $frame[5]] : null;
     }
 
     /**
@@ -134,6 +148,12 @@ final class FunctionTagScope
         }
     }
 
+    /** A structural directive can end the current text segment. */
+    public function finishText(): void
+    {
+        $this->outerDividerAt = null;
+    }
+
     /**
      * Update the open tags from one line of text.
      *
@@ -153,11 +173,14 @@ final class FunctionTagScope
             $this->inTagComment = false;
             $line = \substr($line, $end + 1);
         }
+        if (null !== $this->outerDividerAt) {
+            $this->trackOuterDivider($this->outerDividerAt, $line);
+        }
         $pending = $this->pending;
         $this->pending = null;
         $line = ($pending['text'] ?? '') . $line;
         $offset = 0;
-        while (null !== ($match = FunctionTagTokenizer::next($this->source, $line, $offset, $this->has('if') || [] !== $this->outer))) {
+        while (null !== ($match = FunctionTagTokenizer::next($this->source, $line, $offset, null !== $this->branch()))) {
             [$tag, $at] = $match[0];
             $offset = $at + \strlen($tag);
             if (null !== $match['comment'][0]) {
@@ -179,21 +202,19 @@ final class FunctionTagScope
                 $this->close($match['close'][0], $tagWhere);
                 continue;
             }
-            if (null === $open) {
-                continue;
-            }
-            if (null !== $match['unquotedBrace'][0]) {
-                throw new TemplateException(\sprintf("Unexpected '{' in {@%s} opened at %s, at %s. Quote arguments that contain braces.", $open, $tagWhere, $where));
-            }
-            $plugin = $this->source->loadPlugin('function', $open);
-            if ('else' === $open && !$this->has('if')) {
-                $this->assertNotOuter('if', '{@else}', 'belongs to', $tagWhere);
-            }
-            if ($plugin && $plugin->isEncloseContent()) {
-                $this->open[] = [$open, $tagWhere, null, null];
-            }
+            $this->trackOpener($open, $match['unquotedBrace'][0], $tag, $tagWhere, $where, $line, $offset);
             $this->noteQuotedClosers($match['args'][0] ?? '', $tagWhere);
         }
+    }
+
+    private function trackOuterDivider(string $at, string $line, int $offset = 0): void
+    {
+        \preg_match('/\G\s*(}|\z)/', $line, $match, 0, $offset);
+        $end = $match[1] ?? null;
+        if ('}' === $end) {
+            $this->assertNotOuter('if', '{@else}', 'belongs to', $at);
+        }
+        $this->outerDividerAt = '' === $end ? $at : null;
     }
 
     private function noteQuotedClosers(string $args, string $where): void
@@ -233,15 +254,28 @@ final class FunctionTagScope
         $this->assertNotOuter($name, '{/' . $name . '}', 'closes', $where);
     }
 
-    private function has(string $name): bool
+    private function trackOpener(?string $open, ?string $unquotedBrace, string $tag, string $tagWhere, string $where, string $line, int $offset): void
     {
-        foreach ($this->open as [$fn]) {
-            if ($fn === $name) {
-                return true;
+        if (null === $open) {
+            // A bare divider in a child block still cannot split its parent's branch.
+            if ('{@else' === $tag && [] === $this->open && [] !== $this->outer) {
+                $this->trackOuterDivider($tagWhere, $line, $offset);
             }
-        }
 
-        return false;
+            return;
+        }
+        if (null !== $unquotedBrace) {
+            throw new TemplateException(\sprintf("Unexpected '{' in {@%s} opened at %s, at %s. Quote arguments that contain braces.", $open, $tagWhere, $where));
+        }
+        if ('else' === $open) {
+            $this->open[\count($this->open) - 1][5] = true;
+
+            return;
+        }
+        $plugin = $this->source->loadPlugin('function', $open);
+        if ($plugin && $plugin->isEncloseContent()) {
+            $this->open[] = [$open, $tagWhere, null, null, ++$this->frameId, false];
+        }
     }
 
     /**

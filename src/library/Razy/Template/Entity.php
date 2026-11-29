@@ -65,16 +65,8 @@ class Entity
     /** parseText() nesting (a plugin may parse its own body) */
     private int $textDepth = 0;
 
-    /**
-     * Entity constructor.
-     *
-     * @param Block $block The Block object
-     * @param string $id The entity id
-     * @param self|null $parent The parent Entity object
-     *
-     * @throws Throwable
-     */
-    public function __construct(private readonly Block $block, private string $id = '', private readonly ?self $parent = null)
+    /** @throws Throwable */
+    public function __construct(private Block $block, private string $id = '', private readonly ?self $parent = null)
     {
         $this->id = \trim($this->id);
         // Generate a random hex ID if none was provided
@@ -388,13 +380,7 @@ class Entity
         return $blockEntity;
     }
 
-    /**
-     * Process and return the block content, and the parameter tag and function tag will be replaced.
-     *
-     * @return string The processed block content
-     *
-     * @throws Throwable
-     */
+    /** @throws Throwable */
     public function process(): string
     {
         $content = '';
@@ -402,7 +388,7 @@ class Entity
         // Iterate through structure: text segments are parsed, Block references trigger entity processing
         foreach ($structure as $index => $entity) {
             if ($entity instanceof Block) {
-                $content .= $this->processEntity($index);
+                $content .= $this->processEntity($index, $entity);
             } else {
                 // Use pre-compiled tokens when available (segments without function tags),
                 // avoiding both parseFunctionTag() and parseText() regex overhead
@@ -548,7 +534,7 @@ class Entity
     {
         $offset = 0;
         $stack = [];
-        while (null !== ($matches = FunctionTagTokenizer::next($this->block, $content, $offset, inIf: true))) {
+        while (null !== ($matches = FunctionTagTokenizer::next($this->block, $content, $offset, inIf: [] === $stack || 'if' === \end($stack)))) {
             [$tag, $position] = $matches[0];
             $offset = $position + \strlen($tag);
             if (isset($matches['pending'][0]) || isset($matches['unquotedBrace'][0])) {
@@ -690,14 +676,7 @@ class Entity
         return '';
     }
 
-    /**
-     * Process the entities in list by the block name.
-     *
-     * @param string $blockName The block name
-     *
-     * @return string All output content from entities
-     */
-    private function processEntity(string $blockName): string
+    private function processEntity(string $blockName, Block $definition): string
     {
         $content = '';
         if (isset($this->entities[$blockName])) {
@@ -708,13 +687,29 @@ class Entity
             }
 
             foreach ($this->entities[$blockName] as $entity) {
-                $content .= $entity->process();
+                $content .= $entity->processUsing($definition);
             }
 
             return $content;
         }
 
         return '';
+    }
+
+    private function processUsing(Block $definition): string
+    {
+        if ($definition === $this->block) {
+            return $this->process();
+        }
+        $previous = $this->block;
+        $this->block = $definition;
+        $this->caches = [];
+        try {
+            return $this->process();
+        } finally {
+            $this->block = $previous;
+            $this->caches = [];
+        }
     }
 
     /**
@@ -734,8 +729,8 @@ class Entity
     {
         $stacking = [];
         $result = '';
-        $inIf = $inIf || 'if' === $enclosure?->getName();
-        while (null !== ($matches = FunctionTagTokenizer::next($this->block, $content, $cursor, $inIf || \in_array('if', $stacking, true)))) {
+        $inIf = null === $enclosure ? $inIf : 'if' === $enclosure->getName();
+        while (null !== ($matches = FunctionTagTokenizer::next($this->block, $content, $cursor, [] === $stacking ? $inIf : 'if' === \end($stacking)))) {
             $offset = (int) $matches[0][1];
 
             $isClosingTag = isset($matches['close'][0]);
@@ -745,7 +740,7 @@ class Entity
             // Append the content before the matched tag into result; outside an enclosure the
             // blocks of a kept {@if} branch (1148) print here, in template order
             $before = \substr($content, $cursor, $offset - $cursor);
-            $result .= null === $enclosure ? $this->block->fillSlots($before, fn (string $name): string => $this->hold($this->processEntity($name))) : $before;
+            $result .= null === $enclosure ? $this->block->fillSlots($before, fn (string $name, Block $definition): string => $this->hold($this->processEntity($name, $definition))) : $before;
             $cursor = $offset + \strlen($matches[0][0]);
 
             if ($isCommentTag) {
@@ -782,13 +777,13 @@ class Entity
                             $body = $this->parseFunctionTag($content, $plugin, $after, $closed, $inIf);
                             if ($closed) {
                                 $cursor = $after;
-                                $output = $this->renderEnclosure($plugin, $matches['args'][0] ?? '', $body, $inIf);
+                                $output = $this->renderEnclosure($plugin, $matches['args'][0] ?? '', $body);
                             }
                         }
                     } else {
                         $output = (string) $plugin->parse($this, $matches['args'][0] ?? '');
                     }
-                    $result .= $plugin->returnsTemplate() ? $this->templateSource($output, $inIf || 'if' === $functionName) : $this->hold($output);
+                    $result .= $plugin->returnsTemplate() ? $this->templateSource($output, $plugin->isEncloseContent() ? 'if' === $functionName : $inIf) : $this->hold($output);
                 } else {
                     $result .= $matches[0][0];
                 }
@@ -797,13 +792,13 @@ class Entity
 
         $tail = \substr($content, $cursor);
 
-        return $result . (null === $enclosure ? $this->block->fillSlots($tail, fn (string $name): string => $this->hold($this->processEntity($name))) : $tail);
+        return $result . (null === $enclosure ? $this->block->fillSlots($tail, fn (string $name, Block $definition): string => $this->hold($this->processEntity($name, $definition))) : $tail);
     }
 
-    private function renderEnclosure(TFunction|TFunctionCustom $plugin, string $args, string $body, bool $inIf): string
+    private function renderEnclosure(TFunction|TFunctionCustom $plugin, string $args, string $body): string
     {
         $previous = $this->inIfBranch;
-        $this->inIfBranch = $inIf || 'if' === $plugin->getName();
+        $this->inIfBranch = 'if' === $plugin->getName();
         try {
             return (string) $plugin->parse($this, $args, $body);
         } finally {

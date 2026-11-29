@@ -39,6 +39,7 @@ use Throwable;
  */
 class Block
 {
+    use PairedBlockDefinitions;
     use ParameterBagTrait;
 
     /** @var int Maximum depth for parent traversal to prevent infinite recursion */
@@ -126,6 +127,7 @@ class Block
                             $scope->admit($matches[1], \trim($matches[3]), $reader->where());
                         } elseif ($concat) {
                             // Flush accumulated text before processing a structural tag
+                            $scope->finishText();
                             $this->structure[] = $concat;
                             $concat = '';
                         }
@@ -137,14 +139,7 @@ class Block
                                 $reader->prepend($path);
                             }
                         } elseif ('WRAPPER' === $matches[1] || 'START' === $matches[1] || 'TEMPLATE' === $matches[1]) {
-                            // Block opening: create a new child Block (TEMPLATE blocks are readonly)
-                            $matches[3] = \trim($matches[3]);
-                            if (isset($this->blocks[$matches[3]])) {
-                                throw new TemplateException('The block ' . $this->path . '/' . $matches[3] . ' is already exists.');
-                            }
-
-                            $this->blocks[$matches[3]] = new self($this->source, $matches[3], $reader, 'TEMPLATE' === $matches[1], $this, $matches[1], $scope->frames());
-                            $this->place($matches[3], $concat, $nested);
+                            $this->openBlock(\trim($matches[3]), $matches[1], $reader, $scope, $concat, $nested);
                         } elseif ('RECURSION' === $matches[1]) {
                             // RECURSION: reference nearest ancestor block with matching name
                             if (!($parent = $this->getClosest($matches[3]))) {
@@ -303,16 +298,9 @@ class Block
         return $this->blockName;
     }
 
-    /**
-     * Determine the block is existing in current block.
-     *
-     * @param string $name The block name
-     *
-     * @return bool Return true if the block is existing
-     */
     public function hasBlock(string $name): bool
     {
-        return \array_key_exists($name, $this->blocks);
+        return null !== $this->findChild($name);
     }
 
     /**
@@ -323,23 +311,16 @@ class Block
         return $this->source;
     }
 
-    /**
-     * Return the block by given name.
-     *
-     * @param string $name The block name
-     *
-     * @return Block The Block object
-     *
-     * @throws Throwable
-     */
+    /** @throws TemplateException */
     public function getBlock(string $name): self
     {
         $name = \trim($name);
-        if (!$this->hasBlock($name)) {
+        $block = $this->findChild($name);
+        if (null === $block) {
             throw new TemplateException('Block ' . $name . ' is not exists in ' . $this->getPath() . '.');
         }
 
-        return $this->blocks[$name];
+        return $block;
     }
 
     /**
@@ -484,20 +465,37 @@ class Block
         return new Entity($this);
     }
 
-    /**
-     * 1148: fill the markers of the blocks written inside a branch that the branch kept.
-     *
-     * @param Closure(string): string $render Block name => its rendered entities
-     */
+    /** @param Closure(string, Block): string $render */
     public function fillSlots(string $content, Closure $render): string
     {
         return $this->slots->fill($content, $render);
     }
 
+    private function openBlock(string $name, string $type, FileReader $reader, FunctionTagScope $scope, string &$concat, bool $nested): void
+    {
+        $primary = $this->blocks[$name] ?? null;
+        $branch = 'START' === $type ? $scope->branch() : null;
+        if ($primary && !$this->slots->isOppositeStart($name, $branch)) {
+            throw new TemplateException('The block ' . $this->path . '/' . $name . ' is already exists.');
+        }
+        $child = new self($this->source, $name, $reader, 'TEMPLATE' === $type, $this, $type, $scope->frames());
+        if ($primary) {
+            $primary->pairWith($child);
+            $concat .= $this->slots->mark($name, $child, true);
+
+            return;
+        }
+        $this->blocks[$name] = $child;
+        if (null !== $branch) {
+            $this->slots->rememberStart($name, $branch);
+        }
+        $this->place($name, $concat, $nested);
+    }
+
     /**
      * Put a child block in the structure, or (inside a function tag) its marker in the enclosed text.
      * A USE or RECURSION reference ($target) may repeat a name only for the same block when either
-     * place is in a branch: one marker per name, so a second block would replace the first.
+     * place is in a branch. Opposite START branches use distinct markers in openBlock().
      *
      * @throws TemplateException
      */
@@ -510,7 +508,7 @@ class Block
             $this->blocks[$name] = $target;
         }
         if ($nested) {
-            $concat .= $this->slots->mark($name);
+            $concat .= $this->slots->mark($name, $this->blocks[$name]);
         } else {
             $this->structure[$name] = $this->blocks[$name];
         }

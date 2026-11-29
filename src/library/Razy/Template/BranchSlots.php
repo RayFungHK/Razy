@@ -22,7 +22,7 @@ namespace Razy\Template;
 use Closure;
 
 /**
- * Maps block names to the text markers that stand for them inside a branch.
+ * Maps branch markers to the logical block name and its concrete definition.
  *
  * A block outside any function tag stays its own structure entry, as before. One
  * inside `{@if}` cannot: the condition is only known at render time and decides
@@ -35,8 +35,11 @@ use Closure;
  */
 final class BranchSlots
 {
-    /** @var array<string, string> marker => block name */
+    /** @var array<string, array{string, Block}> marker => [logical name, definition] */
     private array $markers = [];
+
+    /** @var array<string, array{int, bool}> The first START location for each logical name */
+    private array $startBranches = [];
 
     private string $prefix;
 
@@ -45,42 +48,51 @@ final class BranchSlots
         $this->prefix = "\x1Brz-block:" . \bin2hex(\random_bytes(8)) . ':';
     }
 
-    /**
-     * The marker that stands for block $name in the text.
-     */
-    public function mark(string $name): string
+    /** @param array{int, bool} $branch */
+    public function rememberStart(string $name, array $branch): void
     {
-        $marker = $this->prefix . $name . "\x1B";
-        $this->markers[$marker] = $name;
+        $this->startBranches[$name] = $branch;
+    }
+
+    /** @param array{int, bool}|null $branch */
+    public function isOppositeStart(string $name, ?array $branch): bool
+    {
+        $first = $this->startBranches[$name] ?? null;
+
+        return null !== $first && $branch === [$first[0], !$first[1]] && !isset($this->markers[$this->marker($name, true)]);
+    }
+
+    public function mark(string $name, Block $block, bool $alternate = false): string
+    {
+        $marker = $this->marker($name, $alternate);
+        $this->markers[$marker] = [$name, $block];
 
         return $marker;
     }
 
-    /**
-     * Whether block $name already has a marker.
-     */
     public function has(string $name): bool
     {
-        return \in_array($name, $this->markers, true);
+        return isset($this->markers[$this->marker($name, false)]);
     }
 
-    /**
-     * Replace the markers left in $content with $render(block name).
-     *
-     * @param Closure(string): string $render
-     */
+    /** @param Closure(string, Block): string $render */
     public function fill(string $content, Closure $render): string
     {
         if ([] === $this->markers || !\str_contains($content, $this->prefix)) {
             return $content;
         }
         $output = [];
-        foreach ($this->markers as $marker => $name) {
+        foreach ($this->markers as $marker => [$name, $block]) {
             if (\str_contains($content, $marker)) {
-                $output[$marker] = $render($name);
+                $output[$marker] = $render($name, $block);
             }
         }
 
         return \strtr($content, $output);
+    }
+
+    private function marker(string $name, bool $alternate): string
+    {
+        return $this->prefix . $name . ($alternate ? ':alternate' : '') . "\x1B";
     }
 }
