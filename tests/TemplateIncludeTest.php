@@ -210,38 +210,159 @@ class TemplateIncludeTest extends TestCase
         IncludeResolver::fromConfig(['templates' => $templates], 'd', '/srv/sites/d');
     }
 
-    // ── RZ-26: structural comments inside a function tag ────────────────
+    // ── RZ-26 / 1148: structural comments inside a function tag ─────────
 
-    public function testAnIncludeInsideAnIfIsAParseErrorNamingBothLines(): void
+    public function testAnIncludeInsideAnIfRendersOnlyWhenTheConditionHolds(): void
+    {
+        // the repro: a conditional wrapper that holds an include owned by someone else
+        $this->put('dist/mod_a/view/side.tpl', "<section class=\"side-panel\">a side panel</section>\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "<div class=\"shell\">\n{@if !\$hide_rail='1'}\n    <aside class=\"rail\">\n        <!-- INCLUDE BLOCK: side.tpl -->\n    </aside>\n{/if}\n    <main>{\$body}</main>\n</div>\n");
+
+        $shown = $this->template()->load($page);
+        $shown->assign('body', 'b');
+        $this->assertSame("<div class=\"shell\">\n\n    <aside class=\"rail\">\n<section class=\"side-panel\">a side panel</section>\n    </aside>\n\n    <main>b</main>\n</div>\n", $shown->output());
+
+        $hidden = $this->template()->load($page);
+        $hidden->assign(['body' => 'b', 'hide_rail' => '1']);
+        $this->assertSame("<div class=\"shell\">\n\n    <main>b</main>\n</div>\n", $hidden->output());
+    }
+
+    public function testAnIncludeInEachBranchOfAnElse(): void
+    {
+        $this->put('dist/mod_a/view/yes.tpl', "<b>yes {\$who}</b>\n");
+        $this->put('dist/mod_a/view/no.tpl', "<i>no {\$who}</i>\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$ok}\n<!-- INCLUDE BLOCK: yes.tpl -->\n{@else}\n<!-- INCLUDE BLOCK: no.tpl -->\n{/if}\n");
+
+        $this->assertSame("\n<b>yes A</b>\n\n", $this->renderPage($page, ['ok' => true, 'who' => 'A']));
+        $this->assertSame("\n<i>no A</i>\n\n", $this->renderPage($page, ['ok' => false, 'who' => 'A']));
+    }
+
+    public function testAnIncludeInsideNestedIfs(): void
     {
         $this->put('dist/mod_a/view/part.tpl', "<b>part</b>\n");
-        $page = $this->put('dist/mod_a/view/page.tpl', "<p>\n{@if \$show}\n<!-- INCLUDE BLOCK: part.tpl -->\n{/if}\n</p>\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$a}A\n{@if \$b}\n<!-- INCLUDE BLOCK: part.tpl -->\n{/if}\n{/if}\nend\n");
+
+        $this->assertSame("A\n\n<b>part</b>\n\n\nend\n", $this->renderPage($page, ['a' => true, 'b' => true]));
+        $this->assertSame("A\n\n\nend\n", $this->renderPage($page, ['a' => true, 'b' => false]));
+        $this->assertSame("\nend\n", $this->renderPage($page, ['a' => false, 'b' => true]));
+    }
+
+    public function testAnIncludedFileWithABlockRendersTheAssignedBlockOnlyWhenTheConditionHolds(): void
+    {
+        $this->put('dist/mod_a/view/list.tpl', "<ul>\n<!-- START BLOCK: item -->\n<li>{\$label}</li>\n<!-- END BLOCK: item -->\n</ul>\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$show}\n<nav>\n<!-- INCLUDE BLOCK: list.tpl -->\n</nav>\n{@else}\n<p>none</p>\n{/if}\n");
+
+        foreach ([true, false] as $show) {
+            $source = $this->template()->load($page);
+            $root = $source->getRoot();
+            $root->assign('show', $show);
+            $root->newBlock('item', 'one')->assign('label', 'One');
+            $root->newBlock('item', 'two')->assign('label', 'Two');
+
+            $expected = $show ? "\n<nav>\n<ul>\n<li>One</li>\n<li>Two</li>\n</ul>\n</nav>\n\n" : "\n<p>none</p>\n\n";
+            $this->assertSame($expected, $source->output(), 'show=' . \var_export($show, true));
+        }
+    }
+
+    public function testABlockDirectlyInsideAnIfBranch(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n<i>{\$n}</i>\n<!-- END BLOCK: row -->\n{@else}\nempty\n{/if}\n");
+
+        foreach ([true => "\n<i>1</i>\n\n", false => "\nempty\n\n"] as $x => $expected) {
+            $source = $this->template()->load($page);
+            $source->getRoot()->assign('x', (bool) $x);
+            $source->getRoot()->newBlock('row')->assign('n', '1');
+            $this->assertSame($expected, $source->output());
+        }
+    }
+
+    public function testARecursionBlockInsideAnIf(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "<!-- START BLOCK: node -->\n<li>{\$name}\n{@if \$kids}\n<ul>\n<!-- RECURSION BLOCK: node -->\n</ul>\n{/if}\n</li>\n<!-- END BLOCK: node -->\n");
+
+        $source = $this->template()->load($page);
+        $top = $source->getRoot()->newBlock('node')->assign(['name' => 'top', 'kids' => true]);
+        $top->newBlock('node')->assign(['name' => 'leaf', 'kids' => false]);
+
+        $this->assertSame("<li>top\n\n<ul>\n<li>leaf\n\n</li>\n</ul>\n\n</li>\n", $source->output());
+    }
+
+    public function testAnIncludeInsideAnEachRepeatsItsText(): void
+    {
+        $this->put('dist/mod_a/view/cell.tpl', "[{\$item.value}]\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@each source=\$items as='item'}\n<!-- INCLUDE BLOCK: cell.tpl -->\n{/each}\n");
+
+        $this->assertSame("\n[a]\n\n[b]\n\n", $this->renderPage($page, ['items' => ['a', 'b']]));
+    }
+
+    public function testAValueCannotForgeABlockSlot(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n<i>row</i>\n<!-- END BLOCK: row -->\n{\$v}\n{/if}\n");
+        $source = $this->template()->load($page);
+        $source->getRoot()->assign(['x' => true, 'v' => "\x1Brz-block:0000000000000000:row\x1B"]);
+        $source->getRoot()->newBlock('row');
+
+        $this->assertSame(1, \substr_count($source->output(), '<i>row</i>'));
+    }
+
+    public function testABlockInsideAnEachIsStillAParseErrorNamingBothLines(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "<p>\n{@each source=\$items as='item'}\n<!-- START BLOCK: row -->\n<i></i>\n<!-- END BLOCK: row -->\n{/each}\n</p>\n");
 
         try {
             $this->template()->load($page);
             $this->fail('expected a TemplateException');
         } catch (TemplateException $e) {
-            $this->assertStringContainsString("'INCLUDE BLOCK: part.tpl' at {$page}:3 is inside {@if} opened at {$page}:2", $e->getMessage());
+            $this->assertStringContainsString("'START BLOCK: row' at {$page}:3 is inside {@each} opened at {$page}:2", $e->getMessage());
+            $this->assertStringContainsString('Only {@if} can wrap a block', $e->getMessage());
         }
     }
 
-    public function testABlockInsideAnIfIsAParseError(): void
+    public function testAnUnclosedIfAroundAnIncludeIsAParseError(): void
     {
-        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n<i></i>\n<!-- END BLOCK: row -->\n{/if}\n");
+        $this->put('dist/mod_a/view/part.tpl', "<b>part</b>\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- INCLUDE BLOCK: part.tpl -->\n");
 
         $this->expectException(TemplateException::class);
-        $this->expectExceptionMessage("'START BLOCK: row'");
+        $this->expectExceptionMessage("{@if} opened at {$page}:1 is never closed, and it wraps 'INCLUDE BLOCK: part.tpl' at {$page}:2");
         $this->template()->load($page);
     }
 
-    public function testACommentMentioningAClosingTagDoesNotHideTheError(): void
+    public function testABlockThatClosesTheOuterIfIsAParseError(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n<i></i>\n{/if}\n<!-- END BLOCK: row -->\n");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("{/if} at {$page}:4 closes {@if} opened at {$page}:1, outside block 'row'");
+        $this->template()->load($page);
+    }
+
+    public function testABlockThatHoldsTheOuterElseIsAParseError(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\na\n{@else}\nb\n<!-- END BLOCK: row -->\n{/if}\n");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("{@else} at {$page}:4 belongs to {@if} opened at {$page}:1, outside block 'row'");
+        $this->template()->load($page);
+    }
+
+    public function testABlockEndingInsideItsOwnOpenIfIsAParseError(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "<!-- START BLOCK: row -->\n{@if \$x}\n<!-- INCLUDE BLOCK: part.tpl -->\n<!-- END BLOCK: row -->\n{/if}\n");
+        $this->put('dist/mod_a/view/part.tpl', "<b>part</b>\n");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("'END BLOCK: row' at {$page}:4 is inside {@if} opened at {$page}:2");
+        $this->template()->load($page);
+    }
+
+    public function testACommentMentioningAClosingTagDoesNotCloseTheIf(): void
     {
         $this->put('dist/mod_a/view/part.tpl', "<b>part</b>\n");
         $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n{# old: {/if} }\n<!-- INCLUDE BLOCK: part.tpl -->\n{/if}\n");
 
-        $this->expectException(TemplateException::class);
-        $this->expectExceptionMessage('is inside {@if}');
-        $this->template()->load($page);
+        $this->assertSame("\n", $this->renderPage($page, ['x' => false]));
+        $this->assertSame("\n\n<b>part</b>\n\n", $this->renderPage($page, ['x' => true]));
     }
 
     public function testACommentedOutIfDoesNotMakeALaterIncludeAnError(): void
@@ -262,6 +383,17 @@ class TemplateIncludeTest extends TestCase
         $source->assign('x', true);
 
         $this->assertSame("x\n{@unknown}\n<b>part</b>\n", $source->output());
+    }
+
+    /**
+     * @param array<string, mixed> $vars
+     */
+    private function renderPage(string $page, array $vars): string
+    {
+        $source = $this->template()->load($page);
+        $source->getRoot()->assign($vars);
+
+        return $source->output();
     }
 
     private function resolver(): IncludeResolver
