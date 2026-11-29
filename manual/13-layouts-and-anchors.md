@@ -92,28 +92,45 @@ Content pushed to an anchor that no template printed is not shown.
 `$this->getTemplate()->anchors()->unresolved()` lists such anchors (for example, a component that
 pushes to `body.overlays` on a site whose layout has no such anchor).
 
-## 5. Rule: a function tag cannot wrap a block or an include (RZ-26)
+## 5. Includes and blocks inside a function tag (RZ-26, 1148)
 
 ```html
-{@if $show}
-<!-- INCLUDE BLOCK: part.tpl -->     ← TemplateException
+<div class="shell">
+{@if !$hide_rail='1'}
+    <aside class="rail">
+        <!-- INCLUDE BLOCK: @layout/side/a.tpl -->
+        <!-- INCLUDE BLOCK: @layout/side/b.tpl -->
+    </aside>
 {/if}
+</div>
 ```
 
 Blocks (`START` / `END`, `TEMPLATE`, `WRAPPER`, `RECURSION`, `USE`) and `INCLUDE BLOCK` lines are
-resolved while the file is **parsed**, before any `{@if}` runs. The include was always printed,
-and the `{/if}` was silently dropped. This is now a parse error. The message names the line of the
-block comment and the line of the open tag:
+resolved while the file is **parsed**, before any `{@if}` runs. Inside an open function tag:
+
+- **An include** joins the enclosed text, as if its lines were written in place. Inside `{@if}` it
+  renders only when the branch is taken (also in `{@else}` and nested `{@if}`s); inside `{@each}` it
+  repeats per item. It is still resolved at parse time, so a missing file throws even in a branch that
+  is not taken.
+- **A block** may sit inside `{@if}`, directly or in an included file. It is parsed as usual
+  (`newBlock()` works whatever the condition) and its entities print where it stands only when that
+  branch is taken.
+
+Before RZ-26 the include always printed and the `{/if}` was dropped; RZ-27 made every such line a
+parse error; 1148 gives them the meaning above. What cannot work stays a `TemplateException` that
+names the line of the block comment and the line of the open tag:
+
+| Template | Why it fails |
+|---|---|
+| A block inside `{@each}`, `{@repeat}` or `{@push}` | they repeat or move their body; move the block outside, or include a file with no blocks |
+| A block whose text has the `{/if}` or `{@else}` of an `{@if}` opened outside it | a block must open and close in one branch |
+| `END BLOCK` while a tag opened in that block is open | close the tag first |
+| An open tag around an include or a block that is never closed | close it |
+| One block name in both branches of an `{@if}` | one name per parent, as everywhere |
 
 ```
-'INCLUDE BLOCK: part.tpl' at …/page.tpl:3 is inside {@if} opened at …/page.tpl:2. …
+'START BLOCK: row' at …/page.tpl:3 is inside {@each} opened at …/page.tpl:2. Only {@if} can wrap a block: …
 ```
-
-Fixes, in order of preference:
-
-1. Move the condition into the included file.
-2. Make the markup a block and render it from the controller (`newBlock()`).
-3. Push it: `{@if $show}{@push to="body.overlays"}…{/push}{/if}`.
 
 Only tags whose plugin encloses content count (`{@if}`, `{@push}`, `{@repeat}`, …). An unknown
 `{@tag}` prints as text, as before.
