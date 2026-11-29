@@ -347,31 +347,47 @@ class TemplateIncludeTest extends TestCase
         $this->template()->load($page);
     }
 
-    public function testPairedChildCannotMixStartAndWrapper(): void
+    public function testPairedChildCanUseStartAndWrapperInEitherOrder(): void
     {
-        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
-            {@if $x}
-            <!-- START BLOCK: row -->
+        $direct = <<<'TPL'
             <!-- START BLOCK: detail -->
-            direct
+            direct {$value}
             <!-- END BLOCK: detail -->
-            <!-- END BLOCK: row -->
-            {@else}
-            <!-- START BLOCK: row -->
+            TPL;
+        $wrapped = <<<'TPL'
             <!-- WRAPPER BLOCK: detail -->
             <div>
             <!-- START BLOCK: detail -->
-            wrapped
+            wrapped {$value}
             <!-- END BLOCK: detail -->
             </div>
             <!-- END BLOCK: detail -->
-            <!-- END BLOCK: row -->
-            {/if}
-            TPL);
+            TPL;
 
-        $this->expectException(TemplateException::class);
-        $this->expectExceptionMessage('Paired block "/row" has incompatible child "detail" (START and WRAPPER).');
-        $this->template()->load($page);
+        foreach ([[$direct, $wrapped], [$wrapped, $direct]] as [$first, $second]) {
+            $page = $this->put('dist/mod_a/view/page.tpl', <<<TPL
+                {@if \$x}
+                <!-- START BLOCK: row -->
+                {$first}
+                <!-- END BLOCK: row -->
+                {@else}
+                <!-- START BLOCK: row -->
+                {$second}
+                <!-- END BLOCK: row -->
+                {/if}
+                TPL);
+            $source = $this->template()->load($page);
+            $root = $source->getRoot();
+            $row = $root->newBlock('row');
+            $row->newBlock('detail', 'first')->assign('value', 'one');
+            $row->newBlock('detail', 'second')->assign('value', 'two');
+
+            foreach ([true, false, true] as $x) {
+                $root->assign('x', $x);
+                $isDirect = $x === ($first === $direct);
+                $this->assertSame($isDirect ? "\ndirect one\ndirect two\n" : "\n<div>\nwrapped one\nwrapped two\n</div>\n", $source->output());
+            }
+        }
     }
 
     public function testDuplicateStartsStillFailUnlessTheyAreOppositeBranchesOfTheSameIf(): void
@@ -577,12 +593,28 @@ class TemplateIncludeTest extends TestCase
         $this->template()->load($page);
     }
 
+    public function testCommentsInMultilineElseOfLocalAndTopLevelIf(): void
+    {
+        $body = "{@if \$x}yes{@else\n{# ignore {/if} {# ignore\nmore }\n}no{/if}";
+        foreach ([false, true] as $inBlock) {
+            $markup = $inBlock ? "<!-- START BLOCK: row -->\n{$body}\n<!-- END BLOCK: row -->" : $body;
+            $page = $this->put('dist/mod_a/view/page.tpl', $markup);
+            $source = $this->template()->load($page);
+            $root = $source->getRoot();
+            $entity = $inBlock ? $root->newBlock('row') : $root;
+            foreach ([true => 'yes', false => 'no'] as $x => $expected) {
+                $entity->assign('x', (bool) $x);
+                $this->assertSame($expected . ($inBlock ? "\n" : ''), $source->output());
+            }
+        }
+    }
+
     public function testDirectiveCannotInterruptAMultilineBareElseCandidate(): void
     {
         $this->put('dist/mod_a/view/empty.tpl', "\n");
         $cases = [
-            ["<!-- START BLOCK: child -->\nchild\n<!-- END BLOCK: child -->", 'START BLOCK'],
-            ['<!-- INCLUDE BLOCK: empty.tpl -->', 'INCLUDE BLOCK'],
+            ["<!-- START BLOCK: child -->\nchild\n<!-- END BLOCK: child -->", "'START BLOCK: child'"],
+            ['<!-- INCLUDE BLOCK: empty.tpl -->', "'INCLUDE BLOCK: empty.tpl'"],
         ];
         foreach ($cases as [$directive, $kind]) {
             $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n{@else\n{$directive}\n}\n<!-- END BLOCK: row -->\n{/if}\n");

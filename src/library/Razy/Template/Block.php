@@ -127,7 +127,7 @@ class Block
                             $scope->admit($matches[1], \trim($matches[3]), $reader->where());
                         } elseif ($concat) {
                             // Flush accumulated text before processing a structural tag
-                            $scope->finishText($matches[1], $reader->where());
+                            $scope->finishText($matches[1], \trim($matches[3]), $reader->where());
                             $this->structure[] = $concat;
                             $concat = '';
                         }

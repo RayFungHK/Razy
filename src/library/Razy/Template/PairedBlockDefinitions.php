@@ -72,8 +72,17 @@ trait PairedBlockDefinitions
             }
         }
         foreach ($childKinds as $name => $kinds) {
-            if ((isset($kinds['RECURSION']) && \count($kinds) > 1) || isset($kinds['START'], $kinds['WRAPPER'])) {
+            if ((isset($kinds['RECURSION']) && \count($kinds) > 1)) {
                 throw new TemplateException(\sprintf('Paired block "%s" has incompatible child "%s" (%s). Use distinct names in the two branches.', $this->path, $name, \implode(' and ', \array_keys($kinds))));
+            }
+            if (isset($children['START'][$name], $children['WRAPPER'][$name])) {
+                $wrapper = $children['WRAPPER'][$name];
+                $inner = $wrapper->blocks[$name] ?? null;
+                if ($inner && 'START' === $inner->type && $inner->parent === $wrapper) {
+                    $children['START'][$name]->pairWith($inner);
+                } else {
+                    throw new TemplateException(\sprintf('Paired block "%s" has a wrapper child "%s" without a matching inner START.', $this->path, $name));
+                }
             }
         }
     }

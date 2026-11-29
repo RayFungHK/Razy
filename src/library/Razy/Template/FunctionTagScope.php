@@ -149,10 +149,10 @@ final class FunctionTagScope
     }
 
     /** A structural directive can end the current text segment. */
-    public function finishText(string $kind, string $where): void
+    public function finishText(string $kind, string $name, string $where): void
     {
         if (null !== $this->outerDividerAt && 'END' !== $kind) {
-            throw new TemplateException(\sprintf('%s BLOCK at %s interrupts a possible {@else} begun at %s. Complete the tag before the directive.', $kind, $where, $this->outerDividerAt));
+            throw new TemplateException(\sprintf("'%s BLOCK: %s' at %s interrupts a possible {@else} begun at %s. Complete the tag before the directive.", $kind, $name, $where, $this->outerDividerAt));
         }
         $this->outerDividerAt = null;
     }
@@ -197,7 +197,8 @@ final class FunctionTagScope
             $open = $match['open'][0];
             if (null !== $match['pending'][0]) {
                 $this->noteQuotedClosers($tag, $tagWhere);
-                $quote = $match['pending'][0][0] ?? '';
+                $this->inTagComment = isset($match['dividerComment'][0]);
+                $quote = $this->inTagComment ? '' : ($match['pending'][0][0] ?? '');
                 // An LF already consumed any preceding escape. Keep only the opener and quote
                 // to avoid rescanning earlier argument text on every continuation line.
                 $prefix = \str_ends_with($tag, "\n") ? '{@' . $open . ' ' . $quote : $tag;
