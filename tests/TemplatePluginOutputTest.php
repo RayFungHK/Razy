@@ -9,6 +9,7 @@ use PHPUnit\Framework\TestCase;
 use Razy\Http\SecurityHeaders;
 use Razy\Template;
 use Razy\Template\Entity;
+use ReflectionProperty;
 
 /**
  * RZ-28: a function plugin's output is final. The `{$…}` pass reads the
@@ -25,10 +26,11 @@ class TemplatePluginOutputTest extends TestCase
         $this->dir = \sys_get_temp_dir() . '/razy_plugin_out_' . \bin2hex(\random_bytes(4));
         \mkdir($this->dir . '/plugins', 0o777, true);
         // A plugin that prints a parameter's value as it is (like any plugin that echoes data).
-        \file_put_contents($this->dir . '/plugins/function.echoval.php', <<<'PHP'
+        $plugin = <<<'PHP'
             <?php
             return function (...$arguments) {
                 return new class(...$arguments) extends Razy\Template\Plugin\TFunction {
+                    protected bool $templateOutput = false;
                     protected array $allowedParameters = ['value' => ''];
 
                     protected function processor(Razy\Template\Entity $entity, array $parameters = [], array $arguments = [], string $wrappedText = ''): ?string
@@ -37,7 +39,9 @@ class TemplatePluginOutputTest extends TestCase
                     }
                 };
             };
-            PHP);
+            PHP;
+        \file_put_contents($this->dir . '/plugins/function.echoval.php', $plugin);
+        \file_put_contents($this->dir . '/plugins/function.echosource.php', \str_replace('$templateOutput = false;', '$templateOutput = true;', $plugin));
         Template::addPluginFolder(SYSTEM_ROOT . '/src/plugins/Template');
         Template::addPluginFolder($this->dir . '/plugins');
         SecurityHeaders::setCurrent(null);
@@ -103,6 +107,25 @@ class TemplatePluginOutputTest extends TestCase
     {
         $html = $this->render("{@repeat length=1}{@if \$on}{\$v}|{@echoval value=\$v}{/if}{/repeat}\n", ['on' => true, 'v' => '{$secret}', 'secret' => 'LEAK']);
         $this->assertSame("{\$secret}|[{\$secret}]\n", $html);
+    }
+
+    public function testPluginOutputContainingTheSlotMarkerStaysLiteral(): void
+    {
+        $page = (new Template())->load($this->put('t.tpl', <<<'TPL'
+            {@if $x}
+            <!-- START BLOCK: row -->
+            <i>row</i>
+            <!-- END BLOCK: row -->
+            {/if}H{@echoval value=$v}T{@echosource value=$v}{@if $x}H{@echoval value=$v}{/if}
+            TPL));
+        $root = $page->getRoot();
+        $block = (new ReflectionProperty(Entity::class, 'block'))->getValue($root);
+        $slots = (new ReflectionProperty($block, 'slots'))->getValue($block);
+        $marker = (new ReflectionProperty($slots, 'prefix'))->getValue($slots) . "row\x1B";
+        $root->assign(['x' => true, 'v' => $marker]);
+        $root->newBlock('row');
+
+        $this->assertSame("\n<i>row</i>\nH[{$marker}]T[{$marker}]H[{$marker}]", $page->output());
     }
 
     /**

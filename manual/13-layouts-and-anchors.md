@@ -140,16 +140,22 @@ names the line of the block comment and the line of the open tag:
 | `END BLOCK` while a tag opened in that block is open | close the tag first |
 | An open tag around an include or a block that is never closed | close it |
 | One block name in both branches of an `{@if}` (a `START` twice, or `USE` / `RECURSION` naming two different blocks) | one name per parent; the same `RECURSION` in both branches is fine |
-| A closer that crosses an open tag, such as `{/if}` while an inner `{@each}` is open, when they wrap an include or a block | close the inner tag first (around plain text it closes nothing, as at render time) |
+| A closer that crosses an open tag, such as `{/if}` while an inner `{@each}` is open | close tags innermost-first. This applies around plain text too |
 | A `START BLOCK` with no `END BLOCK` before the end of the file | add it (before, PHP failed with an `Error`) |
 
 ```
 'START BLOCK: row' at …/page.tpl:3 is inside {@each} opened at …/page.tpl:2. Only {@if} can wrap a block: …
 ```
 
-Only tags whose plugin encloses content count (`{@if}`, `{@push}`, `{@repeat}`, …). An unknown
-`{@tag}` prints as text, as before. A `{/name}` inside a quoted argument (`{@def "x" "{/if}"}`) is part
-of its tag and closes nothing, as at render time.
+Only tags whose plugin encloses content count (`{@if}`, `{@push}`, `{@repeat}`, …). An unknown opener
+`{@tag}` prints as text and takes no arguments. Recognized tags later in the text still take effect.
+A `{/name}` inside a quoted argument (`{@def "x" "{/if}"}`) is part
+of its argument and closes nothing. This applies after an escaped quote and across line breaks.
+Finish the function tag before a block or INCLUDE directive.
+A quote after a backslash stays within the value when another argument character follows.
+Before whitespace, the tag end, a condition separator or closing parenthesis, or the end of
+the argument, it closes the value and keeps the trailing backslash. The value keeps escapes
+as written.
 
 ## 6. API
 

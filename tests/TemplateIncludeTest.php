@@ -10,6 +10,7 @@
 namespace Razy\Tests;
 
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Razy\Exception\ConfigurationException;
 use Razy\Exception\TemplateException;
@@ -53,6 +54,43 @@ class TemplateIncludeTest extends TestCase
         yield 'empty layout path' => [['layout_path' => ' ']];
         yield 'layout path not a string' => [['layout_path' => 1]];
         yield 'strict not a bool' => [['strict_include' => 'no']];
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function crossingClosers(): iterable
+    {
+        $block = "\n<!-- START BLOCK: row -->\n<i>row</i>\n<!-- END BLOCK: row -->\n";
+
+        yield 'plain text' => [
+            "{@if \$x}\n{@each source=\$items as='i'}a{/if}\nb\n{/each}",
+            '{/if} at %s:2 closes {@if} opened at %s:1 while {@each} opened at %s:2 is still open',
+        ];
+        yield 'multiline opener keeps its first line' => [
+            "{@if\n \$x}\n{@each source=\$items as='i'}a{/if}\nb\n{/each}",
+            '{/if} at %s:3 closes {@if} opened at %s:1 while {@each} opened at %s:3 is still open',
+        ];
+        yield 'before a block' => [
+            "{@if \$x}\n{@each source=\$items as='i'}a{/if}" . $block . '{/each}',
+            '{/if} at %s:2 closes {@if} opened at %s:1 while {@each} opened at %s:2 is still open',
+        ];
+        yield 'each closer crosses an if' => [
+            "{@each source=\$items as='i'}\n{@if \$x}a{/each}" . $block . '{/if}',
+            '{/each} at %s:2 closes {@each} opened at %s:1 while {@if} opened at %s:2 is still open',
+        ];
+        yield 'each closer inside two ifs' => [
+            "{@if \$x}\n{@each source=\$items as='i'}\n{@if \$x}a{/each}\n{/if}\n" . $block . '{/if}',
+            '{/each} at %s:3 closes {@each} opened at %s:2 while {@if} opened at %s:3 is still open',
+        ];
+        yield 'two potential targets' => [
+            "{@if \$x}\n{@if \$x}\n{@each source=\$items as='i'}a{/if}{/if}" . $block . '{/each}',
+            '{/if} at %s:3 closes {@if} opened at %s:2 while {@each} opened at %s:3 is still open',
+        ];
+        yield 'crosses the inner tag and a block boundary' => [
+            "{@if \$x}\n<!-- START BLOCK: row -->\n{@each source=\$items as='i'}a{/if}\n<!-- END BLOCK: row -->\n{/if}",
+            '{/if} at %s:3 closes {@if} opened at %s:1 while {@each} opened at %s:3 is still open',
+        ];
     }
 
     public function testRelativeIncludeStillWorks(): void
@@ -207,7 +245,7 @@ class TemplateIncludeTest extends TestCase
         $this->assertSame('/opt/shared', $resolver->getLayoutRoot());
     }
 
-    #[\PHPUnit\Framework\Attributes\DataProvider('badConfig')]
+    #[DataProvider('badConfig')]
     public function testFromConfigRejectsBadValues(mixed $templates): void
     {
         $this->expectException(ConfigurationException::class);
@@ -304,8 +342,8 @@ class TemplateIncludeTest extends TestCase
         $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n<i>row</i>\n<!-- END BLOCK: row -->\n[{\$v}]\n{/if}\n");
         $source = $this->template()->load($page);
         // the real marker of this parse: a value carrying it is substituted after the slots are filled
-        $marker = $this->slotPrefix($source) . "row\x1B";
-        $source->getRoot()->assign(['x' => true, 'v' => $marker]);
+        $marker = $this->slotPrefix($source) . "row\x1B" . '{@if 1}Z{/if}{$secret}';
+        $source->getRoot()->assign(['x' => true, 'v' => $marker, 'secret' => 'hidden']);
         $source->getRoot()->newBlock('row');
 
         $this->assertSame("\n<i>row</i>\n[{$marker}]\n\n", $source->output());
@@ -340,6 +378,22 @@ class TemplateIncludeTest extends TestCase
 
         $this->expectException(TemplateException::class);
         $this->expectExceptionMessage("{@if} opened at {$page}:1 is never closed, and it wraps 'INCLUDE BLOCK: part.tpl' at {$page}:2");
+        $this->template()->load($page);
+    }
+
+    public function testACloserInsideABlockNamesTheNearestOuterIf(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@if $x}
+            {@if $y}
+            <!-- START BLOCK: row -->
+            {/if}
+            <!-- END BLOCK: row -->
+            {/if}
+            TPL);
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("{/if} at {$page}:4 closes {@if} opened at {$page}:2, outside block 'row'. A block inside {@if} must open and close in one branch.");
         $this->template()->load($page);
     }
 
@@ -435,11 +489,215 @@ class TemplateIncludeTest extends TestCase
         }
     }
 
-    public function testACrossingCloserAroundTextOnlyStillLoads(): void
+    #[DataProvider('crossingClosers')]
+    public function testCrossingClosersAreParseErrors(string $markup, string $message): void
     {
-        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n{@each source=\$items as='i'}a{/if}\nb\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', $markup);
 
-        $this->assertIsString($this->renderPage($page, ['x' => true, 'items' => []]));
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage(\sprintf($message, $page, $page, $page));
+        $this->template()->load($page);
+    }
+
+    public function testACrossingCloserReportsBothFilesWhenItIsInAnInclude(): void
+    {
+        $part = $this->put('dist/mod_a/view/part.tpl', "{@each source=\$items as='i'}a\n{/if}\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- INCLUDE BLOCK: part.tpl -->\nz{/each}\n");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("{/if} at {$part}:2 closes {@if} opened at {$page}:1 while {@each} opened at {$part}:1 is still open");
+        $pageWithDotSegment = \dirname($page) . '/./' . \basename($page);
+        $this->template()->load($pageWithDotSegment);
+    }
+
+    public function testUnknownTagWithUnquotedBraceCannotRunAQuotedEnclosure(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@foo "{@each source=$items as='i'}" {
+            [{$i.value}]{@if $x}
+            <!-- START BLOCK: row -->
+            <i>row</i>
+            <!-- END BLOCK: row -->
+            {/if}
+            {/each}
+            TPL);
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("'START BLOCK: row' at {$page}:3 is inside {@each} opened at {$page}:1");
+        $this->template()->load($page);
+    }
+
+    public function testUnknownMalformedTagDoesNotSupplyAnEachToTheRenderer(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@if $x}{@foo "{@each source=$items as='i'}" {a{/if}{/each}
+            TPL);
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("{/if} at {$page}:1 closes {@if} opened at {$page}:1 while {@each} opened at {$page}:1 is still open");
+        $this->template()->load($page);
+    }
+
+    public function testUnknownTagWithAnApostropheIsLiteral(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "a {@foo don't} b\n{@if \$x}t{/if}");
+
+        $this->assertSame("a {@foo don't} b\nt", $this->renderPage($page, ['x' => true]));
+    }
+
+    public function testUnknownIncludeTextCannotHideACloserAcrossAFileBoundary(): void
+    {
+        $this->put('dist/mod_a/view/part.tpl', '{@foo "');
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@each source=$items as='i'}
+            <!-- INCLUDE BLOCK: part.tpl -->
+            {/each}"}{@if $x}
+            <!-- START BLOCK: row -->
+            <i>row</i>
+            <!-- END BLOCK: row -->
+            {/if}
+            {/each}
+            TPL);
+        $source = $this->template()->load($page);
+        $source->getRoot()->assign(['x' => true, 'items' => ['a', 'b', 'c']]);
+        $source->getRoot()->newBlock('row');
+
+        $this->assertSame(1, \substr_count($source->output(), '<i>row</i>'));
+    }
+
+    public function testAQuotedValueCanEndInASingleBackslash(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@def "p" "C:\"}[{$p}]{@if $x}t{/if} "tail"
+            TPL);
+
+        $this->assertSame('[C:\]t "tail"', $this->renderPage($page, ['x' => true]));
+    }
+
+    public function testAnEscapedQuoteKeepsACloserInsideTheArgument(): void
+    {
+        $tag = '{@def "l" "a\"{/if}"}';
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}{$tag}\n<!-- START BLOCK: row -->\n<i>row</i>\n<!-- END BLOCK: row -->\n{/if}\nend\n");
+
+        $source = $this->template()->load($page);
+        $source->getRoot()->assign('x', 0);
+        $source->getRoot()->newBlock('row');
+
+        $this->assertSame("\nend\n", $source->output());
+
+        $source->getRoot()->assign('x', 1);
+        $this->assertSame("\n<i>row</i>\n\nend\n", $source->output());
+        $this->assertSame('a\"{/if}', $source->getRoot()->getValue('l'));
+    }
+
+    public function testAQuotedCloserOnTheNextLineDoesNotCloseTheIf(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@if $x}{@def name='label' value='before
+            {/if} after'}
+            <!-- START BLOCK: row -->
+            <i>row</i>
+            <!-- END BLOCK: row -->
+            {/if}
+            end
+            TPL);
+
+        foreach ([true, false] as $x) {
+            $source = $this->template()->load($page);
+            $source->getRoot()->assign('x', $x);
+            $source->getRoot()->newBlock('row');
+            $this->assertSame($x ? 1 : 0, \substr_count($source->output(), '<i>row</i>'));
+            $this->assertSame($x ? "before\n{/if} after" : null, $source->getRoot()->getValue('label'));
+        }
+    }
+
+    public function testAMultilineNamedArgumentKeepsEqualsInItsValue(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@def name="label" value="before
+            x=y"}[{$label}]
+            TPL);
+
+        $this->assertSame("[before\nx=y]", $this->renderPage($page, []));
+    }
+
+    public function testAMultilineArgumentCannotHideAnEachAroundABlock(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@each source=$items as='i'}{@def name='label' value='before
+            {/each} after'}
+            {@if $x}
+            <!-- START BLOCK: row -->
+            <i>row</i>
+            <!-- END BLOCK: row -->
+            {/if}
+            {/each}
+            TPL);
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("'START BLOCK: row' at {$page}:4 is inside {@each} opened at {$page}:1");
+        $this->template()->load($page);
+    }
+
+    public function testMalformedQuotedArgumentsCannotExposeACloser(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@each source=$items as='i'}{@def "l" "a\" "{/each}"}
+            {@if $x}
+            <!-- START BLOCK: row -->
+            <i>row</i>
+            <!-- END BLOCK: row -->
+            {/if}
+            {/each}
+            TPL);
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("'START BLOCK: row' at {$page}:3 is inside {@each} opened at {$page}:1");
+        $this->template()->load($page);
+    }
+
+    public function testAnUnterminatedQuotedArgumentNamesTheFunctionTagAndItsLocation(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@def name='label' value='before\n{/if} after\n");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("Unterminated quoted argument in {@def} started at {$page}:1");
+        $this->template()->load($page);
+    }
+
+    public function testABlockCannotInterruptAQuotedArgument(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@def name='label' value='before
+            <!-- START BLOCK: row -->
+            content
+            <!-- END BLOCK: row -->
+            after'}
+            TPL);
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("'START BLOCK: row' at {$page}:2 interrupts {@def} started at {$page}:1");
+        $this->template()->load($page);
+    }
+
+    public function testAnEscapedQuoteKeepsAnElseInsideTheArgument(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@if $x}{@def name="label" value="a\"{@else}"}yes{@else}no{/if}
+            TPL);
+
+        $this->assertSame('yes', $this->renderPage($page, ['x' => true]));
+        $this->assertSame('no', $this->renderPage($page, ['x' => false]));
+    }
+
+    public function testAQuotedCloserAloneLeavesTheIfUnclosed(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@if $x}{@def name="label" value="{/if}"}tail
+            TPL);
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("{@if} opened at {$page}:1 is never closed. The quoted {/if} at {$page}:1 is argument text.");
+        $this->template()->load($page);
     }
 
     public function testPushesFromABlockInAKeptBranchRegisterInTemplateOrder(): void
@@ -517,7 +775,7 @@ class TemplateIncludeTest extends TestCase
         $path = $this->dir . '/' . $relative;
         \file_put_contents($path, $content);
 
-        return $path;
+        return \realpath($path) ?: $path;
     }
 
     private function rmdir(string $dir): void
