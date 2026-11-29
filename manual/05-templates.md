@@ -86,9 +86,10 @@ dist's shared layout folder (dist.php `'templates' => ['layout_path' => 'layout'
 must reference other layout files as `@layout/…`, never relatively. A path that does not resolve throws
 `TemplateException` (RZ-11); before RZ-11 it was skipped silently.
 
-A block or INCLUDE line cannot sit inside an open function tag such as `{@if}`: blocks and includes are
-resolved while the file is parsed, before any condition runs. Since RZ-27 that is a `TemplateException`
-naming both lines (before, the include always rendered and the `{/if}` was dropped, RZ-26). For page
+An INCLUDE line inside an open function tag such as `{@if}` joins the enclosed text, so the included
+markup renders only when the branch is taken. A block may sit inside `{@if}` (directly or in an included
+file) and prints only in the chosen branch; inside `{@each}`, `{@repeat}` or `{@push}` it is a
+`TemplateException` naming both lines (1148; RZ-26 / RZ-27 made every such line an error). For page
 shells, scripts and styles that only some pages need, use the site layout and `{@anchor}` / `{@push}`:
 [13-layouts-and-anchors.md](13-layouts-and-anchors.md).
 
