@@ -40,7 +40,7 @@ final class FunctionTagScope
      * One tag in a line, as Entity::FUNCTION_TAG_PATTERN reads it: a quoted argument is part of its tag,
      * so a `{/name}` inside quotes closes nothing. An opening tag may continue on the next line.
      */
-    private const TAG_PATTERN = '/\.(*SKIP)(*FAIL)|{(?:@(?<open>\w+)(?:(?<q>[\'"])(?:\\\\.|(?!\k<q>).)*\k<q>|[^{}])*}?|\/(?<close>\w+)}|#[^}]*(?:}|$))/';
+    private const TAG_PATTERN = '/\.(*SKIP)(*FAIL)|{(?:@(?<open>\w+)(?:(?<q>[\'"])(?:\\\.|(?!\k<q>).)*\k<q>|[^{}])*}?|\/(?<close>\w+)}|#[^}]*(?:}|$))/';
 
     /** Function tags that print at most one branch of their body, unchanged: a block may sit inside them */
     private const BRANCH_TAGS = ['if'];

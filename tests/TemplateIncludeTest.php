@@ -421,8 +421,8 @@ class TemplateIncludeTest extends TestCase
     {
         $this->put('dist/mod_a/view/part.tpl', "<b>part</b>\n");
         $cases = [
-            "{@if \$x}\n{@each source=\$items as='i'}\n<!-- INCLUDE BLOCK: part.tpl -->\n{/if}\n" => "{/if} at %s:4 closes {@if} opened at %s:1 while {@each} opened at %s:2 is still open",
-            "{@each source=\$items as='i'}\n{@if \$x}\n<!-- INCLUDE BLOCK: part.tpl -->\n{/each}\n" => "{/each} at %s:4 closes {@each} opened at %s:1 while {@if} opened at %s:2 is still open",
+            "{@if \$x}\n{@each source=\$items as='i'}\n<!-- INCLUDE BLOCK: part.tpl -->\n{/if}\n" => '{/if} at %s:4 closes {@if} opened at %s:1 while {@each} opened at %s:2 is still open',
+            "{@each source=\$items as='i'}\n{@if \$x}\n<!-- INCLUDE BLOCK: part.tpl -->\n{/each}\n" => '{/each} at %s:4 closes {@each} opened at %s:1 while {@if} opened at %s:2 is still open',
         ];
         foreach ($cases as $tpl => $message) {
             $page = $this->put('dist/mod_a/view/p' . \md5($tpl) . '.tpl', $tpl);
