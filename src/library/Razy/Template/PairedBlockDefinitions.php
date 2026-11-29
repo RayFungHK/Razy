@@ -30,14 +30,17 @@ trait PairedBlockDefinitions
     /** @var array<string, self> Active recursion targets by logical child name */
     private array $recursionTargets = [];
 
+    /** The logical START used for lookup when this wrapper is paired with a direct child. */
+    private ?self $pairedStart = null;
+
     private function findChild(string $name): ?self
     {
         if (isset($this->blocks[$name])) {
-            return $this->blocks[$name];
+            return $this->blocks[$name]->pairedStart ?? $this->blocks[$name];
         }
         foreach ($this->definitions ?? [] as $definition) {
             if (isset($definition->blocks[$name])) {
-                return $definition->blocks[$name];
+                return $definition->blocks[$name]->pairedStart ?? $definition->blocks[$name];
             }
         }
 
@@ -72,18 +75,24 @@ trait PairedBlockDefinitions
             }
         }
         foreach ($childKinds as $name => $kinds) {
-            if ((isset($kinds['RECURSION']) && \count($kinds) > 1)) {
+            if (isset($kinds['RECURSION']) && \count($kinds) > 1) {
                 throw new TemplateException(\sprintf('Paired block "%s" has incompatible child "%s" (%s). Use distinct names in the two branches.', $this->path, $name, \implode(' and ', \array_keys($kinds))));
             }
             if (isset($children['START'][$name], $children['WRAPPER'][$name])) {
-                $wrapper = $children['WRAPPER'][$name];
-                $inner = $wrapper->blocks[$name] ?? null;
-                if ($inner && 'START' === $inner->type && $inner->parent === $wrapper) {
-                    $children['START'][$name]->pairWith($inner);
-                } else {
-                    throw new TemplateException(\sprintf('Paired block "%s" has a wrapper child "%s" without a matching inner START.', $this->path, $name));
-                }
+                $this->pairWrappedStart($children['START'][$name], $children['WRAPPER'][$name], $name);
             }
+        }
+    }
+
+    private function pairWrappedStart(self $start, self $wrapper, string $name): void
+    {
+        foreach ($wrapper->definitions ?? [$wrapper] as $definition) {
+            $inner = $definition->blocks[$name] ?? null;
+            if (!$inner || 'START' !== $inner->type || $inner->parent !== $definition) {
+                throw new TemplateException(\sprintf('Paired block "%s" has a wrapper child "%s" without a matching inner START.', $this->path, $name));
+            }
+            $start->pairWith($inner);
+            $definition->pairedStart = $start;
         }
     }
 }

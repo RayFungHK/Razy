@@ -49,7 +49,7 @@ final class FunctionTagScope
 
     private ?string $outerDividerAt = null;
 
-    /** @var array{tag: string, text: string, where: string, quoted: bool}|null */
+    /** @var array{tag: string, text: string, where: string, quoted: bool, commentAt: string|null}|null */
     private ?array $pending = null;
 
     /**
@@ -135,6 +135,9 @@ final class FunctionTagScope
      */
     public function assertClosed(): void
     {
+        if (null !== ($this->pending['commentAt'] ?? null)) {
+            $this->unexpectedBrace('else', $this->pending['where'], $this->pending['commentAt']);
+        }
         if ($this->pending['quoted'] ?? false) {
             throw new TemplateException(\sprintf('Unterminated quoted argument in {@%s} started at %s.', $this->pending['tag'], $this->pending['where']));
         }
@@ -173,6 +176,10 @@ final class FunctionTagScope
             if (false === $end) {
                 return;
             }
+            $commentAt = $this->pending['commentAt'] ?? null;
+            if (null !== $commentAt && \substr($line, \max(0, $end - 4), 5) === '{/if}') {
+                $this->unexpectedBrace('else', $this->pending['where'], $commentAt);
+            }
             $this->inTagComment = false;
             $line = \substr($line, $end + 1);
         }
@@ -197,21 +204,33 @@ final class FunctionTagScope
             $open = $match['open'][0];
             if (null !== $match['pending'][0]) {
                 $this->noteQuotedClosers($tag, $tagWhere);
-                $this->inTagComment = isset($match['dividerComment'][0]);
-                $quote = $this->inTagComment ? '' : ($match['pending'][0][0] ?? '');
-                // An LF already consumed any preceding escape. Keep only the opener and quote
-                // to avoid rescanning earlier argument text on every continuation line.
-                $prefix = \str_ends_with($tag, "\n") ? '{@' . $open . ' ' . $quote : $tag;
-                $this->pending = ['tag' => $open, 'text' => $prefix, 'where' => $tagWhere, 'quoted' => '' !== $quote];
+                $this->rememberPending($match, $tag, $tagWhere, $where, 0 === $at ? ($pending['commentAt'] ?? null) : null);
                 continue;
             }
             if (null !== $match['close'][0]) {
                 $this->close($match['close'][0], $tagWhere);
                 continue;
             }
-            $this->trackOpener($open, $match['unquotedBrace'][0], $tag, $tagWhere, $where, $line, $offset);
+            $this->trackOpener($open, $match['unquotedBrace'][0], $tag, $tagWhere, 0 === $at ? ($pending['commentAt'] ?? $where) : $where, $line, $offset);
             $this->noteQuotedClosers($match['args'][0] ?? '', $tagWhere);
         }
+    }
+
+    /** @param array<int|string, array{0: string|null, 1: int}> $match */
+    private function rememberPending(array $match, string $tag, string $tagWhere, string $where, ?string $commentAt): void
+    {
+        $open = $match['open'][0] ?? '';
+        $this->inTagComment = isset($match['dividerComment'][0]);
+        $quote = $this->inTagComment ? '' : ($match['pending'][0][0] ?? '');
+        if ($this->inTagComment || \str_contains($match['dividerBody'][0] ?? '', '{#')) {
+            $commentAt ??= $where;
+        }
+        // Retain a closed comment marker so a continued divider still requires a bare close.
+        // Keep only the opener and quote after LF, which already consumed any preceding escape.
+        $prefix = null !== $commentAt
+            ? '{@else {#}'
+            : (\str_ends_with($tag, "\n") ? '{@' . $open . ' ' . $quote : $tag);
+        $this->pending = ['tag' => $open, 'text' => $prefix, 'where' => $tagWhere, 'quoted' => '' !== $quote, 'commentAt' => $commentAt];
     }
 
     private function trackOuterDivider(string $at, string $line, int $offset = 0): void
@@ -272,7 +291,7 @@ final class FunctionTagScope
             return;
         }
         if (null !== $unquotedBrace) {
-            throw new TemplateException(\sprintf("Unexpected '{' in {@%s} opened at %s, at %s. Quote arguments that contain braces.", $open, $tagWhere, $where));
+            $this->unexpectedBrace($open, $tagWhere, $where);
         }
         if ('else' === $open) {
             $this->open[\count($this->open) - 1][5] = true;
@@ -283,6 +302,11 @@ final class FunctionTagScope
         if ($plugin && $plugin->isEncloseContent()) {
             $this->open[] = [$open, $tagWhere, null, null, ++$this->frameId, false];
         }
+    }
+
+    private function unexpectedBrace(string $name, string $openedAt, string $where): never
+    {
+        throw new TemplateException(\sprintf("Unexpected '{' in {@%s} opened at %s, at %s. Quote arguments that contain braces.", $name, $openedAt, $where));
     }
 
     /**

@@ -40,7 +40,7 @@ final class FunctionTagTokenizer
         REGEX;
 
     // A bare divider may contain whitespace and template comments before its closing brace.
-    private const DIVIDER_PATTERN = '~\G{@(?<open>else)(?:\s++|\{#[^}]*})*+(?:}|(?<pending>(?<dividerComment>\{#[^}]*)?)\z)~';
+    private const DIVIDER_PATTERN = '~\G{@(?<open>else)(?<dividerBody>(?:\s++|\{#[^}]*})*+)(?:}|(?<pending>(?<dividerComment>\{#[^}]*)?)\z)~';
 
     /**
      * @return array<int|string, array{0: string|null, 1: int}>|null Matches and byte offsets

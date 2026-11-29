@@ -705,9 +705,6 @@ class Entity
         if ($definition === $this->block) {
             return $this->process();
         }
-        if ('WRAPPER' === $this->block->getType() && 'START' === $definition->getType()) {
-            return $this->processEntity($definition->getName(), $definition);
-        }
         $previous = $this->block;
         $this->block = $definition;
         $this->caches = [];

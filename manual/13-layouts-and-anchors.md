@@ -126,11 +126,13 @@ raises a duplicate block error. For a paired block named row, `USE row BLOCK: co
 the true-arm definition.
 Under paired definitions, a child can be a START in one arm and a WRAPPER with a same-named
 inner START in the other. Create the child entities once by name. The wrapped arm encloses the
-entities in its wrapper markup, and the direct arm renders them in place. Use distinct child names
-when one arm declares a block and the other uses a RECURSION reference.
+entities in its wrapper markup, and the direct arm renders them in place. Set defaults with
+`getBlock($name)->assign(...)` on the paired parent in either declaration order.
+Use distinct child names when one arm declares a block and the other uses a RECURSION reference.
 
 A bare `{@else}` may span multiple lines and contain whitespace and `{# … }` template comments
-before its closing brace. Finish the divider before a block or INCLUDE directive. A divider inside
+before its closing brace. Close the comment and then close the divider with a separate brace.
+Finish the divider before a block or INCLUDE directive. A divider inside
 a child block still cannot split an if opened outside that block.
 
 The included text joins the enclosing text, so an included file can close or split an outer `{@if}`
