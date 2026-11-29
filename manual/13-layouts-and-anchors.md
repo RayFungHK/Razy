@@ -149,7 +149,8 @@ names the line of the block comment and the line of the open tag:
 
 Only tags whose plugin encloses content count (`{@if}`, `{@push}`, `{@repeat}`, …). An unknown
 `{@tag}` prints as text, as before. A `{/name}` inside a quoted argument (`{@def "x" "{/if}"}`) is part
-of its argument, including after an escaped quote or on a subsequent line. Finish the function tag\nbefore a block or INCLUDE directive.
+of its argument and closes nothing. This applies after an escaped quote and across line breaks.
+Finish the function tag before a block or INCLUDE directive.
 
 ## 6. API
 
