@@ -347,31 +347,90 @@ class TemplateIncludeTest extends TestCase
         $this->template()->load($page);
     }
 
-    public function testPairedChildCannotMixStartAndWrapper(): void
+    public function testPairedChildCanUseStartAndWrapperInEitherOrder(): void
     {
-        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
-            {@if $x}
-            <!-- START BLOCK: row -->
+        $direct = <<<'TPL'
             <!-- START BLOCK: detail -->
-            direct
+            direct {$value} {$shared}
+            <!-- START BLOCK: leaf -->
+            direct leaf {$leaf}
+            <!-- END BLOCK: leaf -->
             <!-- END BLOCK: detail -->
-            <!-- END BLOCK: row -->
-            {@else}
-            <!-- START BLOCK: row -->
+            TPL;
+        $wrapped = <<<'TPL'
             <!-- WRAPPER BLOCK: detail -->
             <div>
             <!-- START BLOCK: detail -->
-            wrapped
+            wrapped {$value} {$shared}
+            <!-- START BLOCK: leaf -->
+            wrapped leaf {$leaf}
+            <!-- END BLOCK: leaf -->
             <!-- END BLOCK: detail -->
             </div>
             <!-- END BLOCK: detail -->
-            <!-- END BLOCK: row -->
-            {/if}
-            TPL);
+            TPL;
 
-        $this->expectException(TemplateException::class);
-        $this->expectExceptionMessage('Paired block "/row" has incompatible child "detail" (START and WRAPPER).');
-        $this->template()->load($page);
+        foreach ([[$direct, $wrapped], [$wrapped, $direct]] as [$first, $second]) {
+            $page = $this->put('dist/mod_a/view/page.tpl', <<<TPL
+                {@if \$x}
+                <!-- START BLOCK: row -->
+                {$first}
+                <!-- END BLOCK: row -->
+                {@else}
+                <!-- START BLOCK: row -->
+                {$second}
+                <!-- END BLOCK: row -->
+                {/if}
+                TPL);
+            $source = $this->template()->load($page);
+            $root = $source->getRoot();
+            $row = $root->newBlock('row');
+            $firstDetail = $row->newBlock('detail', 'first')->assign('value', 'one');
+            $firstDetail->newBlock('leaf')->assign('leaf', 'nested');
+            $row->newBlock('detail', 'second')->assign('value', 'two');
+            $source->getRootBlock()->getBlock('row')->getBlock('detail')->assign('shared', 'default');
+
+            foreach ([true, false, true] as $x) {
+                $root->assign('x', $x);
+                $isDirect = $x === ($first === $direct);
+                $expected = $isDirect
+                    ? "\ndirect one default\ndirect leaf nested\ndirect two default\n"
+                    : "\n<div>\nwrapped one default\nwrapped leaf nested\nwrapped two default\n</div>\n";
+                $this->assertSame($expected, $source->output());
+            }
+        }
+    }
+
+    public function testPairedWrapperChildKeepsItsSiblingInEitherOrder(): void
+    {
+        $direct = "<!-- START BLOCK: item -->\nD{\$value}\n<!-- END BLOCK: item -->";
+        $wrapped = "<!-- WRAPPER BLOCK: item -->\n<div>\n<!-- START BLOCK: item -->\nW{\$value}\n<!-- END BLOCK: item -->\n</div>\n<!-- END BLOCK: item -->";
+        $note = "<!-- START BLOCK: note -->\nNOTE{\$value}\n<!-- END BLOCK: note -->";
+        foreach ([[$direct, $wrapped], [$wrapped, $direct]] as [$first, $second]) {
+            $page = $this->put('dist/mod_a/view/page.tpl', <<<TPL
+                {@if \$x}
+                <!-- START BLOCK: row -->
+                {$first}
+                {$note}
+                <!-- END BLOCK: row -->
+                {@else}
+                <!-- START BLOCK: row -->
+                {$second}
+                {$note}
+                <!-- END BLOCK: row -->
+                {/if}
+                TPL);
+            $source = $this->template()->load($page);
+            $root = $source->getRoot();
+            $row = $root->newBlock('row');
+            $row->newBlock('item')->assign('value', 'ok');
+            $row->newBlock('note')->assign('value', ' visible');
+            foreach ([true, false] as $x) {
+                $root->assign('x', $x);
+                $expected = $x === ($first === $direct) ? "\nDok\n" : "\n<div>\nWok\n</div>\n";
+                $this->assertSame($expected . "NOTE visible\n", $source->output());
+            }
+        }
     }
 
     public function testDuplicateStartsStillFailUnlessTheyAreOppositeBranchesOfTheSameIf(): void
@@ -577,12 +636,50 @@ class TemplateIncludeTest extends TestCase
         $this->template()->load($page);
     }
 
+    public function testCommentsInMultilineElseOfLocalAndTopLevelIf(): void
+    {
+        $body = "{@if \$x}yes{@else\n{# ignore {/if} {# ignore\nmore }\n}no{/if}";
+        foreach ([false, true] as $inBlock) {
+            $markup = $inBlock ? "<!-- START BLOCK: row -->\n{$body}\n<!-- END BLOCK: row -->" : $body;
+            $page = $this->put('dist/mod_a/view/page.tpl', $markup);
+            $source = $this->template()->load($page);
+            $root = $source->getRoot();
+            $entity = $inBlock ? $root->newBlock('row') : $root;
+            foreach ([true => 'yes', false => 'no'] as $x => $expected) {
+                $entity->assign('x', (bool) $x);
+                $this->assertSame($expected . ($inBlock ? "\n" : ''), $source->output());
+            }
+        }
+    }
+
+    public function testUnterminatedCommentInElseNamesTheCommentLine(): void
+    {
+        foreach (['NO{/if}TAIL', "NO{/if}\n}", 'still open'] as $tail) {
+            $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}YES{@else\n{# never\n{$tail}");
+            try {
+                $this->template()->load($page);
+                $this->fail('Expected the incomplete divider to be rejected.');
+            } catch (TemplateException $e) {
+                $this->assertStringContainsString("Unexpected '{' in {@else} opened at {$page}:1, at {$page}:2", $e->getMessage());
+            }
+        }
+    }
+
+    public function testElseCommentContinuesAcrossIncludeWithoutFinalNewline(): void
+    {
+        $this->put('dist/mod_a/view/divider.tpl', '{@else {# note');
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}YES\n<!-- INCLUDE BLOCK: divider.tpl -->\ncontinued }}NO{/if}");
+
+        $this->assertSame("YES\n", $this->renderPage($page, ['x' => true]));
+        $this->assertSame('NO', $this->renderPage($page, ['x' => false]));
+    }
+
     public function testDirectiveCannotInterruptAMultilineBareElseCandidate(): void
     {
         $this->put('dist/mod_a/view/empty.tpl', "\n");
         $cases = [
-            ["<!-- START BLOCK: child -->\nchild\n<!-- END BLOCK: child -->", 'START BLOCK'],
-            ['<!-- INCLUDE BLOCK: empty.tpl -->', 'INCLUDE BLOCK'],
+            ["<!-- START BLOCK: child -->\nchild\n<!-- END BLOCK: child -->", "'START BLOCK: child'"],
+            ['<!-- INCLUDE BLOCK: empty.tpl -->', "'INCLUDE BLOCK: empty.tpl'"],
         ];
         foreach ($cases as [$directive, $kind]) {
             $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n{@else\n{$directive}\n}\n<!-- END BLOCK: row -->\n{/if}\n");

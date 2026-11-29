@@ -678,22 +678,26 @@ class Entity
 
     private function processEntity(string $blockName, Block $definition): string
     {
-        $content = '';
-        if (isset($this->entities[$blockName])) {
-            if ($this->linkedEntity) {
-                if (!$this->linkedEntity->hasBlock($blockName) || !$this->linkedEntity->getBlockCount($blockName)) {
-                    return '';
-                }
-            }
-
-            foreach ($this->entities[$blockName] as $entity) {
-                $content .= $entity->processUsing($definition);
-            }
-
-            return $content;
+        $entities = $this->entities[$blockName] ?? [];
+        if ([] === $entities || ($this->linkedEntity && (!$this->linkedEntity->hasBlock($blockName) || !$this->linkedEntity->getBlockCount($blockName)))) {
+            return '';
         }
 
-        return '';
+        $first = \reset($entities);
+        if ('WRAPPER' === $definition->getType() && 'START' === $first->block->getType()) {
+            // One wrapper encloses all the existing logical children for this render.
+            $wrapper = new self($definition, $first->id, $this);
+            $wrapper->entities[$definition->getName()] = $entities;
+
+            return $wrapper->process();
+        }
+
+        $content = '';
+        foreach ($entities as $entity) {
+            $content .= $entity->processUsing($definition);
+        }
+
+        return $content;
     }
 
     private function processUsing(Block $definition): string

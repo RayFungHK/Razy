@@ -39,6 +39,9 @@ final class FunctionTagTokenizer
         \k<q>|[^{}"'])*+)(?:}|(?<unquotedBrace>(?=\{))|(?<pending>["'].*|)\z)|{/(?<close>\w+)}|{#(?<comment>[^}]*)(?:}|\z))~s
         REGEX;
 
+    // A bare divider may contain whitespace and template comments before its closing brace.
+    private const DIVIDER_PATTERN = '~\G{@(?<open>else)(?<dividerBody>(?:\s++|\{#[^}]*})*+)(?:}|(?<pending>(?<dividerComment>\{#[^}]*)?)\z)~';
+
     /**
      * @return array<int|string, array{0: string|null, 1: int}>|null Matches and byte offsets
      */
@@ -51,6 +54,9 @@ final class FunctionTagTokenizer
             if (null !== $name && ('else' === $name ? !$inIf : !$context->loadPlugin('function', $name))) {
                 // Unknown openers and out-of-context else are literal text without arguments.
                 return [0 => [$prefix, $at]] + \array_fill_keys(['open', 'args', 'close', 'comment', 'unquotedBrace', 'pending'], [null, -1]);
+            }
+            if ('else' === $name && \preg_match(self::DIVIDER_PATTERN, $text, $token, $flags, $at)) {
+                return $token + \array_fill_keys(['args', 'close', 'comment', 'unquotedBrace'], [null, -1]);
             }
             if (\preg_match(self::TOKEN_PATTERN, $text, $token, $flags, $at)) {
                 return $token;

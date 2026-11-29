@@ -124,9 +124,16 @@ in separate includes. Create and assign the entities once by that name. The sele
 their markup on each render. A second declaration in the same branch or in a separate if still
 raises a duplicate block error. For a paired block named row, `USE row BLOCK: copy` always uses
 the true-arm definition.
-Paired definitions cannot use the same child name for a declared block in one arm and a
-RECURSION reference in the other, or for START in one arm and WRAPPER in the other.
-Give those children distinct names.
+Under paired definitions, a child can be a START in one arm and a WRAPPER with a same-named
+inner START in the other. Create the child entities once by name. The wrapped arm encloses the
+entities in its wrapper markup, and the direct arm renders them in place. Set defaults with
+`getBlock($name)->assign(...)` on the paired parent in either declaration order.
+Use distinct child names when one arm declares a block and the other uses a RECURSION reference.
+
+A bare `{@else}` may span multiple lines and contain whitespace and `{# … }` template comments
+before its closing brace. Close the comment and then close the divider with a separate brace.
+Finish the divider before a block or INCLUDE directive. A divider inside
+a child block still cannot split an if opened outside that block.
 
 The included text joins the enclosing text, so an included file can close or split an outer `{@if}`
 without an error. Keep includes balanced: open and close their own tags in the same file. An
