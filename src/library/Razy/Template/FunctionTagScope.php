@@ -39,10 +39,13 @@ final class FunctionTagScope
     /** @internal Shared with the renderer so quoted arguments have the same boundaries. */
     public const TAG_PATTERN = '~' . self::OPEN_TAG . '}|' . self::CLOSE_TAG . '|' . self::COMMENT . '}~s';
 
-    // A quoted argument consumes escapes and braces before the scanner can see another tag.
-    private const OPEN_TAG = <<<'REGEX'
-        {@(?<open>\w+)(?<args>(?:"(?:\\.|[^"\\])*+"|'(?:\\.|[^'\\])*+'|[^{}"'])*+)
+    /** @internal Quoted argument content, with the delimiter captured as q. */
+    public const QUOTED_BODY = <<<'REGEX'
+        (?:(?s:\\.)|(?!\k<q>)[^\\])*+
         REGEX;
+
+    // Consume the full quoted argument before looking for another tag.
+    private const OPEN_TAG = '{@(?<open>\w+)(?<args>(?:(?<q>["\'])' . self::QUOTED_BODY . '\k<q>|[^{}"\'])*+)';
 
     private const CLOSE_TAG = '{/(?<close>\w+)}';
 

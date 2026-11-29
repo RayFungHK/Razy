@@ -503,6 +503,10 @@ class TemplateIncludeTest extends TestCase
         $source->getRoot()->newBlock('row');
 
         $this->assertSame("\nend\n", $source->output());
+
+        $source->getRoot()->assign('x', 1);
+        $this->assertSame("\n<i>row</i>\n\nend\n", $source->output());
+        $this->assertSame('a\"{/if}', $source->getRoot()->getValue('l'));
     }
 
     public function testAQuotedCloserOnTheNextLineDoesNotCloseTheIf(): void
@@ -522,6 +526,7 @@ class TemplateIncludeTest extends TestCase
             $source->getRoot()->assign('x', $x);
             $source->getRoot()->newBlock('row');
             $this->assertSame($x ? 1 : 0, \substr_count($source->output(), '<i>row</i>'));
+            $this->assertSame($x ? "before\n{/if} after" : null, $source->getRoot()->getValue('label'));
         }
     }
 
