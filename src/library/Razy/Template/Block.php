@@ -18,6 +18,7 @@
 
 namespace Razy\Template;
 
+use Closure;
 use Razy\Exception\TemplateException;
 use Razy\FileReader;
 use Razy\ModuleInfo;
@@ -61,8 +62,8 @@ class Block
     /** @var Block|null Reference to the parent block, null for root */
     private ?Block $parent;
 
-    /** RZ-27: true while a {#comment} tag continues onto the next line */
-    private bool $inTagComment = false;
+    /** 1148: markers for the blocks written inside an {@if} branch */
+    private BranchSlots $slots;
 
     /**
      * Block constructor.
@@ -72,12 +73,14 @@ class Block
      * @param FileReader $reader The FileReader of the template file reader
      * @param bool $readonly
      * @param self|null $parent Current block parent
+     * @param list<array{0: string, 1: string}> $outer Function tags open around this block in the blocks that hold it
      *
      * @throws Throwable
      */
-    public function __construct(private readonly Source $source, private readonly string $blockName, FileReader $reader, private readonly bool $readonly = false, self $parent = null, private readonly string $type = '')
+    public function __construct(private readonly Source $source, private readonly string $blockName, FileReader $reader, private readonly bool $readonly = false, self $parent = null, private readonly string $type = '', array $outer = [])
     {
         $this->parent = $parent;
+        $this->slots = new BranchSlots();
         // Root block path is '/', child blocks build hierarchical path from parent
         if (!$parent) {
             $this->path = '/';
@@ -89,11 +92,10 @@ class Block
         $concat = '';
         // True while inside a plain `<!-- … -->` comment that spans several lines
         $inComment = false;
-        // RZ-27 (RZ-26): enclosing function tags ({@if}, {@push}, …) still open in this
-        // block's text, as [name, path:line]. A structural comment while one is open
-        // is a parse error: blocks and includes are resolved while parsing, so the
-        // function tag could never wrap them (the {/if} was silently dropped).
-        $enclosing = [];
+        // RZ-26 / 1148: enclosing function tags ({@if}, {@push}, …) still open in this
+        // block's text. While one is open, an INCLUDE joins the enclosed text and a
+        // block becomes a marker in it (BranchSlots); what cannot work there throws.
+        $scope = new FunctionTagScope($source, $blockName, $outer);
 
         while (($line = $reader->fetch()) !== null) {
             // RZ-22: the body of a multi-line comment is dropped up to (and including) the
@@ -116,21 +118,12 @@ class Block
                     // Skip non-INCLUDE tags with invalid block names (treat as plain text)
                     if ('INCLUDE' !== $matches[1] && !\preg_match('/^\w[\w\-]+(?=[^-])\w$/', $matches[3])) {
                         $concat .= $line;
-                        $this->trackEnclosing($line, $enclosing, $reader->where());
+                        $scope->track($line, $reader->where());
                     } else {
-                        if ($enclosing) {
-                            [$tag, $at] = \end($enclosing);
-                            throw new TemplateException(\sprintf(
-                                "'%s BLOCK: %s' at %s is inside {@%s} opened at %s. A function tag cannot wrap a block or an include: they are resolved while the file is parsed, before any condition runs. Move the condition into the included file or into a block, or push the markup with {@push}.",
-                                $matches[1],
-                                \trim($matches[3]),
-                                $reader->where(),
-                                $tag,
-                                $at,
-                            ));
-                        }
-                        // Flush accumulated text before processing a structural tag
-                        if ($concat) {
+                        if ($nested = $scope->isOpen()) {
+                            $scope->admit($matches[1], \trim($matches[3]), $reader->where());
+                        } elseif ($concat) {
+                            // Flush accumulated text before processing a structural tag
                             $this->structure[] = $concat;
                             $concat = '';
                         }
@@ -144,12 +137,12 @@ class Block
                         } elseif ('WRAPPER' === $matches[1] || 'START' === $matches[1] || 'TEMPLATE' === $matches[1]) {
                             // Block opening: create a new child Block (TEMPLATE blocks are readonly)
                             $matches[3] = \trim($matches[3]);
-                            if (isset($this->structure[$matches[3]])) {
+                            if (isset($this->blocks[$matches[3]])) {
                                 throw new TemplateException('The block ' . $this->path . '/' . $matches[3] . ' is already exists.');
                             }
 
-                            $this->blocks[$matches[3]] = new self($this->source, $matches[3], $reader, 'TEMPLATE' === $matches[1], $this, $matches[1]);
-                            $this->structure[$matches[3]] = $this->blocks[$matches[3]];
+                            $this->blocks[$matches[3]] = new self($this->source, $matches[3], $reader, 'TEMPLATE' === $matches[1], $this, $matches[1], $scope->frames());
+                            $this->place($matches[3], $concat, $nested);
                         } elseif ('RECURSION' === $matches[1]) {
                             // RECURSION: reference nearest ancestor block with matching name
                             if (!($parent = $this->getClosest($matches[3]))) {
@@ -157,7 +150,7 @@ class Block
                             }
 
                             $this->blocks[$matches[3]] = $parent;
-                            $this->structure[$matches[3]] = $this->blocks[$matches[3]];
+                            $this->place($matches[3], $concat, $nested);
                         } elseif (\str_starts_with($matches[1], 'USE ')) {
                             // USE directive: reuse a named block from a parent block's scope
                             $found = false;
@@ -170,7 +163,7 @@ class Block
                                 if ($parent->hasBlock($matches[2])) {
                                     $found = true;
                                     $this->blocks[$matches[3]] = $parent->getBlock($matches[2]);
-                                    $this->structure[$matches[3]] = $this->blocks[$matches[3]];
+                                    $this->place($matches[3], $concat, $nested);
 
                                     break;
                                 }
@@ -198,8 +191,9 @@ class Block
             }
 
             $concat .= $line;
-            $this->trackEnclosing($line, $enclosing, $reader->where());
+            $scope->track($line, $reader->where());
         }
+        $scope->assertClosed();
 
         // Flush any remaining accumulated text content
         if ($concat) {
@@ -487,51 +481,24 @@ class Block
     }
 
     /**
-     * RZ-27 (RZ-26): update the stack of enclosing function tags opened in a line of text.
+     * 1148: fill the markers of the blocks written inside a branch that the branch kept.
      *
-     * Only tags whose plugin encloses content count ({@if}, {@push}, {@repeat}, …).
-     * Unknown tags print as text at render time, so they are ignored here too.
-     *
-     * @param array<int, array{0: string, 1: string}> $open
+     * @param Closure(string): string $render Block name => its rendered entities
      */
-    private function trackEnclosing(string $line, array &$open, string $where): void
+    public function fillSlots(string $content, Closure $render): string
     {
-        // A {#comment} runs to the first '}', across lines, as in Entity::parseFunctionTag()
-        if ($this->inTagComment) {
-            $end = \strpos($line, '}');
-            if (false === $end) {
-                return;
-            }
-            $this->inTagComment = false;
-            $line = \substr($line, $end + 1);
-        }
-        if (!\str_contains($line, '{@') && !\str_contains($line, '{/') && !\str_contains($line, '{#')) {
-            return;
-        }
-        if (!\preg_match_all('/\.(*SKIP)(*FAIL)|{(?:@(\w+)|\/(\w+)}|#[^}]*(?:}|$))/', $line, $tags, PREG_SET_ORDER)) {
-            return;
-        }
-        foreach ($tags as $tag) {
-            if (\str_starts_with($tag[0], '{#')) {
-                if (!\str_ends_with($tag[0], '}')) {
-                    $this->inTagComment = true;
-                }
-                continue;
-            }
-            if (isset($tag[2]) && '' !== $tag[2]) {
-                // closing tag: pop the innermost matching open tag
-                for ($i = \count($open) - 1; $i >= 0; --$i) {
-                    if ($open[$i][0] === $tag[2]) {
-                        \array_splice($open, $i);
-                        break;
-                    }
-                }
-                continue;
-            }
-            $plugin = $this->source->loadPlugin('function', $tag[1]);
-            if ($plugin && $plugin->isEncloseContent()) {
-                $open[] = [$tag[1], $where];
-            }
+        return $this->slots->fill($content, $render);
+    }
+
+    /**
+     * Put a child block in the structure, or (inside a function tag) its marker in the enclosed text.
+     */
+    private function place(string $name, string &$concat, bool $nested): void
+    {
+        if ($nested) {
+            $concat .= $this->slots->mark($name);
+        } else {
+            $this->structure[$name] = $this->blocks[$name];
         }
     }
 }

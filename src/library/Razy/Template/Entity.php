@@ -445,7 +445,7 @@ class Entity
         }
 
         try {
-            $content = $this->parseFunctionTag($content);
+            $content = $this->block->fillSlots($this->parseFunctionTag($content), fn (string $name): string => $this->hold($this->processEntity($name)));
 
             return $this->splice($this->substitute($content));
         } finally {

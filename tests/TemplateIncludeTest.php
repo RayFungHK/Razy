@@ -362,7 +362,8 @@ class TemplateIncludeTest extends TestCase
         $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n{# old: {/if} }\n<!-- INCLUDE BLOCK: part.tpl -->\n{/if}\n");
 
         $this->assertSame("\n", $this->renderPage($page, ['x' => false]));
-        $this->assertSame("\n\n<b>part</b>\n\n", $this->renderPage($page, ['x' => true]));
+        // the comment ends at its first "}", as everywhere (the " }" is text)
+        $this->assertSame("\n }\n<b>part</b>\n\n", $this->renderPage($page, ['x' => true]));
     }
 
     public function testACommentedOutIfDoesNotMakeALaterIncludeAnError(): void
