@@ -351,14 +351,20 @@ class TemplateIncludeTest extends TestCase
     {
         $direct = <<<'TPL'
             <!-- START BLOCK: detail -->
-            direct {$value}
+            direct {$value} {$shared}
+            <!-- START BLOCK: leaf -->
+            direct leaf {$leaf}
+            <!-- END BLOCK: leaf -->
             <!-- END BLOCK: detail -->
             TPL;
         $wrapped = <<<'TPL'
             <!-- WRAPPER BLOCK: detail -->
             <div>
             <!-- START BLOCK: detail -->
-            wrapped {$value}
+            wrapped {$value} {$shared}
+            <!-- START BLOCK: leaf -->
+            wrapped leaf {$leaf}
+            <!-- END BLOCK: leaf -->
             <!-- END BLOCK: detail -->
             </div>
             <!-- END BLOCK: detail -->
@@ -379,13 +385,22 @@ class TemplateIncludeTest extends TestCase
             $source = $this->template()->load($page);
             $root = $source->getRoot();
             $row = $root->newBlock('row');
-            $row->newBlock('detail', 'first')->assign('value', 'one');
+            $firstDetail = $row->newBlock('detail', 'first')->assign('value', 'one');
+            $firstDetail->newBlock('leaf')->assign('leaf', 'nested');
             $row->newBlock('detail', 'second')->assign('value', 'two');
+            $detail = $source->getRootBlock()->getBlock('row')->getBlock('detail');
+            if ($first === $wrapped) {
+                $detail = $detail->getBlock('detail');
+            }
+            $detail->assign('shared', 'default');
 
             foreach ([true, false, true] as $x) {
                 $root->assign('x', $x);
                 $isDirect = $x === ($first === $direct);
-                $this->assertSame($isDirect ? "\ndirect one\ndirect two\n" : "\n<div>\nwrapped one\nwrapped two\n</div>\n", $source->output());
+                $expected = $isDirect
+                    ? "\ndirect one default\ndirect leaf nested\ndirect two default\n"
+                    : "\n<div>\nwrapped one default\nwrapped leaf nested\nwrapped two default\n</div>\n";
+                $this->assertSame($expected, $source->output());
             }
         }
     }
