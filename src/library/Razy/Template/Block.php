@@ -127,7 +127,7 @@ class Block
                             $scope->admit($matches[1], \trim($matches[3]), $reader->where());
                         } elseif ($concat) {
                             // Flush accumulated text before processing a structural tag
-                            $scope->finishText();
+                            $scope->finishText($matches[1], $reader->where());
                             $this->structure[] = $concat;
                             $concat = '';
                         }
@@ -141,12 +141,11 @@ class Block
                         } elseif ('WRAPPER' === $matches[1] || 'START' === $matches[1] || 'TEMPLATE' === $matches[1]) {
                             $this->openBlock(\trim($matches[3]), $matches[1], $reader, $scope, $concat, $nested);
                         } elseif ('RECURSION' === $matches[1]) {
-                            // RECURSION: reference nearest ancestor block with matching name
                             if (!($parent = $this->getClosest($matches[3]))) {
                                 throw new TemplateException('No parent block ' . $matches[3] . ' is found to declare as a recursion block.');
                             }
 
-                            $this->place($matches[3], $concat, $nested, $parent, $line, $reader->where());
+                            $this->place($matches[3], $concat, $nested, $parent, $line, $reader->where(), recursion: true);
                         } elseif (\str_starts_with($matches[1], 'USE ')) {
                             // USE directive: reuse a named block from a parent block's scope
                             $found = false;
@@ -499,13 +498,16 @@ class Block
      *
      * @throws TemplateException
      */
-    private function place(string $name, string &$concat, bool $nested, ?self $target = null, string $tag = '', string $where = ''): void
+    private function place(string $name, string &$concat, bool $nested, ?self $target = null, string $tag = '', string $where = '', bool $recursion = false): void
     {
         if ($target) {
             if (isset($this->blocks[$name]) && $this->blocks[$name] !== $target && ($nested || $this->slots->has($name))) {
                 throw new TemplateException(\sprintf("'%s' at %s names a different block than the '%s' already in %s. Give each its own name.", \trim(\substr(\trim($tag), 5, -4)), $where, $name, $this->path));
             }
             $this->blocks[$name] = $target;
+            if ($recursion) {
+                $this->recursionTargets[$name] = $target;
+            }
         }
         if ($nested) {
             $concat .= $this->slots->mark($name, $this->blocks[$name]);

@@ -124,6 +124,9 @@ in separate includes. Create and assign the entities once by that name. The sele
 their markup on each render. A second declaration in the same branch or in a separate if still
 raises a duplicate block error. For a paired block named row, `USE row BLOCK: copy` always uses
 the true-arm definition.
+Paired definitions cannot use the same child name for a declared block in one arm and a
+RECURSION reference in the other, or for START in one arm and WRAPPER in the other.
+Give those children distinct names.
 
 The included text joins the enclosing text, so an included file can close or split an outer `{@if}`
 without an error. Keep includes balanced: open and close their own tags in the same file. An
@@ -157,7 +160,9 @@ Only tags whose plugin encloses content count (`{@if}`, `{@push}`, `{@repeat}`, 
 `{@tag}` prints as text and takes no arguments. Recognized tags later in the text still take effect.
 A `{/name}` inside a quoted argument (`{@def "x" "{/if}"}`) is part
 of its argument and closes nothing. This applies after an escaped quote and across line breaks.
-Finish the function tag before a block or INCLUDE directive.
+Finish the function tag before a block or INCLUDE directive. Inside a child block, a template comment
+between a bare else opener and its closing brace does not hide the outer divider. Finish the
+opener before another block or INCLUDE directive.
 An argument-bearing `{@else …}` prints as text when the nearest enclosing function tag is not an if. A block body starts its own context. In quotes, a backslash followed by the
 matching quote keeps both characters when the quote is followed by prose, including whitespace
 before prose. For example, `{@def "l" "say \"hi\" there"}` stores `say \"hi\" there`.

@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+- **RZ-TPL-PAIRED-EDGES** (1230) — Paired blocks reject a shared child name that mixes a declaration with a RECURSION reference, or START with WRAPPER. Template comments no longer hide a multiline bare else divider in a child block. A block or INCLUDE directive that interrupts its opener raises a parse error.
 - **RZ-IF-SAME-BLOCK** (1183) — The two immediate branches of one if can define the same START block name, including through separate includes. Assign the entities once. Each render uses the selected branch's block definition.
 - **RZ-TPL-ELSE-NEAREST** (1224) — An argument-bearing else uses the nearest enclosing function tag in the current block. Templates that previously errored on literal else text inside a loop or a branch's child block now render that text.
 - **RZ-TPL-TOKENIZER-PERF / EDGES** (1216, 1217) — Function-tag rendering advances through the source by byte offset, reducing work on long lines. An out-of-context else opener stays literal. Quoted arguments retain escaped quotes before prose and preserve trailing backslashes at argument boundaries. The manual shows the quote and brace cases.
