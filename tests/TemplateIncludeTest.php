@@ -371,6 +371,88 @@ class TemplateIncludeTest extends TestCase
         $this->template()->load($page);
     }
 
+    public function testTwoDifferentBlocksUnderOneNameInTwoBranchesIsAParseError(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "<!-- START BLOCK: alpha -->\nA\n<!-- END BLOCK: alpha -->\n<!-- START BLOCK: bravo -->\nB\n<!-- END BLOCK: bravo -->\n<!-- START BLOCK: list -->\n{@if \$x}\n<!-- USE alpha BLOCK: item -->\n{@else}\n<!-- USE bravo BLOCK: item -->\n{/if}\n<!-- END BLOCK: list -->\n");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("'USE bravo BLOCK: item' at {$page}:11 names a different block than the 'item' already in /list");
+        $this->template()->load($page);
+    }
+
+    public function testOneRecursionInBothBranchesIsFine(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "<!-- START BLOCK: node -->\n{\$name}\n{@if \$ul}\n<ul>\n<!-- RECURSION BLOCK: node -->\n</ul>\n{@else}\n<ol>\n<!-- RECURSION BLOCK: node -->\n</ol>\n{/if}\n<!-- END BLOCK: node -->\n");
+
+        foreach ([true => "top\n\n<ul>\nleaf\n\n<ol>\n</ol>\n\n</ul>\n\n", false => "top\n\n<ol>\nleaf\n\n<ol>\n</ol>\n\n</ol>\n\n"] as $ul => $expected) {
+            $source = $this->template()->load($page);
+            $top = $source->getRoot()->newBlock('node')->assign(['name' => 'top', 'ul' => (bool) $ul]);
+            $top->newBlock('node')->assign(['name' => 'leaf', 'ul' => false]);
+            $this->assertSame($expected, $source->output());
+        }
+    }
+
+    public function testAMissingEndBlockIsAParseError(): void
+    {
+        foreach (["{@if \$x}\n<!-- START BLOCK: row -->\n<i></i>\n" => 2, "a\n<!-- START BLOCK: row -->\nb\n" => 2] as $tpl => $line) {
+            $page = $this->put('dist/mod_a/view/p' . \md5($tpl) . '.tpl', $tpl);
+            try {
+                $this->template()->load($page);
+                $this->fail('expected a TemplateException');
+            } catch (TemplateException $e) {
+                $this->assertStringContainsString("'START BLOCK: row' at {$page}:{$line} has no 'END BLOCK: row'", $e->getMessage());
+            }
+        }
+    }
+
+    public function testAClosingTagInsideAQuotedArgumentDoesNotCloseTheIf(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}{@def \"label\" \"{/if}\"}\n<!-- START BLOCK: row -->\n<i>row</i>\n<!-- END BLOCK: row -->\n{/if}\nend\n");
+
+        foreach ([true, false] as $x) {
+            $source = $this->template()->load($page);
+            $source->getRoot()->assign('x', $x);
+            $source->getRoot()->newBlock('row');
+            $this->assertSame($x ? 1 : 0, \substr_count($source->output(), '<i>row</i>'), 'x=' . \var_export($x, true));
+        }
+    }
+
+    public function testACloserThatCrossesAnOpenTagAroundAnIncludeIsAParseError(): void
+    {
+        $this->put('dist/mod_a/view/part.tpl', "<b>part</b>\n");
+        $cases = [
+            "{@if \$x}\n{@each source=\$items as='i'}\n<!-- INCLUDE BLOCK: part.tpl -->\n{/if}\n" => "{/if} at %s:4 closes {@if} opened at %s:1 while {@each} opened at %s:2 is still open",
+            "{@each source=\$items as='i'}\n{@if \$x}\n<!-- INCLUDE BLOCK: part.tpl -->\n{/each}\n" => "{/each} at %s:4 closes {@each} opened at %s:1 while {@if} opened at %s:2 is still open",
+        ];
+        foreach ($cases as $tpl => $message) {
+            $page = $this->put('dist/mod_a/view/p' . \md5($tpl) . '.tpl', $tpl);
+            try {
+                $this->template()->load($page);
+                $this->fail('expected a TemplateException');
+            } catch (TemplateException $e) {
+                $this->assertStringContainsString(\sprintf($message, $page, $page, $page), $e->getMessage());
+            }
+        }
+    }
+
+    public function testACrossingCloserAroundTextOnlyStillLoads(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n{@each source=\$items as='i'}a{/if}\nb\n");
+
+        $this->assertIsString($this->renderPage($page, ['x' => true, 'items' => []]));
+    }
+
+    public function testPushesFromABlockInAKeptBranchRegisterInTemplateOrder(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@anchor name=\"s\"}\n{@if \$x}\n{@push to=\"s\" key=\"k\"}[page-early]{/push}\n<!-- START BLOCK: row -->\n{@push to=\"s\" key=\"k\"}[block-k]{/push}{@push to=\"s\" key=\"m\"}[block-m]{/push}\n<!-- END BLOCK: row -->\n{@push to=\"s\" key=\"m\"}[page-late]{/push}\n{/if}\n");
+        $source = $this->template()->load($page);
+        $source->getRoot()->assign('x', true);
+        $source->getRoot()->newBlock('row');
+
+        // same key: the push written first wins, also across a block in the branch
+        $this->assertStringStartsWith('[page-early][block-m]', $source->output());
+    }
+
     public function testACommentMentioningAClosingTagDoesNotCloseTheIf(): void
     {
         $this->put('dist/mod_a/view/part.tpl', "<b>part</b>\n");
