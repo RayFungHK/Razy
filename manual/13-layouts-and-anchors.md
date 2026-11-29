@@ -119,6 +119,16 @@ resolved while the file is **parsed**, before any `{@if}` runs. Inside an open f
   registers after the pushes written before it and before the ones written after it (for one `key`, the
   first push in template order wins).
 
+The included text joins the enclosing text, so an included file can close or split an outer `{@if}`
+without an error. Keep includes balanced: open and close their own tags in the same file. An
+unbalanced include can change the meaning of the template around it.
+
+```html
+{@if $show}<!-- INCLUDE BLOCK: @layout/panel.tpl -->{/if}
+<!-- Unbalanced panel.tpl: --><p>Panel</p>{/if}
+<!-- Balanced panel.tpl: -->{@if $details}<p>Details</p>{/if}
+```
+
 Before RZ-26 the include always printed and the `{/if}` was dropped; RZ-27 made every such line a
 parse error; 1148 gives them the meaning above. What cannot work stays a `TemplateException` that
 names the line of the block comment and the line of the open tag:
