@@ -119,6 +119,11 @@ resolved while the file is **parsed**, before any `{@if}` runs. Inside an open f
   registers after the pushes written before it and before the ones written after it (for one `key`, the
   first push in template order wins).
 
+The two immediate branches of one if can each define a START block with the same name, including
+in separate includes. Create and assign the entities once by that name. The selected branch supplies
+their markup on each render. A second declaration in the same branch or in a separate if still
+raises a duplicate block error.
+
 The included text joins the enclosing text, so an included file can close or split an outer `{@if}`
 without an error. Keep includes balanced: open and close their own tags in the same file. An
 unbalanced include can change the meaning of the template around it.
@@ -136,10 +141,10 @@ names the line of the block comment and the line of the open tag:
 | Template | Why it fails |
 |---|---|
 | A block inside `{@each}`, `{@repeat}` or `{@push}` | they repeat or move their body; move the block outside, or include a file with no blocks |
-| A block whose text has the `{/if}` or `{@else}` of an `{@if}` opened outside it | a block must open and close in one branch |
+| A block whose text closes an outer if or uses a bare `{@else}` to split it | a block must open and close in one branch |
 | `END BLOCK` while a tag opened in that block is open | close the tag first |
 | An open tag around an include or a block that is never closed | close it |
-| One block name in both branches of an `{@if}` (a `START` twice, or `USE` / `RECURSION` naming two different blocks) | one name per parent; the same `RECURSION` in both branches is fine |
+| Two block definitions with the same name, outside the paired START case above | names are unique per parent. The same `RECURSION` in both branches is fine |
 | A closer that crosses an open tag, such as `{/if}` while an inner `{@each}` is open | close tags innermost-first. This applies around plain text too |
 | A `START BLOCK` with no `END BLOCK` before the end of the file | add it (before, PHP failed with an `Error`) |
 
@@ -152,11 +157,14 @@ Only tags whose plugin encloses content count (`{@if}`, `{@push}`, `{@repeat}`, 
 A `{/name}` inside a quoted argument (`{@def "x" "{/if}"}`) is part
 of its argument and closes nothing. This applies after an escaped quote and across line breaks.
 Finish the function tag before a block or INCLUDE directive.
-An out-of-context `{@else …}` also prints as text. In quotes, a backslash followed by the
+An argument-bearing `{@else …}` prints as text when the nearest enclosing function tag is not an if. A block body starts its own context. In quotes, a backslash followed by the
 matching quote keeps both characters when the quote is followed by prose, including whitespace
 before prose. For example, `{@def "l" "say \"hi\" there"}` stores `say \"hi\" there`.
-The quote closes the argument when followed by a tag end, condition separator, closing parenthesis,
-line break, another argument, or the end of input. The trailing backslash is kept.
+The quote closes the argument at end of input or immediately before a line break, the tag end
+(`}`), `,`, `|` or `)`. After horizontal whitespace it also closes before a line break, `}`, a
+single or double quote, `$`, a named argument followed by `=`, a decimal number with an optional minus or fraction, or a boolean. The number or boolean must be
+followed by whitespace, the tag end, or end of input. A quote followed by horizontal whitespace
+and end of input also closes the argument. The trailing backslash is kept.
 In `{@def "l" "a\"}"}[{$l}]`, the first `}` ends the tag, so the output is `"}[a\]`.
 To include a double quote and brace within the argument, use single quotes.
 
