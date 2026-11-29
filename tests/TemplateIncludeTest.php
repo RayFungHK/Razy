@@ -324,6 +324,56 @@ class TemplateIncludeTest extends TestCase
         }
     }
 
+    public function testPairedChildCannotMixADeclarationAndARecursionReference(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            <!-- START BLOCK: node -->
+            {@if $x}
+            <!-- START BLOCK: row -->
+            <!-- START BLOCK: node -->
+            real child
+            <!-- END BLOCK: node -->
+            <!-- END BLOCK: row -->
+            {@else}
+            <!-- START BLOCK: row -->
+            <!-- RECURSION BLOCK: node -->
+            <!-- END BLOCK: row -->
+            {/if}
+            <!-- END BLOCK: node -->
+            TPL);
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage('Paired block "/node/row" has incompatible child "node" (START and RECURSION).');
+        $this->template()->load($page);
+    }
+
+    public function testPairedChildCannotMixStartAndWrapper(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@if $x}
+            <!-- START BLOCK: row -->
+            <!-- START BLOCK: detail -->
+            direct
+            <!-- END BLOCK: detail -->
+            <!-- END BLOCK: row -->
+            {@else}
+            <!-- START BLOCK: row -->
+            <!-- WRAPPER BLOCK: detail -->
+            <div>
+            <!-- START BLOCK: detail -->
+            wrapped
+            <!-- END BLOCK: detail -->
+            </div>
+            <!-- END BLOCK: detail -->
+            <!-- END BLOCK: row -->
+            {/if}
+            TPL);
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage('Paired block "/row" has incompatible child "detail" (START and WRAPPER).');
+        $this->template()->load($page);
+    }
+
     public function testDuplicateStartsStillFailUnlessTheyAreOppositeBranchesOfTheSameIf(): void
     {
         $row = "<!-- START BLOCK: row -->\nrow\n<!-- END BLOCK: row -->\n";
@@ -516,6 +566,33 @@ class TemplateIncludeTest extends TestCase
         $this->expectException(TemplateException::class);
         $this->expectExceptionMessage("{@else} at {$page}:4 belongs to {@if} opened at {$page}:1, outside block 'row'");
         $this->template()->load($page);
+    }
+
+    public function testTemplateCommentCannotHideAMultilineBareElseFromAChildBlock(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n{@else\n{# c }\n}\n<!-- END BLOCK: row -->\n{/if}\n");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("{@else} at {$page}:3 belongs to {@if} opened at {$page}:1, outside block 'row'");
+        $this->template()->load($page);
+    }
+
+    public function testDirectiveCannotInterruptAMultilineBareElseCandidate(): void
+    {
+        $this->put('dist/mod_a/view/empty.tpl', "\n");
+        $cases = [
+            ["<!-- START BLOCK: child -->\nchild\n<!-- END BLOCK: child -->", 'START BLOCK'],
+            ['<!-- INCLUDE BLOCK: empty.tpl -->', 'INCLUDE BLOCK'],
+        ];
+        foreach ($cases as [$directive, $kind]) {
+            $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\n{@else\n{$directive}\n}\n<!-- END BLOCK: row -->\n{/if}\n");
+            try {
+                $this->template()->load($page);
+                $this->fail('Expected the unfinished divider to be rejected.');
+            } catch (TemplateException $e) {
+                $this->assertStringContainsString("{$kind} at {$page}:4 interrupts a possible {@else} begun at {$page}:3", $e->getMessage());
+            }
+        }
     }
 
     public function testABlockEndingInsideItsOwnOpenIfIsAParseError(): void

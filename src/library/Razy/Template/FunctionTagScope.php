@@ -149,8 +149,11 @@ final class FunctionTagScope
     }
 
     /** A structural directive can end the current text segment. */
-    public function finishText(): void
+    public function finishText(string $kind, string $where): void
     {
+        if (null !== $this->outerDividerAt && 'END' !== $kind) {
+            throw new TemplateException(\sprintf('%s BLOCK at %s interrupts a possible {@else} begun at %s. Complete the tag before the directive.', $kind, $where, $this->outerDividerAt));
+        }
         $this->outerDividerAt = null;
     }
 
@@ -185,6 +188,9 @@ final class FunctionTagScope
             $offset = $at + \strlen($tag);
             if (null !== $match['comment'][0]) {
                 $this->inTagComment = !\str_ends_with($tag, '}');
+                if (!$this->inTagComment && null !== $this->outerDividerAt) {
+                    $this->trackOuterDivider($this->outerDividerAt, $line, $offset);
+                }
                 continue;
             }
             $tagWhere = 0 === $at ? ($pending['where'] ?? $where) : $where;
@@ -209,12 +215,12 @@ final class FunctionTagScope
 
     private function trackOuterDivider(string $at, string $line, int $offset = 0): void
     {
-        \preg_match('/\G\s*(}|\z)/', $line, $match, 0, $offset);
+        \preg_match('/\G\s*(}|\{#|\z)/', $line, $match, 0, $offset);
         $end = $match[1] ?? null;
         if ('}' === $end) {
             $this->assertNotOuter('if', '{@else}', 'belongs to', $at);
         }
-        $this->outerDividerAt = '' === $end ? $at : null;
+        $this->outerDividerAt = ('' === $end || '{#' === $end) ? $at : null;
     }
 
     private function noteQuotedClosers(string $args, string $where): void

@@ -15,6 +15,8 @@ declare(strict_types=1);
 
 namespace Razy\Template;
 
+use Razy\Exception\TemplateException;
+
 /**
  * Shares child lookup and block defaults among matching definitions.
  *
@@ -24,6 +26,9 @@ trait PairedBlockDefinitions
 {
     /** @var list<self>|null Definitions for this logical block, including this one */
     private ?array $definitions = null;
+
+    /** @var array<string, self> Active recursion targets by logical child name */
+    private array $recursionTargets = [];
 
     private function findChild(string $name): ?self
     {
@@ -54,14 +59,21 @@ trait PairedBlockDefinitions
         }
 
         $children = [];
+        $childKinds = [];
         foreach ($members as $member) {
             foreach ($member->blocks as $name => $child) {
-                // USE and RECURSION are references, not declarations of descendants.
-                if ($child->parent !== $member || $child->getName() !== $name) {
-                    continue;
+                if (($member->recursionTargets[$name] ?? null) === $child) {
+                    $childKinds[$name]['RECURSION'] = true;
+                } elseif ($child->parent === $member && $child->getName() === $name) {
+                    $childKinds[$name][$child->type] = true;
+                    $first = $children[$child->type][$name] ??= $child;
+                    $first->pairWith($child);
                 }
-                $first = $children[$child->type][$name] ??= $child;
-                $first->pairWith($child);
+            }
+        }
+        foreach ($childKinds as $name => $kinds) {
+            if ((isset($kinds['RECURSION']) && \count($kinds) > 1) || isset($kinds['START'], $kinds['WRAPPER'])) {
+                throw new TemplateException(\sprintf('Paired block "%s" has incompatible child "%s" (%s). Use distinct names in the two branches.', $this->path, $name, \implode(' and ', \array_keys($kinds))));
             }
         }
     }
