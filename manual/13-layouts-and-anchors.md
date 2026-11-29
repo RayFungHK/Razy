@@ -122,7 +122,8 @@ resolved while the file is **parsed**, before any `{@if}` runs. Inside an open f
 The two immediate branches of one if can each define a START block with the same name, including
 in separate includes. Create and assign the entities once by that name. The selected branch supplies
 their markup on each render. A second declaration in the same branch or in a separate if still
-raises a duplicate block error.
+raises a duplicate block error. For a paired block named row, `USE row BLOCK: copy` always uses
+the true-arm definition.
 
 The included text joins the enclosing text, so an included file can close or split an outer `{@if}`
 without an error. Keep includes balanced: open and close their own tags in the same file. An

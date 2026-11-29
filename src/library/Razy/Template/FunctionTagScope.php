@@ -47,6 +47,8 @@ final class FunctionTagScope
     /** True while a {#comment} tag continues onto the next line */
     private bool $inTagComment = false;
 
+    private ?string $outerDividerAt = null;
+
     /** @var array{tag: string, text: string, where: string, quoted: bool}|null */
     private ?array $pending = null;
 
@@ -146,6 +148,12 @@ final class FunctionTagScope
         }
     }
 
+    /** A structural directive can end the current text segment. */
+    public function finishText(): void
+    {
+        $this->outerDividerAt = null;
+    }
+
     /**
      * Update the open tags from one line of text.
      *
@@ -164,6 +172,9 @@ final class FunctionTagScope
             }
             $this->inTagComment = false;
             $line = \substr($line, $end + 1);
+        }
+        if (null !== $this->outerDividerAt) {
+            $this->trackOuterDivider($this->outerDividerAt, $line);
         }
         $pending = $this->pending;
         $this->pending = null;
@@ -194,6 +205,14 @@ final class FunctionTagScope
             $this->trackOpener($open, $match['unquotedBrace'][0], $tag, $tagWhere, $where, $line, $offset);
             $this->noteQuotedClosers($match['args'][0] ?? '', $tagWhere);
         }
+    }
+
+    private function trackOuterDivider(string $at, string $tail): void
+    {
+        if (\preg_match('/^\s*}/', $tail)) {
+            $this->assertNotOuter('if', '{@else}', 'belongs to', $at);
+        }
+        $this->outerDividerAt = \preg_match('/^\s*\z/', $tail) ? $at : null;
     }
 
     private function noteQuotedClosers(string $args, string $where): void
@@ -237,8 +256,8 @@ final class FunctionTagScope
     {
         if (null === $open) {
             // A bare divider in a child block still cannot split its parent's branch.
-            if ('{@else' === $tag && [] === $this->open && [] !== $this->outer && \preg_match('/\G\s*}/', $line, $unused, 0, $offset)) {
-                $this->assertNotOuter('if', '{@else}', 'belongs to', $tagWhere);
+            if ('{@else' === $tag && [] === $this->open && [] !== $this->outer) {
+                $this->trackOuterDivider($tagWhere, \substr($line, $offset));
             }
 
             return;

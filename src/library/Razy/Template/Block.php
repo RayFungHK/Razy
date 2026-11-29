@@ -39,6 +39,7 @@ use Throwable;
  */
 class Block
 {
+    use PairedBlockDefinitions;
     use ParameterBagTrait;
 
     /** @var int Maximum depth for parent traversal to prevent infinite recursion */
@@ -64,8 +65,6 @@ class Block
 
     /** 1148: markers for the blocks written inside an {@if} branch */
     private BranchSlots $slots;
-
-    private ?self $alternate = null;
 
     /**
      * Block constructor.
@@ -128,6 +127,7 @@ class Block
                             $scope->admit($matches[1], \trim($matches[3]), $reader->where());
                         } elseif ($concat) {
                             // Flush accumulated text before processing a structural tag
+                            $scope->finishText();
                             $this->structure[] = $concat;
                             $concat = '';
                         }
@@ -300,7 +300,7 @@ class Block
 
     public function hasBlock(string $name): bool
     {
-        return isset($this->blocks[$name]) || isset($this->alternate->blocks[$name]);
+        return null !== $this->findChild($name);
     }
 
     /**
@@ -315,7 +315,7 @@ class Block
     public function getBlock(string $name): self
     {
         $name = \trim($name);
-        $block = $this->blocks[$name] ?? $this->alternate->blocks[$name] ?? null;
+        $block = $this->findChild($name);
         if (null === $block) {
             throw new TemplateException('Block ' . $name . ' is not exists in ' . $this->getPath() . '.');
         }
@@ -480,8 +480,7 @@ class Block
         }
         $child = new self($this->source, $name, $reader, 'TEMPLATE' === $type, $this, $type, $scope->frames());
         if ($primary) {
-            $primary->alternate = $child;
-            $child->parameters = &$primary->parameters;
+            $primary->pairWith($child);
             $concat .= $this->slots->mark($name, $child, true);
 
             return;

@@ -287,6 +287,43 @@ class TemplateIncludeTest extends TestCase
         }
     }
 
+    public function testPairedBlocksShareDescendantLookupAndDefaultsThroughMultipleLevels(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<'TPL'
+            {@if $x}
+            <!-- START BLOCK: row -->
+            <!-- START BLOCK: detail -->
+            T{$shared}
+            <!-- START BLOCK: node -->
+            first
+            <!-- END BLOCK: node -->
+            <!-- END BLOCK: detail -->
+            <!-- END BLOCK: row -->
+            {@else}
+            <!-- START BLOCK: row -->
+            <!-- START BLOCK: detail -->
+            F{$shared}
+            <!-- START BLOCK: node -->
+            second
+            <!-- START BLOCK: leaf -->
+            {$text}
+            <!-- END BLOCK: leaf -->
+            <!-- END BLOCK: node -->
+            <!-- END BLOCK: detail -->
+            <!-- END BLOCK: row -->
+            {/if}
+            TPL);
+        $source = $this->template()->load($page);
+        $source->getRootBlock()->getBlock('row')->getBlock('detail')->assign('shared', 'default');
+        $root = $source->getRoot();
+        $root->newBlock('row')->newBlock('detail')->newBlock('node')->newBlock('leaf')->assign('text', 'leaf');
+
+        foreach ([true, false, true] as $x) {
+            $root->assign('x', $x);
+            $this->assertSame($x ? "\nTdefault\nfirst\n" : "\nFdefault\nsecond\nleaf\n", $source->output());
+        }
+    }
+
     public function testDuplicateStartsStillFailUnlessTheyAreOppositeBranchesOfTheSameIf(): void
     {
         $row = "<!-- START BLOCK: row -->\nrow\n<!-- END BLOCK: row -->\n";
@@ -317,11 +354,13 @@ class TemplateIncludeTest extends TestCase
 
     public function testElseWithArgumentsInABranchBlockStartsInLiteralContext(): void
     {
-        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\nB{@else don't}C\n<!-- END BLOCK: row -->\n{/if}Z");
-        $source = $this->template()->load($page);
-        $source->getRoot()->assign('x', true)->newBlock('row');
+        foreach (["{@else don't}", "{@else\n  don't}"] as $literal) {
+            $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\nB{$literal}C\n<!-- END BLOCK: row -->\n{/if}Z");
+            $source = $this->template()->load($page);
+            $source->getRoot()->assign('x', true)->newBlock('row');
 
-        $this->assertSame("\nB{@else don't}C\nZ", $source->output());
+            $this->assertSame("\nB{$literal}C\nZ", $source->output());
+        }
     }
 
     public function testAnIncludeInEachBranchOfAnElse(): void
@@ -464,6 +503,15 @@ class TemplateIncludeTest extends TestCase
     public function testABlockThatHoldsTheOuterElseIsAParseError(): void
     {
         $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\na\n{@else}\nb\n<!-- END BLOCK: row -->\n{/if}\n");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("{@else} at {$page}:4 belongs to {@if} opened at {$page}:1, outside block 'row'");
+        $this->template()->load($page);
+    }
+
+    public function testMultilineBareElseCannotSplitAnOuterIfFromAChildBlock(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- START BLOCK: row -->\na\n{@else\n  \n}\nb\n<!-- END BLOCK: row -->\n{/if}\n");
 
         $this->expectException(TemplateException::class);
         $this->expectExceptionMessage("{@else} at {$page}:4 belongs to {@if} opened at {$page}:1, outside block 'row'");
