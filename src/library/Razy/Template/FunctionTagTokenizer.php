@@ -27,7 +27,7 @@ final class FunctionTagTokenizer
      * A backslash before a closing delimiter stays in the value.
      */
     public const QUOTED_BODY = <<<'REGEX'
-        (?:\\(?!\k<q>(?=[\s},|)]|\z))[\s\S]|\\(?=\k<q>|\z)|(?!\k<q>)[^\\])*+
+        (?:\\(?!\k<q>(?=[},|)\r\n]|\z|\h+(?:[}"'$\r\n]|\w+=|(?:-?\d+(?:\.\d+)?|true|false)(?=[\s}]|\z)|\z)))[\s\S]|\\(?=\k<q>|\z)|(?!\k<q>)[^\\])*+
         REGEX;
 
     private const START_PATTERN = '~{@(?<name>\w+)|{[/#]~';
@@ -42,14 +42,14 @@ final class FunctionTagTokenizer
     /**
      * @return array<int|string, array{0: string|null, 1: int}>|null Matches and byte offsets
      */
-    public static function next(Source|Block $context, string $text, int $offset = 0): ?array
+    public static function next(Source|Block $context, string $text, int $offset = 0, bool $inIf = false): ?array
     {
         $flags = PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL;
         while (\preg_match(self::START_PATTERN, $text, $start, $flags, $offset)) {
             [$prefix, $at] = $start[0];
             $name = $start['name'][0];
-            if (null !== $name && 'else' !== $name && !$context->loadPlugin('function', $name)) {
-                // Unknown openers are literal text and do not claim following source as arguments.
+            if (null !== $name && ('else' === $name ? !$inIf : !$context->loadPlugin('function', $name))) {
+                // Unknown openers and out-of-context else are literal text without arguments.
                 return [0 => [$prefix, $at]] + \array_fill_keys(['open', 'args', 'close', 'comment', 'unquotedBrace', 'pending'], [null, -1]);
             }
             if (\preg_match(self::TOKEN_PATTERN, $text, $token, $flags, $at)) {
