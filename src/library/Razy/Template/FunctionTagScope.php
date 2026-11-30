@@ -279,7 +279,11 @@ final class FunctionTagScope
         $top = \count($this->open) - 1;
         if ($top >= 0) {
             if ($this->open[$top][0] === $name) {
+                $swallowed = $this->open[$top][6];
                 \array_pop($this->open);
+                if (null !== $swallowed && $top > 0) {
+                    $this->open[$top - 1][6] ??= $swallowed;
+                }
 
                 return;
             }

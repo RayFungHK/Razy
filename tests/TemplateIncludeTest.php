@@ -665,6 +665,22 @@ class TemplateIncludeTest extends TestCase
         $this->assertSame('NOTAIL', $this->renderPage($page, ['x' => false]));
     }
 
+    public function testNestedIfCannotConsumeTheOnlyCloserAfterASwallowedCommentCloser(): void
+    {
+        $body = "{@if \$outer}OUT{@if \$inner}YES{@else\n{# example\n{/if} }NO{/if}";
+        $page = $this->put('dist/mod_a/view/page.tpl', $body);
+        try {
+            $this->template()->load($page);
+            $this->fail('Expected the unclosed outer if to be rejected.');
+        } catch (TemplateException $e) {
+            $this->assertStringContainsString("Unexpected '{' in {@else} opened at {$page}:1, at {$page}:2", $e->getMessage());
+        }
+
+        $page = $this->put('dist/mod_a/view/balanced.tpl', $body . '{/if}TAIL');
+        $this->assertSame('OUTNOTAIL', $this->renderPage($page, ['outer' => true, 'inner' => false]));
+        $this->assertSame('TAIL', $this->renderPage($page, ['outer' => false, 'inner' => false]));
+    }
+
     public function testUnterminatedCommentInElseNamesTheCommentLine(): void
     {
         $tails = ['NO{/if}TAIL', "NO{/if}\n}", '{/if} }', '{/if} }{@if $x}nested{/if}', 'still open'];
