@@ -347,7 +347,15 @@ class TemplateIncludeTest extends TestCase
         $this->template()->load($page);
     }
 
-    public function testPairedChildCanUseStartAndWrapperInEitherOrder(): void
+    /** @return iterable<string, array{bool}> */
+    public static function pairedChildOrders(): iterable
+    {
+        yield 'start first' => [false];
+        yield 'wrapper first' => [true];
+    }
+
+    #[DataProvider('pairedChildOrders')]
+    public function testPairedChildCanUseStartAndWrapperInEitherOrder(bool $wrapperFirst): void
     {
         $direct = <<<'TPL'
             <!-- START BLOCK: detail -->
@@ -359,7 +367,7 @@ class TemplateIncludeTest extends TestCase
             TPL;
         $wrapped = <<<'TPL'
             <!-- WRAPPER BLOCK: detail -->
-            <div>
+            <div class="{$cls}">
             <!-- START BLOCK: detail -->
             wrapped {$value} {$shared}
             <!-- START BLOCK: leaf -->
@@ -370,34 +378,31 @@ class TemplateIncludeTest extends TestCase
             <!-- END BLOCK: detail -->
             TPL;
 
-        foreach ([[$direct, $wrapped], [$wrapped, $direct]] as [$first, $second]) {
-            $page = $this->put('dist/mod_a/view/page.tpl', <<<TPL
-                {@if \$x}
-                <!-- START BLOCK: row -->
-                {$first}
-                <!-- END BLOCK: row -->
-                {@else}
-                <!-- START BLOCK: row -->
-                {$second}
-                <!-- END BLOCK: row -->
-                {/if}
-                TPL);
-            $source = $this->template()->load($page);
-            $root = $source->getRoot();
-            $row = $root->newBlock('row');
-            $firstDetail = $row->newBlock('detail', 'first')->assign('value', 'one');
-            $firstDetail->newBlock('leaf')->assign('leaf', 'nested');
-            $row->newBlock('detail', 'second')->assign('value', 'two');
-            $source->getRootBlock()->getBlock('row')->getBlock('detail')->assign('shared', 'default');
+        [$first, $second] = $wrapperFirst ? [$wrapped, $direct] : [$direct, $wrapped];
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<TPL
+            {@if \$x}
+            <!-- START BLOCK: row -->
+            {$first}
+            <!-- END BLOCK: row -->
+            {@else}
+            <!-- START BLOCK: row -->
+            {$second}
+            <!-- END BLOCK: row -->
+            {/if}
+            TPL);
+        $source = $this->template()->setAutoEscape(true)->load($page);
+        $root = $source->getRoot();
+        $row = $root->newBlock('row');
+        $firstDetail = $row->newBlock('detail', 'first')->assign('value', '<one>');
+        $firstDetail->newBlock('leaf')->assign('leaf', '<nested>');
+        $row->newBlock('detail', 'second')->assign('value', 'two');
+        $source->getRootBlock()->getBlock('row')->getBlock('detail')->assign(['shared' => 'default', 'cls' => '"<&']);
 
-            foreach ([true, false, true] as $x) {
-                $root->assign('x', $x);
-                $isDirect = $x === ($first === $direct);
-                $expected = $isDirect
-                    ? "\ndirect one default\ndirect leaf nested\ndirect two default\n"
-                    : "\n<div>\nwrapped one default\nwrapped leaf nested\nwrapped two default\n</div>\n";
-                $this->assertSame($expected, $source->output());
-            }
+        $expectedDirect = "\ndirect &lt;one&gt; default\ndirect leaf &lt;nested&gt;\ndirect two default\n";
+        $expectedWrapped = "\n<div class=\"&quot;&lt;&amp;\">\nwrapped &lt;one&gt; default\nwrapped leaf &lt;nested&gt;\nwrapped two default\n</div>\n";
+        foreach ([!$wrapperFirst, $wrapperFirst, !$wrapperFirst] as $x) {
+            $root->assign('x', $x);
+            $this->assertSame($x === $wrapperFirst ? $expectedWrapped : $expectedDirect, $source->output());
         }
     }
 
@@ -652,9 +657,17 @@ class TemplateIncludeTest extends TestCase
         }
     }
 
+    public function testContinuedDividerCommentCanEndBeforeAnIfCloserOnTheSameLine(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}YES{@else\n{# example closer:\n{/if} }NO{/if}TAIL");
+
+        $this->assertSame('YESTAIL', $this->renderPage($page, ['x' => true]));
+        $this->assertSame('NOTAIL', $this->renderPage($page, ['x' => false]));
+    }
+
     public function testUnterminatedCommentInElseNamesTheCommentLine(): void
     {
-        foreach (['NO{/if}TAIL', "NO{/if}\n}", 'still open'] as $tail) {
+        foreach (['NO{/if}TAIL', "NO{/if}\n}", '{/if} }', 'still open'] as $tail) {
             $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}YES{@else\n{# never\n{$tail}");
             try {
                 $this->template()->load($page);
