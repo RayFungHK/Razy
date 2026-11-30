@@ -127,11 +127,22 @@ the true-arm definition.
 Under paired definitions, a child can be a START in one arm and a WRAPPER with a same-named
 inner START in the other. Create the child entities once by name. The wrapped arm encloses the
 entities in its wrapper markup, and the direct arm renders them in place. Set defaults with
-`getBlock($name)->assign(...)` on the paired parent in either declaration order.
+`getBlock($name)->assign(...)` on the paired parent in either declaration order. The wrapper's own
+markup and both START bodies can read those defaults. For example, assign `cls` there to populate
+`<div class="{$cls}">` on the wrapper. Entity assignments still apply to each START instance.
 Use distinct child names when one arm declares a block and the other uses a RECURSION reference.
 
 A bare `{@else}` may span multiple lines and contain whitespace and `{# … }` template comments
 before its closing brace. Close the comment and then close the divider with a separate brace.
+A comment ends at its first `}`. If that brace is part of `{/if}` inside the comment, the enclosing
+if still needs its own `{/if}`. Both can appear on the same line:
+
+```html
+{@if $ready}Ready{@else
+{# Example closing tag:
+{/if} }Waiting{/if}
+```
+
 Finish the divider before a block or INCLUDE directive. A divider inside
 a child block still cannot split an if opened outside that block.
 

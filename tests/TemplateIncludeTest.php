@@ -93,6 +93,13 @@ class TemplateIncludeTest extends TestCase
         ];
     }
 
+    /** @return iterable<string, array{bool}> */
+    public static function pairedChildOrders(): iterable
+    {
+        yield 'start first' => [false];
+        yield 'wrapper first' => [true];
+    }
+
     public function testRelativeIncludeStillWorks(): void
     {
         $this->put('dist/mod_a/view/include/alert.tpl', "<b>{\$msg}</b>\n");
@@ -345,13 +352,6 @@ class TemplateIncludeTest extends TestCase
         $this->expectException(TemplateException::class);
         $this->expectExceptionMessage('Paired block "/node/row" has incompatible child "node" (START and RECURSION).');
         $this->template()->load($page);
-    }
-
-    /** @return iterable<string, array{bool}> */
-    public static function pairedChildOrders(): iterable
-    {
-        yield 'start first' => [false];
-        yield 'wrapper first' => [true];
     }
 
     #[DataProvider('pairedChildOrders')]
@@ -667,7 +667,8 @@ class TemplateIncludeTest extends TestCase
 
     public function testUnterminatedCommentInElseNamesTheCommentLine(): void
     {
-        foreach (['NO{/if}TAIL', "NO{/if}\n}", '{/if} }', 'still open'] as $tail) {
+        $tails = ['NO{/if}TAIL', "NO{/if}\n}", '{/if} }', '{/if} }{@if $x}nested{/if}', 'still open'];
+        foreach ($tails as $tail) {
             $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}YES{@else\n{# never\n{$tail}");
             try {
                 $this->template()->load($page);
@@ -676,6 +677,15 @@ class TemplateIncludeTest extends TestCase
                 $this->assertStringContainsString("Unexpected '{' in {@else} opened at {$page}:1, at {$page}:2", $e->getMessage());
             }
         }
+    }
+
+    public function testUnterminatedDividerCommentAfterAClosedOneNamesItsOwnLine(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}YES{@else\n{# first }\n{# second\nNO{/if}");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("Unexpected '{' in {@else} opened at {$page}:1, at {$page}:3");
+        $this->template()->load($page);
     }
 
     public function testElseCommentContinuesAcrossIncludeWithoutFinalNewline(): void

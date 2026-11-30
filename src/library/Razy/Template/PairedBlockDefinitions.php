@@ -92,6 +92,8 @@ trait PairedBlockDefinitions
                 throw new TemplateException(\sprintf('Paired block "%s" has a wrapper child "%s" without a matching inner START.', $this->path, $name));
             }
             $start->pairWith($inner);
+            // Wrapper markup reads the shared defaults without joining the child lookup group.
+            $definition->parameters = &$start->parameters;
             $definition->pairedStart = $start;
         }
     }
