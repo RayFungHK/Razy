@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+- **RZ-TPL-PAIRED-FOLLOWUPS** (1249) — Paired WRAPPER markup reads the same block defaults as the matching START bodies in either declaration order. Continued else comments can end before a matching `{/if}` on the same line. A comment that consumes the only closer still reports the comment's opening line.
+
 - **RZ-TPL-PAIRED-POLISH** (1233) — A START child and the same-named inner START of a WRAPPER can share entities across paired arms. Multiline bare else dividers accept template comments, and interrupt errors identify the block name or include path.
 
 - **RZ-TPL-PAIRED-EDGES** (1230) — Paired blocks reject a shared child name that mixes a declaration with a RECURSION reference, or START with WRAPPER. Template comments no longer hide a multiline bare else divider in a child block. A block or INCLUDE directive that interrupts its opener raises a parse error.

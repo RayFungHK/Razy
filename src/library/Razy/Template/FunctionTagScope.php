@@ -39,7 +39,7 @@ final class FunctionTagScope
     /** Function tags that print at most one branch of their body, unchanged: a block may sit inside them */
     private const BRANCH_TAGS = ['if'];
 
-    /** @var list<array{0: string, 1: string, 2: string|null, 3: string|null, 4: int, 5: bool}> [tag, opened at, first structural tag, first quoted closer, frame ID, else branch] */
+    /** @var list<array{0: string, 1: string, 2: string|null, 3: string|null, 4: int, 5: bool, 6: array{string, string}|null}> [tag, opened at, first structural tag, first quoted closer, frame ID, else branch, possible swallowed closer (divider location, comment location)] */
     private array $open = [];
 
     private int $frameId = 0;
@@ -101,6 +101,9 @@ final class FunctionTagScope
     public function admit(string $kind, string $name, string $where): void
     {
         $tag = \sprintf("'%s BLOCK: %s'", $kind, $name);
+        if ('END' === $kind) {
+            $this->assertNoSwallowedCloser();
+        }
         if (null !== $this->pending) {
             throw new TemplateException(\sprintf('%s at %s interrupts {@%s} started at %s. Finish the function tag before the block directive.', $tag, $where, $this->pending['tag'], $this->pending['where']));
         }
@@ -141,6 +144,7 @@ final class FunctionTagScope
         if ($this->pending['quoted'] ?? false) {
             throw new TemplateException(\sprintf('Unterminated quoted argument in {@%s} started at %s.', $this->pending['tag'], $this->pending['where']));
         }
+        $this->assertNoSwallowedCloser();
         foreach ($this->open as [$fn, $at, $held, $quotedAt]) {
             if (null !== $held) {
                 throw new TemplateException(\sprintf('{@%s} opened at %s is never closed, and it wraps %s. Close it with {/%s}.', $fn, $at, $held, $fn));
@@ -178,7 +182,8 @@ final class FunctionTagScope
             }
             $commentAt = $this->pending['commentAt'] ?? null;
             if (null !== $commentAt && \substr($line, \max(0, $end - 4), 5) === '{/if}') {
-                $this->unexpectedBrace('else', $this->pending['where'], $commentAt);
+                // The comment may quote an if closer. Require the enclosing frame to close on its own.
+                $this->open[\count($this->open) - 1][6] ??= [$this->pending['where'], $commentAt];
             }
             $this->inTagComment = false;
             $line = \substr($line, $end + 1);
@@ -216,13 +221,24 @@ final class FunctionTagScope
         }
     }
 
+    private function assertNoSwallowedCloser(): void
+    {
+        foreach ($this->open as $frame) {
+            if (null !== $frame[6]) {
+                $this->unexpectedBrace('else', ...$frame[6]);
+            }
+        }
+    }
+
     /** @param array<int|string, array{0: string|null, 1: int}> $match */
     private function rememberPending(array $match, string $tag, string $tagWhere, string $where, ?string $commentAt): void
     {
         $open = $match['open'][0] ?? '';
         $this->inTagComment = isset($match['dividerComment'][0]);
         $quote = $this->inTagComment ? '' : ($match['pending'][0][0] ?? '');
-        if ($this->inTagComment || \str_contains($match['dividerBody'][0] ?? '', '{#')) {
+        if ($this->inTagComment) {
+            $commentAt = $where;
+        } elseif (\str_contains($match['dividerBody'][0] ?? '', '{#')) {
             $commentAt ??= $where;
         }
         // Retain a closed comment marker so a continued divider still requires a bare close.
@@ -265,7 +281,11 @@ final class FunctionTagScope
         $top = \count($this->open) - 1;
         if ($top >= 0) {
             if ($this->open[$top][0] === $name) {
+                $swallowed = $this->open[$top][6];
                 \array_pop($this->open);
+                if (null !== $swallowed && $top > 0) {
+                    $this->open[$top - 1][6] ??= $swallowed;
+                }
 
                 return;
             }
@@ -300,7 +320,7 @@ final class FunctionTagScope
         }
         $plugin = $this->source->loadPlugin('function', $open);
         if ($plugin && $plugin->isEncloseContent()) {
-            $this->open[] = [$open, $tagWhere, null, null, ++$this->frameId, false];
+            $this->open[] = [$open, $tagWhere, null, null, ++$this->frameId, false, null];
         }
     }
 

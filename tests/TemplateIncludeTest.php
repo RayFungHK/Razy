@@ -93,6 +93,13 @@ class TemplateIncludeTest extends TestCase
         ];
     }
 
+    /** @return iterable<string, array{bool}> */
+    public static function pairedChildOrders(): iterable
+    {
+        yield 'start first' => [false];
+        yield 'wrapper first' => [true];
+    }
+
     public function testRelativeIncludeStillWorks(): void
     {
         $this->put('dist/mod_a/view/include/alert.tpl', "<b>{\$msg}</b>\n");
@@ -347,7 +354,8 @@ class TemplateIncludeTest extends TestCase
         $this->template()->load($page);
     }
 
-    public function testPairedChildCanUseStartAndWrapperInEitherOrder(): void
+    #[DataProvider('pairedChildOrders')]
+    public function testPairedChildCanUseStartAndWrapperInEitherOrder(bool $wrapperFirst): void
     {
         $direct = <<<'TPL'
             <!-- START BLOCK: detail -->
@@ -359,7 +367,7 @@ class TemplateIncludeTest extends TestCase
             TPL;
         $wrapped = <<<'TPL'
             <!-- WRAPPER BLOCK: detail -->
-            <div>
+            <div class="{$cls}">
             <!-- START BLOCK: detail -->
             wrapped {$value} {$shared}
             <!-- START BLOCK: leaf -->
@@ -370,34 +378,31 @@ class TemplateIncludeTest extends TestCase
             <!-- END BLOCK: detail -->
             TPL;
 
-        foreach ([[$direct, $wrapped], [$wrapped, $direct]] as [$first, $second]) {
-            $page = $this->put('dist/mod_a/view/page.tpl', <<<TPL
-                {@if \$x}
-                <!-- START BLOCK: row -->
-                {$first}
-                <!-- END BLOCK: row -->
-                {@else}
-                <!-- START BLOCK: row -->
-                {$second}
-                <!-- END BLOCK: row -->
-                {/if}
-                TPL);
-            $source = $this->template()->load($page);
-            $root = $source->getRoot();
-            $row = $root->newBlock('row');
-            $firstDetail = $row->newBlock('detail', 'first')->assign('value', 'one');
-            $firstDetail->newBlock('leaf')->assign('leaf', 'nested');
-            $row->newBlock('detail', 'second')->assign('value', 'two');
-            $source->getRootBlock()->getBlock('row')->getBlock('detail')->assign('shared', 'default');
+        [$first, $second] = $wrapperFirst ? [$wrapped, $direct] : [$direct, $wrapped];
+        $page = $this->put('dist/mod_a/view/page.tpl', <<<TPL
+            {@if \$x}
+            <!-- START BLOCK: row -->
+            {$first}
+            <!-- END BLOCK: row -->
+            {@else}
+            <!-- START BLOCK: row -->
+            {$second}
+            <!-- END BLOCK: row -->
+            {/if}
+            TPL);
+        $source = $this->template()->setAutoEscape(true)->load($page);
+        $root = $source->getRoot();
+        $row = $root->newBlock('row');
+        $firstDetail = $row->newBlock('detail', 'first')->assign('value', '<one>');
+        $firstDetail->newBlock('leaf')->assign('leaf', '<nested>');
+        $row->newBlock('detail', 'second')->assign('value', 'two');
+        $source->getRootBlock()->getBlock('row')->getBlock('detail')->assign(['shared' => 'default', 'cls' => '"<&']);
 
-            foreach ([true, false, true] as $x) {
-                $root->assign('x', $x);
-                $isDirect = $x === ($first === $direct);
-                $expected = $isDirect
-                    ? "\ndirect one default\ndirect leaf nested\ndirect two default\n"
-                    : "\n<div>\nwrapped one default\nwrapped leaf nested\nwrapped two default\n</div>\n";
-                $this->assertSame($expected, $source->output());
-            }
+        $expectedDirect = "\ndirect &lt;one&gt; default\ndirect leaf &lt;nested&gt;\ndirect two default\n";
+        $expectedWrapped = "\n<div class=\"&quot;&lt;&amp;\">\nwrapped &lt;one&gt; default\nwrapped leaf &lt;nested&gt;\nwrapped two default\n</div>\n";
+        foreach ([!$wrapperFirst, $wrapperFirst, !$wrapperFirst] as $x) {
+            $root->assign('x', $x);
+            $this->assertSame($x === $wrapperFirst ? $expectedWrapped : $expectedDirect, $source->output());
         }
     }
 
@@ -652,9 +657,53 @@ class TemplateIncludeTest extends TestCase
         }
     }
 
+    public function testContinuedDividerCommentCanEndBeforeAnIfCloserOnTheSameLine(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}YES{@else\n{# example closer:\n{/if} }NO{/if}TAIL");
+
+        $this->assertSame('YESTAIL', $this->renderPage($page, ['x' => true]));
+        $this->assertSame('NOTAIL', $this->renderPage($page, ['x' => false]));
+    }
+
+    public function testNestedIfCannotConsumeTheOnlyCloserAfterASwallowedCommentCloser(): void
+    {
+        $body = "{@if \$outer}OUT{@if \$inner}YES{@else\n{# example\n{/if} }NO{/if}";
+        $page = $this->put('dist/mod_a/view/page.tpl', $body);
+        try {
+            $this->template()->load($page);
+            $this->fail('Expected the unclosed outer if to be rejected.');
+        } catch (TemplateException $e) {
+            $this->assertStringContainsString("Unexpected '{' in {@else} opened at {$page}:1, at {$page}:2", $e->getMessage());
+        }
+
+        $page = $this->put('dist/mod_a/view/balanced.tpl', $body . '{/if}TAIL');
+        $this->assertSame('OUTNOTAIL', $this->renderPage($page, ['outer' => true, 'inner' => false]));
+        $this->assertSame('TAIL', $this->renderPage($page, ['outer' => false, 'inner' => false]));
+    }
+
+    public function testSwallowedCloserAtBlockEndNamesTheCommentBeforeThePendingDivider(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "<!-- START BLOCK: row -->\n{@if \$x}YES{@else\n{# never\n{/if}\n<!-- END BLOCK: row -->");
+        try {
+            $this->template()->load($page);
+            $this->fail('Expected the swallowed closer to be rejected.');
+        } catch (TemplateException $e) {
+            $this->assertStringContainsString("Unexpected '{' in {@else} opened at {$page}:2, at {$page}:3", $e->getMessage());
+        }
+
+        $page = $this->put('dist/mod_a/view/pending.tpl', "<!-- START BLOCK: row -->\n{@if \$x}YES{@else\nstill pending\n<!-- END BLOCK: row -->");
+        try {
+            $this->template()->load($page);
+            $this->fail('Expected the pending divider to be rejected.');
+        } catch (TemplateException $e) {
+            $this->assertStringContainsString("'END BLOCK: row' at {$page}:4 interrupts {@else} started at {$page}:2", $e->getMessage());
+        }
+    }
+
     public function testUnterminatedCommentInElseNamesTheCommentLine(): void
     {
-        foreach (['NO{/if}TAIL', "NO{/if}\n}", 'still open'] as $tail) {
+        $tails = ['NO{/if}TAIL', "NO{/if}\n}", '{/if} }', '{/if} }{@if $x}nested{/if}', 'still open'];
+        foreach ($tails as $tail) {
             $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}YES{@else\n{# never\n{$tail}");
             try {
                 $this->template()->load($page);
@@ -663,6 +712,25 @@ class TemplateIncludeTest extends TestCase
                 $this->assertStringContainsString("Unexpected '{' in {@else} opened at {$page}:1, at {$page}:2", $e->getMessage());
             }
         }
+    }
+
+    public function testUnterminatedDividerCommentAfterAClosedOneNamesItsOwnLine(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}YES{@else\n{# first }\n{# second\nNO{/if}");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("Unexpected '{' in {@else} opened at {$page}:1, at {$page}:3");
+        $this->template()->load($page);
+    }
+
+    public function testUnterminatedDividerCommentNamesItsLineInsideAnIfWithAnInclude(): void
+    {
+        $this->put('dist/mod_a/view/part.tpl', "part\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- INCLUDE BLOCK: part.tpl -->\n{@if \$y}YES{@else\n{# never\n{/if} }NO");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("Unexpected '{' in {@else} opened at {$page}:3, at {$page}:4");
+        $this->template()->load($page);
     }
 
     public function testElseCommentContinuesAcrossIncludeWithoutFinalNewline(): void
