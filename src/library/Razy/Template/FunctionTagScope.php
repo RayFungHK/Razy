@@ -104,11 +104,9 @@ final class FunctionTagScope
         if (null !== $this->pending) {
             throw new TemplateException(\sprintf('%s at %s interrupts {@%s} started at %s. Finish the function tag before the block directive.', $tag, $where, $this->pending['tag'], $this->pending['where']));
         }
-        [$fn, $at, , , , , $dividerComment] = \end($this->open);
+        [$fn, $at] = \end($this->open);
         if ('END' === $kind) {
-            if (null !== $dividerComment) {
-                $this->unexpectedBrace('else', ...$dividerComment);
-            }
+            $this->assertNoSwallowedCloser();
             throw new TemplateException(\sprintf('%s at %s is inside {@%s} opened at %s. Close {/%s} before the block ends.', $tag, $where, $fn, $at, $fn));
         }
         if ('INCLUDE' !== $kind) {
@@ -144,10 +142,8 @@ final class FunctionTagScope
         if ($this->pending['quoted'] ?? false) {
             throw new TemplateException(\sprintf('Unterminated quoted argument in {@%s} started at %s.', $this->pending['tag'], $this->pending['where']));
         }
-        foreach ($this->open as [$fn, $at, $held, $quotedAt, , , $dividerComment]) {
-            if (null !== $dividerComment) {
-                $this->unexpectedBrace('else', ...$dividerComment);
-            }
+        $this->assertNoSwallowedCloser();
+        foreach ($this->open as [$fn, $at, $held, $quotedAt]) {
             if (null !== $held) {
                 throw new TemplateException(\sprintf('{@%s} opened at %s is never closed, and it wraps %s. Close it with {/%s}.', $fn, $at, $held, $fn));
             }
@@ -220,6 +216,15 @@ final class FunctionTagScope
             }
             $this->trackOpener($open, $match['unquotedBrace'][0], $tag, $tagWhere, 0 === $at ? ($pending['commentAt'] ?? $where) : $where, $line, $offset);
             $this->noteQuotedClosers($match['args'][0] ?? '', $tagWhere);
+        }
+    }
+
+    private function assertNoSwallowedCloser(): void
+    {
+        foreach ($this->open as $frame) {
+            if (null !== $frame[6]) {
+                $this->unexpectedBrace('else', ...$frame[6]);
+            }
         }
     }
 

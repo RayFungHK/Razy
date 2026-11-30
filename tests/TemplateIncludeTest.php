@@ -688,6 +688,16 @@ class TemplateIncludeTest extends TestCase
         $this->template()->load($page);
     }
 
+    public function testUnterminatedDividerCommentNamesItsLineInsideAnIfWithAnInclude(): void
+    {
+        $this->put('dist/mod_a/view/part.tpl', "part\n");
+        $page = $this->put('dist/mod_a/view/page.tpl', "{@if \$x}\n<!-- INCLUDE BLOCK: part.tpl -->\n{@if \$y}YES{@else\n{# never\n{/if} }NO");
+
+        $this->expectException(TemplateException::class);
+        $this->expectExceptionMessage("Unexpected '{' in {@else} opened at {$page}:3, at {$page}:4");
+        $this->template()->load($page);
+    }
+
     public function testElseCommentContinuesAcrossIncludeWithoutFinalNewline(): void
     {
         $this->put('dist/mod_a/view/divider.tpl', '{@else {# note');
