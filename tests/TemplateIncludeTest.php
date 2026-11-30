@@ -681,6 +681,25 @@ class TemplateIncludeTest extends TestCase
         $this->assertSame('TAIL', $this->renderPage($page, ['outer' => false, 'inner' => false]));
     }
 
+    public function testSwallowedCloserAtBlockEndNamesTheCommentBeforeThePendingDivider(): void
+    {
+        $page = $this->put('dist/mod_a/view/page.tpl', "<!-- START BLOCK: row -->\n{@if \$x}YES{@else\n{# never\n{/if}\n<!-- END BLOCK: row -->");
+        try {
+            $this->template()->load($page);
+            $this->fail('Expected the swallowed closer to be rejected.');
+        } catch (TemplateException $e) {
+            $this->assertStringContainsString("Unexpected '{' in {@else} opened at {$page}:2, at {$page}:3", $e->getMessage());
+        }
+
+        $page = $this->put('dist/mod_a/view/pending.tpl', "<!-- START BLOCK: row -->\n{@if \$x}YES{@else\nstill pending\n<!-- END BLOCK: row -->");
+        try {
+            $this->template()->load($page);
+            $this->fail('Expected the pending divider to be rejected.');
+        } catch (TemplateException $e) {
+            $this->assertStringContainsString("'END BLOCK: row' at {$page}:4 interrupts {@else} started at {$page}:2", $e->getMessage());
+        }
+    }
+
     public function testUnterminatedCommentInElseNamesTheCommentLine(): void
     {
         $tails = ['NO{/if}TAIL', "NO{/if}\n}", '{/if} }', '{/if} }{@if $x}nested{/if}', 'still open'];

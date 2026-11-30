@@ -101,12 +101,14 @@ final class FunctionTagScope
     public function admit(string $kind, string $name, string $where): void
     {
         $tag = \sprintf("'%s BLOCK: %s'", $kind, $name);
+        if ('END' === $kind) {
+            $this->assertNoSwallowedCloser();
+        }
         if (null !== $this->pending) {
             throw new TemplateException(\sprintf('%s at %s interrupts {@%s} started at %s. Finish the function tag before the block directive.', $tag, $where, $this->pending['tag'], $this->pending['where']));
         }
         [$fn, $at] = \end($this->open);
         if ('END' === $kind) {
-            $this->assertNoSwallowedCloser();
             throw new TemplateException(\sprintf('%s at %s is inside {@%s} opened at %s. Close {/%s} before the block ends.', $tag, $where, $fn, $at, $fn));
         }
         if ('INCLUDE' !== $kind) {
