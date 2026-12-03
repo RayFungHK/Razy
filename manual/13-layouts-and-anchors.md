@@ -121,9 +121,13 @@ resolved while the file is **parsed**, before any `{@if}` runs. Inside an open f
 
 The two immediate branches of one if can each define a START block with the same name, including
 in separate includes. Create and assign the entities once by that name. The selected branch supplies
-their markup on each render. A second declaration in the same branch or in a separate if still
-raises a duplicate block error. For a paired block named row, `USE row BLOCK: copy` always uses
-the true-arm definition.
+their markup on each render. This also applies to nested blocks. For example, if only the false arm
+defines `leaf` inside `row/detail`, call `newBlock('row')->newBlock('detail')->newBlock('leaf')`
+before choosing an arm. The leaf renders only in the false arm. A second declaration in the same
+branch or in a separate if still raises a duplicate block error. When a child block uses
+`USE row BLOCK: copy` to refer to a paired `row` in its parent's scope, `copy` renders the true-arm
+definition regardless of the condition.
+
 Under paired definitions, a child can be a START in one arm and a WRAPPER with a same-named
 inner START in the other. Create the child entities once by name. The wrapped arm encloses the
 entities in its wrapper markup, and the direct arm renders them in place. Set defaults with
@@ -143,8 +147,10 @@ if still needs its own `{/if}`. Both can appear on the same line:
 {/if} }Waiting{/if}
 ```
 
-Finish the divider before a block or INCLUDE directive. A divider inside
-a child block still cannot split an if opened outside that block.
+Finish the divider before a block or INCLUDE directive. A bare `{@else}` in a child block raises
+a parse error if it would split an if opened outside the block, even when the opener and closing
+brace are on separate lines. Inside `{@each}` in that child block, a bare `{@else}` prints as text
+when the loop is the nearest enclosing tag.
 
 The included text joins the enclosing text, so an included file can close or split an outer `{@if}`
 without an error. Keep includes balanced: open and close their own tags in the same file. An
