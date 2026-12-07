@@ -52,7 +52,7 @@ class EventDispatcher implements EventDispatcherInterface
      *
      * Never spins: it stops as soon as PHP refuses to remove a buffer (a non-removable one,
      * which stays open), whatever an error handler or an output callback does. Dropping never
-     * throws; a callback that throws while flushing goes to the caller's catch.
+     * throws; a callback that throws while flushing (its buffer is gone) goes to the caller's catch.
      */
     private static function closeBuffers(int $level, bool $keep): void
     {
@@ -60,7 +60,9 @@ class EventDispatcher implements EventDispatcherInterface
             try {
                 self::endBuffer($keep);
             } catch (Throwable $exception) {
-                if ($keep) {
+                // a callback throw while flushing (buffer gone) goes to the caller's catch; a
+                // throw from the notice PHP raises for a buffer it refuses to remove is not one
+                if ($keep && \ob_get_level() < $before) {
                     throw $exception;
                 }
             }

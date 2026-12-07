@@ -36,6 +36,35 @@ class EventListenerIsolationBufferEdgesTest extends TestCase
         return ['no error handler' => [false], 'handler that throws on a notice' => [true]];
     }
 
+    public function testACallbackThatThrowsWhenFlushedIsAContainedFailure(): void
+    {
+        $dispatcher = new EventDispatcher();
+        $dispatcher->listen(self::SOURCE . ':save', static function (): string {
+            \ob_start(static function (string $buffer, int $phase): string {
+                if (($phase & \PHP_OUTPUT_HANDLER_FINAL) !== 0) {
+                    throw new LogicException('flush boom');
+                }
+
+                return $buffer;
+            });
+            echo 'dropped';
+
+            return 'returned';
+        });
+
+        \ob_start();
+        echo 'caller';
+        $level = \ob_get_level();
+        $outcome = $dispatcher->fireEventIsolated(self::SOURCE, 'save', [], $this->controller(), $this->createMock(ClosureLoader::class));
+        $afterLevel = \ob_get_level();
+        $response = (string) \ob_get_clean();
+
+        $this->assertSame($level, $afterLevel);
+        $this->assertSame('flush boom', $outcome['error']?->getMessage());
+        $this->assertNull($outcome['value']);
+        $this->assertSame('caller', $response);
+    }
+
     public function testACallbackThatThrowsWhenCleanedDoesNotEscapeIsolation(): void
     {
         $dispatcher = new EventDispatcher();
@@ -91,7 +120,7 @@ $c = new class(null) extends Razy\Controller {};
 $l = (new ReflectionClass(Razy\Module\ClosureLoader::class))->newInstanceWithoutConstructor();
 $first = $d->fireEventIsolated("v/s", "ok", [], $c, $l);
 $second = $d->fireEventIsolated("v/s", "next", [], $c, $l);
-\fwrite(\STDERR, \json_encode([$first["error"]?->getMessage(), $second]));
+\fwrite(\STDERR, \json_encode([["value" => $first["value"], "error" => $first["error"]?->getMessage()], $second]));
 ');
         $process = \proc_open([\PHP_BINARY, '-d', 'display_errors=0', $script], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
         $this->assertIsResource($process);
@@ -112,6 +141,7 @@ $second = $d->fireEventIsolated("v/s", "next", [], $c, $l);
 
         $this->assertFalse($hung, 'closing the buffers must stop when PHP refuses, never spin');
         $decoded = \json_decode($stderr, true);
+        $this->assertSame(['value' => 'returned', 'error' => null], $decoded[0], 'a successful listener keeps its value when PHP refuses to remove its buffer');
         $this->assertSame('next', $decoded[1]['value'], 'the next listener still runs');
     }
 
