@@ -82,8 +82,8 @@ final class BridgeFileNonceStoreLockTest extends TestCase
 
     public function testAHeldLockMakesATakeoverFailClosedWithinItsLimit(): void
     {
-        if (!\function_exists('pcntl_fork')) {
-            $this->markTestSkipped('pcntl is needed to wait in another process.');
+        if (!\function_exists('pcntl_fork') || !\function_exists('posix_kill') || !\function_exists('posix_getpid')) {
+            $this->markTestSkipped('pcntl and posix are needed to wait in another process.');
         }
         (new FileNonceStore($this->dir, 0))->claim('k:n1', self::NOW - 500, self::NOW - 600); // expired claim: a takeover needs the lock
         $holder = \fopen($this->dir . '/.lock', 'c');
@@ -114,8 +114,8 @@ final class BridgeFileNonceStoreLockTest extends TestCase
 
     public function testATakeoverThatFindsNoFileNeverRemovesAFreshClaim(): void
     {
-        if (!\function_exists('pcntl_fork')) {
-            $this->markTestSkipped('pcntl is needed to run two claimers.');
+        if (!\function_exists('pcntl_fork') || !\function_exists('posix_kill') || !\function_exists('posix_getpid')) {
+            $this->markTestSkipped('pcntl and posix are needed to run two claimers.');
         }
         $proc = \proc_open([\PHP_BINARY, __DIR__ . '/fixtures/bridge-http/takeover-gap.php', $this->dir], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
         $this->assertIsResource($proc);

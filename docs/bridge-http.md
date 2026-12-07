@@ -88,10 +88,20 @@ the **same skew**, and the clocks of their hosts must agree within it (see the n
   Under the lock a claim file cannot vanish or be replaced, so a takeover deletes only a file it has just read as
   expired, and when it finds no file it only creates (`O_EXCL`): of the processes claiming one nonce, one wins.
 - A claim waits for the lock at most `$lockWaitMs` (third argument, default 2000 ms, 1-60000) and then fails closed
-  (503). Only a takeover (a nonce used again after its claim expired) or a sweep needs the lock; a first claim never
-  waits. A sweep holds the lock for its whole pass (about 3 s per 100 000 files).
-- A sweep runs after a claim was written and is best effort: when it fails (lock not available), the claim still
-  stands and the call runs.
+  (503). The lock is taken in two cases, so latency can differ from the claim path:
+  - **Claim path:** a claim whose file already exists (a replay, or a nonce used again after its claim expired) takes
+    the lock **before** it checks the expiry, so even an unexpired replay can wait for it. A claim that creates its
+    file (a first claim) does not take the lock for itself.
+  - **Sweep path:** after a first claim has created its file, `maybeSweep()` runs on average once every `$sweepEvery`
+    claims (default 1000). When selected, the sweep takes `.lock` synchronously and scans the directory before the
+    call returns, so even a **fresh** claim can wait for the lock and then for the pass (about 3 s per 100 000
+    files; the wait for the lock is capped by `$lockWaitMs`, the pass itself is not).
+- A sweep is best effort. If it cannot get the lock in time (or cannot open `.lock`), the exception is swallowed
+  and **not** returned as 503: the claim file is already written, so the call is accepted and the next selected
+  claim retries. Only a failure on the claim path (lock not free in time, a lock file that cannot be opened, an
+  expired file that cannot be removed, a directory that is not writable) refuses the request with 503. A 503 from
+  the nonce store therefore means a claim failed, never a sweep; a sweep that keeps failing shows only as a
+  growing directory and as slow requests while it waits (up to `$lockWaitMs`).
 - A file that is empty, cut short or not in that shape counts as **used** (fail closed). The sweep removes it only
   when its mtime is older than `FileNonceStore::STALE_SECONDS` (1 hour), long after any window.
 
