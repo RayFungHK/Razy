@@ -33,6 +33,8 @@ use Throwable;
  */
 class Agent
 {
+    use Bridge\ServesBridgeHttp;
+
     /**
      * Default readiness gate for this module's routes (dossier
      * MODULE-LIFECYCLE.md L3). Once set, every route registered afterwards
@@ -42,11 +44,6 @@ class Agent
      */
     private string $defaultReadyGate = '';
 
-    /**
-     * Agent constructor.
-     *
-     * @param Module $module
-     */
     public function __construct(private readonly Module $module)
     {
     }

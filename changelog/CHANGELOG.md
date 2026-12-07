@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+- **RZ-BRIDGE-HTTP** (v3-R1) — **Added:** an HTTP transport for bridge commands: `$agent->serveBridgeHttp(new Razy\Bridge\HttpEndpoint($verifier))` answers signed `POST /_razy/bridge` calls through the same bridge registry and `__onBridgeCall()` gate as the CLI and MCP bridges. Each request signs its method, path, body hash, key id, timestamp and nonce (HMAC-SHA256, `hash_equals`); a nonce is accepted once (file, Redis or in-memory store, fail closed); keys rotate (several active), carry the caller's `source` and a per-key command allow-list. Protocol, Python reference and test vectors: `docs/bridge-http.md`. `Module::executeBridgeChecked()` says `ok | denied | unknown | failed`; `executeBridgeCommand()` is unchanged. [unreleased/RZ-BRIDGE-HTTP.md](unreleased/RZ-BRIDGE-HTTP.md).
+
 - **RZ-TPL-PAIRED-FOLLOWUPS** (1249) — Paired WRAPPER markup reads the same block defaults as the matching START bodies in either declaration order. Continued else comments can end before a matching `{/if}` on the same line. A comment that consumes the only closer still reports the comment's opening line.
 
 - **RZ-TPL-PAIRED-POLISH** (1233) — A START child and the same-named inner START of a WRAPPER can share entities across paired arms. Multiline bare else dividers accept template comments, and interrupt errors identify the block name or include path.
