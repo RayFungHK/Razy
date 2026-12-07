@@ -21,9 +21,9 @@
   vectors in `tests/fixtures/bridge-http/vectors.json`.
 
 ## Changed
-- `Module::executeBridgeCommand()` now returns `executeBridgeChecked()['value']`; behaviour is unchanged (the
-  `RAZY_BRIDGE_SECRET` envelope check moved into `BridgeSignature::verifyMeta()` and still runs before
-  `__onBridgeCall()`; an exception from `__onError()` still propagates on this path).
+- `Module::executeBridgeCommand()`: the `RAZY_BRIDGE_SECRET` envelope check moved into
+  `BridgeSignature::verifyMeta()`; it still runs before `__onBridgeCall()`, and the dispatch and its return values are
+  unchanged (an exception from `__onError()` still propagates on this path).
 
 ## Not changed
 - The CLI `bridge` command and the MCP bridge (local, operator trust). `BridgeSignature` envelopes still have no
