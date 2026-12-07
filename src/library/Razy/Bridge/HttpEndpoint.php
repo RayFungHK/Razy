@@ -35,7 +35,9 @@ use Razy\Module;
  * the command up in the module's bridge registry and asks `__onBridgeCall()` with
  * the key's source. The answer is JSON: `{"ok": true, "data": …}` or
  * `{"ok": false, "error": "<code>"}`. Output a handler or its `__onError()`
- * prints is dropped, so an error page or trace never reaches the caller.
+ * prints is dropped, so an error page or trace never reaches the caller (unless
+ * the handler itself closes the endpoint's output buffer: handlers are trusted
+ * code). The dist starts no PHP session for the endpoint's path.
  */
 final class HttpEndpoint
 {
@@ -153,6 +155,14 @@ final class HttpEndpoint
     }
 
     /**
+     * The dist-relative path this endpoint answers.
+     */
+    public function path(): string
+    {
+        return $this->path;
+    }
+
+    /**
      * The request resolver that answers this endpoint's path (null for any other path).
      *
      * @internal Module::serveBridgeHttp()
@@ -220,7 +230,7 @@ final class HttpEndpoint
         if (\str_contains($target, '?') || \str_contains($target, '#')) {
             throw new BridgeRejection(BridgeRejection::MALFORMED);
         }
-        $type = \strtolower(\trim(\explode(';', $headers['Content-Type'] ?? '', 2)[0]));
+        $type = \is_string($headers['Content-Type'] ?? null) ? \strtolower(\trim(\explode(';', $headers['Content-Type'], 2)[0])) : '';
         if ($type !== 'application/json') {
             throw new BridgeRejection(BridgeRejection::MEDIA_TYPE);
         }

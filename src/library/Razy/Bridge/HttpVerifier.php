@@ -27,7 +27,9 @@ use Razy\Exception\ConfigurationException;
  * so the method, the path, the exact body bytes, the key, the time and the nonce
  * are all bound. Checks run cheapest first and the nonce is recorded last, only
  * for a request whose signature is valid: an unsigned caller cannot fill the
- * store. Every header is matched against a strict pattern before use, so no
+ * store. An unknown key id goes through the same clock and MAC work as a known
+ * one before it is refused. Verifiers that share one nonce store must keep their
+ * clocks within the skew of each other. Every header is matched against a strict pattern before use, so no
  * value can add a line to the signed text. Keys rotate by holding two (or more)
  * at once: a caller moves to the new id, then the old key is removed.
  */
@@ -48,7 +50,7 @@ final class HttpVerifier
 
     public const MAX_SKEW = 300;
 
-    private const TIMESTAMP_PATTERN = '/^[0-9]{1,12}$/D';
+    private const TIMESTAMP_PATTERN = '/^(0|[1-9][0-9]{0,11})$/D';
 
     private const NONCE_PATTERN = '/^[A-Za-z0-9_-]{16,128}$/D';
 
@@ -58,6 +60,9 @@ final class HttpVerifier
 
     /** @var array<string, BridgeKey> key id => key */
     private readonly array $keys;
+
+    /** A random key no caller holds: an unknown key id is checked under it (equal cost) */
+    private readonly BridgeKey $decoy;
 
     /**
      * @param list<BridgeKey> $keys Active keys (two during a rotation)
@@ -82,6 +87,7 @@ final class HttpVerifier
             throw new ConfigurationException('The bridge clock skew must be 1-' . self::MAX_SKEW . ' seconds.');
         }
         $this->keys = $byId;
+        $this->decoy = new BridgeKey('decoy', \random_bytes(BridgeKey::MIN_SECRET_BYTES), 'decoy', []);
     }
 
     /**
@@ -101,10 +107,10 @@ final class HttpVerifier
      */
     private static function parseHeaders(string $path, array $headers): array
     {
-        $keyId = $headers[self::HEADER_KEY] ?? '';
-        $timestamp = $headers[self::HEADER_TIMESTAMP] ?? '';
-        $nonce = $headers[self::HEADER_NONCE] ?? '';
-        $signature = $headers[self::HEADER_SIGNATURE] ?? '';
+        [$keyId, $timestamp, $nonce, $signature] = \array_map(
+            static fn (string $name): string => \is_string($headers[$name] ?? null) ? $headers[$name] : '',
+            [self::HEADER_KEY, self::HEADER_TIMESTAMP, self::HEADER_NONCE, self::HEADER_SIGNATURE],
+        );
         $valid = \preg_match(BridgeKey::ID_PATTERN, $keyId)
             && \preg_match(self::TIMESTAMP_PATTERN, $timestamp)
             && \preg_match(self::NONCE_PATTERN, $nonce)
@@ -133,12 +139,17 @@ final class HttpVerifier
     {
         $now ??= \time();
         [$keyId, $timestamp, $nonce, $signature] = self::parseHeaders($path, $headers);
-        $key = $this->keys[$keyId] ?? throw new BridgeRejection(BridgeRejection::UNKNOWN_KEY);
+        $key = $this->keys[$keyId] ?? null;
         if (\abs($now - $timestamp) > $this->skewSeconds) {
-            throw new BridgeRejection(BridgeRejection::SKEW, $keyId);
+            throw new BridgeRejection(BridgeRejection::SKEW, $key === null ? '' : $keyId);
         }
-        $expected = $key->mac(self::canonical($method, $path, $keyId, $timestamp, $nonce, $body));
-        if (!\hash_equals($expected, $signature)) {
+        // an unknown key id is checked under a throwaway key, so it costs what a bad signature costs
+        $expected = ($key ?? $this->decoy)->mac(self::canonical($method, $path, $keyId, $timestamp, $nonce, $body));
+        $matches = \hash_equals($expected, $signature);
+        if ($key === null) {
+            throw new BridgeRejection(BridgeRejection::UNKNOWN_KEY);
+        }
+        if (!$matches) {
             throw new BridgeRejection(BridgeRejection::SIGNATURE, $keyId);
         }
         $this->useNonce($keyId, $nonce, $timestamp, $now);
@@ -147,14 +158,15 @@ final class HttpVerifier
     }
 
     /**
-     * Record the nonce until its timestamp leaves the window; a second use is refused.
+     * Record the nonce until its timestamp has left the window on every verifier whose clock is within the skew of
+     * this one (timestamp + 2 x skew + 1); a second use is refused.
      *
      * @throws BridgeRejection On reuse, or when the store cannot answer (fail closed)
      */
     private function useNonce(string $keyId, string $nonce, int $timestamp, int $now): void
     {
         try {
-            $first = $this->nonces->claim($keyId . ':' . $nonce, $timestamp + $this->skewSeconds + 1, $now);
+            $first = $this->nonces->claim($keyId . ':' . $nonce, $timestamp + 2 * $this->skewSeconds + 1, $now);
         } catch (NonceStoreException) {
             throw new BridgeRejection(BridgeRejection::STORE, $keyId);
         }

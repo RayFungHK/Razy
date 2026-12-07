@@ -1,7 +1,7 @@
 <?php
 
 /**
- * R1: the HTTP bridge verifier and its keys.
+ * R1: the HTTP bridge verifier.
  *
  * Every refusal is asserted by its reason, and a refused request must leave the
  * nonce store untouched unless its signature was valid (an unsigned caller
@@ -17,7 +17,6 @@ declare(strict_types=1);
 
 namespace Razy\Tests;
 
-use LogicException;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -66,6 +65,10 @@ final class BridgeHttpVerifierTest extends TestCase
     public static function malformedProvider(): iterable
     {
         yield 'newline after timestamp' => [HttpVerifier::HEADER_TIMESTAMP, self::NOW . "\n"];
+        yield 'newline after nonce' => [HttpVerifier::HEADER_NONCE, \str_repeat('a', 32) . "\n"];
+        yield 'newline after signature' => [HttpVerifier::HEADER_SIGNATURE, \str_repeat('a', 64) . "\n"];
+        yield 'leading zero in timestamp' => [HttpVerifier::HEADER_TIMESTAMP, '0' . self::NOW];
+        yield 'array instead of a string' => [HttpVerifier::HEADER_KEY, 'ARRAY'];
         yield 'newline in key id' => [HttpVerifier::HEADER_KEY, "k-a\nPOST"];
         yield 'negative timestamp' => [HttpVerifier::HEADER_TIMESTAMP, '-1'];
         yield 'short nonce' => [HttpVerifier::HEADER_NONCE, 'abc'];
@@ -94,6 +97,54 @@ final class BridgeHttpVerifierTest extends TestCase
         }
 
         return $keys;
+    }
+
+    public function testReplayIsRefusedOnASecondVerifierWhoseClockIsBehindOnATtlStore(): void
+    {
+        // a store that, like Redis SET NX EX, keeps an entry for (expiresAt - claimer's now) seconds of real time
+        $store = new class() implements NonceStoreInterface {
+            public int $real = 0;
+
+            /** @var array<string, int> */
+            private array $until = [];
+
+            public function claim(string $id, int $expiresAt, int $now): bool
+            {
+                if (($this->until[$id] ?? 0) > $this->real) {
+                    return false;
+                }
+                $this->until[$id] = $this->real + \max(1, $expiresAt - $now);
+
+                return true;
+            }
+        };
+        $hostA = new HttpVerifier([$this->keyA()], $store);   // clock 60 s ahead of real time (the skew)
+        $hostB = new HttpVerifier([$this->keyA()], $store);   // clock on real time
+        [$headers, $body] = $this->signed();
+        $store->real = self::NOW;
+        $this->assertSame('k-a', $hostA->verify('POST', self::PATH, $headers, $body, self::NOW + 60)->id, 'A sees the request 60 s old');
+
+        for ($t = self::NOW; $t <= self::NOW + 200; ++$t) {
+            $store->real = $t;
+            try {
+                $hostB->verify('POST', self::PATH, $headers, $body, $t);
+                $this->fail("host B ran the replay at real time +{$t}");
+            } catch (BridgeRejection $e) {
+                $this->assertContains($e->reason, [BridgeRejection::REPLAY, BridgeRejection::SKEW]);
+            }
+        }
+    }
+
+    public function testUnknownKeyIdGoesThroughTheClockAndMacWorkOfAKnownOne(): void
+    {
+        $unknown = new BridgeKey('k-old', self::SECRET_A, 'worker', []);
+        [$headers, $body] = $this->signed($unknown);
+
+        // same order of checks as a known key: a stale request is refused for its clock first
+        $this->assertRejected(BridgeRejection::SKEW, fn () => $this->verifier()->verify('POST', self::PATH, $headers, $body, self::NOW + 61));
+        $this->assertRejected(BridgeRejection::UNKNOWN_KEY, fn () => $this->verifier()->verify('POST', self::PATH, $headers, $body, self::NOW));
+        $source = (string) \file_get_contents(\dirname(__DIR__) . '/src/library/Razy/Bridge/HttpVerifier.php');
+        $this->assertStringContainsString('($key ?? $this->decoy)->mac(', $source);
     }
 
     public function testValidRequestReturnsItsKeyAndUsesTheNonce(): void
@@ -130,7 +181,7 @@ final class BridgeHttpVerifierTest extends TestCase
     {
         $store = $this->createMock(NonceStoreInterface::class);
         $store->expects($this->once())->method('claim')
-            ->with('k-a:' . \str_repeat('a', 32), self::NOW + 60 + 1, self::NOW + 10)
+            ->with('k-a:' . \str_repeat('a', 32), self::NOW + 2 * 60 + 1, self::NOW + 10)
             ->willReturn(true);
         [$headers, $body] = $this->signed();
 
@@ -185,7 +236,7 @@ final class BridgeHttpVerifierTest extends TestCase
     public function testHeadersOutsideTheirPatternAreRefusedBeforeAnyKeyWork(string $header, string $value): void
     {
         [$headers, $body] = $this->signed();
-        $headers[$header] = $value;
+        $headers[$header] = $value === 'ARRAY' ? ['k-a'] : $value;
         if ($value === '') {
             unset($headers[$header]);
         }
@@ -199,6 +250,7 @@ final class BridgeHttpVerifierTest extends TestCase
 
         $this->assertRejected(BridgeRejection::MALFORMED, fn () => $this->verifier()->verify('POST', "/_razy/bridge\nx", $headers, $body, self::NOW));
         $this->assertRejected(BridgeRejection::MALFORMED, fn () => $this->verifier()->verify('POST', '/_razy/ bridge', $headers, $body, self::NOW));
+        $this->assertRejected(BridgeRejection::MALFORMED, fn () => $this->verifier()->verify('POST', self::PATH . "\n", $headers, $body, self::NOW));
     }
 
     public function testStoreThatCannotAnswerFailsClosed(): void
@@ -238,30 +290,6 @@ final class BridgeHttpVerifierTest extends TestCase
                 $this->assertStringNotContainsString(self::SECRET_A, $e->getMessage());
             }
         }
-    }
-
-    public function testAllowListIsPerKeyAndExact(): void
-    {
-        $key = new BridgeKey('k', self::SECRET_A, 'worker', ['acme/notes:put', 'acme/outbox:*']);
-
-        $this->assertTrue($key->allows('acme/notes', 'put'));
-        $this->assertFalse($key->allows('acme/notes', 'get'));
-        $this->assertFalse($key->allows('acme/notes', 'PUT'));
-        $this->assertTrue($key->allows('acme/outbox', 'since'));
-        $this->assertFalse($key->allows('acme/outboxes', 'since'));
-        $this->assertFalse((new BridgeKey('k', self::SECRET_A, 'worker', []))->allows('acme/notes', 'put'));
-    }
-
-    public function testSecretNeverLeavesTheKey(): void
-    {
-        $key = $this->keyA();
-
-        $this->assertStringNotContainsString(self::SECRET_A, \print_r($key, true));
-        \ob_start();
-        \var_dump($key);
-        $this->assertStringNotContainsString(self::SECRET_A, (string) \ob_get_clean());
-        $this->expectException(LogicException::class);
-        \serialize($key);
     }
 
     public function testRejectionHidesWhichAuthenticationCheckFailed(): void

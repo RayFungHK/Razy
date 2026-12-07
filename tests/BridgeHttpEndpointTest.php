@@ -22,6 +22,8 @@ use Razy\Bridge\HttpEndpoint;
 use Razy\Bridge\HttpSigner;
 use Razy\Bridge\HttpVerifier;
 use Razy\Bridge\NonceStore\ArrayNonceStore;
+use Razy\Distributor;
+use Razy\Domain;
 use Razy\Error\ErrorRenderer;
 use Razy\Error\ErrorReporter;
 use Razy\Exception\ConfigurationException;
@@ -29,6 +31,7 @@ use Razy\Logger;
 use Razy\Testing\Client;
 use Razy\Testing\TestResponse;
 use Razy\Util\PathUtil;
+use ReflectionMethod;
 
 #[CoversClass(HttpEndpoint::class)]
 final class BridgeHttpEndpointTest extends TestCase
@@ -42,9 +45,13 @@ final class BridgeHttpEndpointTest extends TestCase
     /** @var resource */
     private $stderr;
 
+    /** @var array<string, mixed> */
+    private array $server;
+
     protected function setUp(): void
     {
-        $this->key = new BridgeKey('k-1', self::SECRET, 'worker-a', ['acme/notes:put', 'acme/notes:boom', 'acme/notes:locked', 'acme/notes:missing', 'acme/ghost:*']);
+        $this->server = $_SERVER;
+        $this->key = new BridgeKey('k-1', self::SECRET, 'worker-a', ['acme/notes:put', 'acme/notes:boom', 'acme/notes:locked', 'acme/notes:missing', 'acme/notes:hookboom', 'acme/ghost:*']);
         $GLOBALS['r1_ran'] = [];
         $GLOBALS['r1_gate'] = [];
         $GLOBALS['r1_rejected'] = [];
@@ -65,9 +72,10 @@ final class BridgeHttpEndpointTest extends TestCase
 
     protected function tearDown(): void
     {
+        $_SERVER = $this->server;
         ErrorRenderer::useCliStream(null);
         ErrorReporter::setLogger(null);
-        unset($GLOBALS['r1_ran'], $GLOBALS['r1_gate'], $GLOBALS['r1_rejected'], $GLOBALS['r1_endpoint'], $_ENV['RAZY_BRIDGE_SECRET'], $_SERVER['RAZY_BRIDGE_SECRET']);
+        unset($GLOBALS['r1_ran'], $GLOBALS['r1_gate'], $GLOBALS['r1_rejected'], $GLOBALS['r1_endpoint'], $_ENV['RAZY_BRIDGE_SECRET']);
         $this->removeDir(PathUtil::append(SITES_FOLDER, self::DIST));
     }
 
@@ -139,6 +147,44 @@ final class BridgeHttpEndpointTest extends TestCase
 
         $this->assertSame(500, $response->status());
         $this->assertSame('{"ok":false,"error":"command_failed"}', $response->body());
+    }
+
+    public function testControllerErrorHookThatThrowsStillAnswersJson(): void
+    {
+        $response = $this->call('acme/notes', 'hookboom', []);
+
+        $this->assertSame(500, $response->status());
+        $this->assertSame('{"ok":false,"error":"command_failed"}', $response->body(), 'no dist error page, no hook message');
+        $this->assertSame(['boom', 'hook'], $GLOBALS['r1_ran'], 'the handler ran, then the hook threw');
+    }
+
+    public function testJsonNestingIsBoundedAtTheDocumentedDepth(): void
+    {
+        // json_decode depth 64: 63 levels of arrays and objects parse, 64 do not
+        $deep = static fn (int $levels): string => '{"module":"acme/notes","command":"missing","args":' . \str_repeat('[', $levels - 1) . \str_repeat(']', $levels - 1) . '}';
+
+        $inside = $this->post(HttpSigner::headers($this->key, 'POST', HttpEndpoint::DEFAULT_PATH, $deep(63)), $deep(63));
+        $over = $this->post(HttpSigner::headers($this->key, 'POST', HttpEndpoint::DEFAULT_PATH, $deep(64)), $deep(64));
+
+        $this->assertSame([404, 'unknown_command'], [$inside->status(), $inside->json()['error']], 'parsed, then the command is looked up');
+        $this->assertSame([400, 'bad_body'], [$over->status(), $over->json()['error']]);
+    }
+
+    public function testTheBridgePathIsMarkedSessionlessOnTheDist(): void
+    {
+        $_SERVER['HTTP_HOST'] = $_SERVER['SERVER_NAME'] = 'bridge.example.test';
+        $domain = $this->createStub(Domain::class);
+        $domain->method('getDomainName')->willReturn('bridge.example.test');
+        $dist = new Distributor(self::DIST, '*', $domain, '/', '/');
+        $dist->initialize();
+        $resolver = $dist->getRequestResolver();
+
+        $this->assertTrue($resolver->isSessionless(HttpEndpoint::DEFAULT_PATH));
+        $this->assertTrue($resolver->isSessionless(HttpEndpoint::DEFAULT_PATH . '/'));
+        $this->assertFalse($resolver->isSessionless('/notes/hello'));
+        $this->assertFalse($resolver->isSessionless('/'));
+        $source = (string) \file_get_contents((string) (new ReflectionMethod(Distributor::class, 'setSession'))->getFileName());
+        $this->assertStringContainsString('WEB_MODE && !$this->requestResolver->isSessionless($this->urlQuery)', $source, 'setSession() skips session_start() there');
     }
 
     public function testRequestsThatAreNotWellFormedBridgeCalls(): void
@@ -247,7 +293,7 @@ final class BridgeHttpEndpointTest extends TestCase
             return new class(null) extends Controller {
                 public function __onInit($agent): bool
                 {
-                    $agent->addBridgeCommand(['put' => 'put', 'boom' => 'boom', 'locked' => 'put', 'wipe' => 'put']);
+                    $agent->addBridgeCommand(['put' => 'put', 'boom' => 'boom', 'locked' => 'put', 'wipe' => 'put', 'hookboom' => 'boom']);
                     $agent->addLazyRoute(['hello' => 'hello']);
                     return true;
                 }
@@ -255,6 +301,14 @@ final class BridgeHttpEndpointTest extends TestCase
                 {
                     $agent->serveBridgeHttp($GLOBALS['r1_endpoint']);
                     return true;
+                }
+                public function __onError(string $path, \Throwable $exception): void
+                {
+                    if ($path === 'hookboom') {
+                        $GLOBALS['r1_ran'][] = 'hook';
+                        throw new \LogicException('hook detail /srv/secret.sql');
+                    }
+                    parent::__onError($path, $exception);
                 }
                 public function __onBridgeCall(string $source, string $command): bool
                 {

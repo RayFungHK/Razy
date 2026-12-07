@@ -16,6 +16,7 @@ namespace Razy\Bridge;
 use LogicException;
 use Razy\Exception\ConfigurationException;
 use SensitiveParameter;
+use WeakMap;
 
 /**
  * R1: one signing key of the HTTP bridge (docs/bridge-http.md).
@@ -25,9 +26,11 @@ use SensitiveParameter;
  * its allow-list names every `module:command` it may call (`module:*` for all of
  * one module's bridge commands). An empty allow-list reaches nothing.
  *
- * The secret never leaves the object: it is not in var_dump / print_r output,
- * not in an exception message, a key cannot be serialized, and only
- * {@see mac()} reads it.
+ * The secret is not a property: it sits in a private map keyed by the key
+ * object, so var_dump, print_r, var_export, (array) casts, json_encode and
+ * exception messages never show it. A key cannot be serialized, unserialized or
+ * cloned, and only {@see mac()} reads the secret. Only its length is checked:
+ * draw it from a random source.
  */
 final class BridgeKey
 {
@@ -39,6 +42,9 @@ final class BridgeKey
 
     /** An allow-list entry: `vendor/module:command` or `vendor/module:*` */
     private const ALLOW_PATTERN = '/^[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+:(\*|[a-z]\w*)$/Di';
+
+    /** @var WeakMap<self, string>|null key => secret, outside the object's properties */
+    private static ?WeakMap $secrets = null;
 
     /** @var array<string, true> allow-list entry => true */
     private readonly array $allow;
@@ -54,7 +60,7 @@ final class BridgeKey
     public function __construct(
         public readonly string $id,
         #[SensitiveParameter]
-        private readonly string $secret,
+        string $secret,
         public readonly string $source,
         array $allow,
     ) {
@@ -72,6 +78,8 @@ final class BridgeKey
             $entries[$entry] = true;
         }
         $this->allow = $entries;
+        self::$secrets ??= new WeakMap();
+        self::$secrets[$this] = $secret;
     }
 
     /**
@@ -91,6 +99,24 @@ final class BridgeKey
     }
 
     /**
+     * @param array<mixed> $data
+     *
+     * @throws LogicException Always: a key is built only by its constructor
+     */
+    public function __unserialize(array $data): void
+    {
+        throw new LogicException('A bridge key is not serializable.');
+    }
+
+    /**
+     * @throws LogicException Always: a copy would have no secret
+     */
+    public function __clone()
+    {
+        throw new LogicException('A bridge key cannot be cloned.');
+    }
+
+    /**
      * Whether this key may call $command of $module.
      */
     public function allows(string $module, string $command): bool
@@ -105,6 +131,6 @@ final class BridgeKey
      */
     public function mac(string $canonical): string
     {
-        return \hash_hmac('sha256', $canonical, $this->secret);
+        return \hash_hmac('sha256', $canonical, self::$secrets[$this] ?? throw new LogicException('This bridge key has no secret.'));
     }
 }

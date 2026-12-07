@@ -198,6 +198,20 @@ final class RequestResolverTest extends TestCase
         $this->assertLessThan(\strpos($dispatch, '$this->router->matchRoute('), \strpos($dispatch, 'answeredByResolvers()'));
     }
 
+    public function testSessionlessPathsAreExactAndIgnoreOneTrailingSlash(): void
+    {
+        $resolver = new RequestResolver();
+        $resolver->addSessionless(static fn (): null => null, 'acme/bridge', '/_m/bridge');
+
+        $this->assertSame(1, $resolver->count(), 'it is an ordinary resolver too');
+        $this->assertTrue($resolver->isSessionless('/_m/bridge'));
+        $this->assertTrue($resolver->isSessionless('/_m/bridge/'));
+        foreach (['', '/', '/_m', '/_m/bridge/x', '/_m/bridgex', '_m/bridge'] as $path) {
+            $this->assertFalse($resolver->isSessionless($path), $path);
+        }
+        $this->assertFalse((new RequestResolver())->isSessionless('/_m/bridge'));
+    }
+
     private function request(string $host, string $path): string
     {
         $_SERVER['HTTP_HOST'] = $host;

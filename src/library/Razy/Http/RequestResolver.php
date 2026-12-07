@@ -34,12 +34,36 @@ final class RequestResolver
     /** @var array<string, Closure(RequestContext): mixed> module code => resolver (checked when it answers) */
     private array $resolvers = [];
 
+    /** @var array<string, true> dist-relative paths answered without a PHP session (R1 bridge) */
+    private array $sessionless = [];
+
     /**
      * @param Closure(RequestContext): mixed $resolver should return null or a Response
      */
     public function add(Closure $resolver, string $owner): void
     {
         $this->resolvers[$owner] = $resolver;
+    }
+
+    /**
+     * R1: add a resolver that answers one machine path on which the dist starts no
+     * PHP session (no session_start(), no cookie, no session lock).
+     *
+     * @param Closure(RequestContext): mixed $resolver should return null or a Response
+     * @param string $path Dist-relative path, without a trailing slash
+     */
+    public function addSessionless(Closure $resolver, string $owner, string $path): void
+    {
+        $this->add($resolver, $owner);
+        $this->sessionless[$path] = true;
+    }
+
+    /**
+     * R1: whether the dist must not start a session for this dist-relative path.
+     */
+    public function isSessionless(string $path): bool
+    {
+        return $path !== '' && isset($this->sessionless[\rtrim($path, '/')]);
     }
 
     public function count(): int

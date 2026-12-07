@@ -258,6 +258,78 @@
       ]
     },
     {
+      "name": "unknown key id outside the window",
+      "now": 1800000061,
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/_razy/bridge",
+          "body": "{\"module\":\"acme/notes\",\"command\":\"put\",\"args\":[\"n-1\",{\"title\":\"Hello\"}]}",
+          "headers": {
+            "X-Razy-Bridge-Key": "k-2025z",
+            "X-Razy-Bridge-Timestamp": "1800000000",
+            "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+            "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+          }
+        }
+      ],
+      "expect": [
+        "timestamp_out_of_window"
+      ]
+    },
+    {
+      "name": "leading zero in the timestamp",
+      "now": 1800000000,
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/_razy/bridge",
+          "body": "{\"module\":\"acme/notes\",\"command\":\"put\",\"args\":[\"n-1\",{\"title\":\"Hello\"}]}",
+          "headers": {
+            "X-Razy-Bridge-Key": "k-2026a",
+            "X-Razy-Bridge-Timestamp": "01800000000",
+            "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+            "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+          }
+        }
+      ],
+      "expect": [
+        "malformed_request"
+      ]
+    },
+    {
+      "name": "replay near the end of the window",
+      "now": 1800000060,
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/_razy/bridge",
+          "body": "{\"module\":\"acme/notes\",\"command\":\"put\",\"args\":[\"n-1\",{\"title\":\"Hello\"}]}",
+          "headers": {
+            "X-Razy-Bridge-Key": "k-2026a",
+            "X-Razy-Bridge-Timestamp": "1800000000",
+            "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+            "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/_razy/bridge",
+          "body": "{\"module\":\"acme/notes\",\"command\":\"put\",\"args\":[\"n-1\",{\"title\":\"Hello\"}]}",
+          "headers": {
+            "X-Razy-Bridge-Key": "k-2026a",
+            "X-Razy-Bridge-Timestamp": "1800000000",
+            "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+            "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+          }
+        }
+      ],
+      "expect": [
+        "k-2026a",
+        "nonce_reused"
+      ]
+    },
+    {
       "name": "newline in a header",
       "now": 1800000000,
       "requests": [

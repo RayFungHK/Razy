@@ -18,8 +18,10 @@ use Razy\Bridge\NonceStore\ArrayNonceStore;
 use Razy\Bridge\NonceStore\FileNonceStore;
 use Razy\Bridge\NonceStore\NonceStoreException;
 use Razy\Bridge\NonceStore\RedisNonceStore;
+use Razy\Exception\ConfigurationException;
 use Redis;
 use RedisException;
+use Throwable;
 
 #[CoversClass(ArrayNonceStore::class)]
 #[CoversClass(FileNonceStore::class)]
@@ -93,18 +95,101 @@ final class BridgeNonceStoreTest extends TestCase
         $store = new FileNonceStore($this->dir, 0);
         $store->claim('old', self::NOW + 10, self::NOW);
         $store->claim('live', self::NOW + 500, self::NOW);
-        \touch($this->dir . '/' . \hash('sha256', 'in-flight'));
+        \touch($this->dir . '/' . \hash('sha256', 'in-flight'), self::NOW);
+        \file_put_contents($this->dir . '/' . \hash('sha256', 'cut-short-old'), '18000');
+        \touch($this->dir . '/' . \hash('sha256', 'cut-short-old'), self::NOW - FileNonceStore::STALE_SECONDS - 1);
 
-        $this->assertSame(1, $store->sweep(self::NOW + 11));
-        $this->assertCount(2, \glob($this->dir . '/*') ?: []);
+        $this->assertSame(2, $store->sweep(self::NOW + 11), 'the expired claim and the malformed file older than any window');
+        $this->assertCount(2, \glob($this->dir . '/*') ?: [], 'the live claim and the fresh in-flight file stay');
         $this->assertFalse($store->claim('live', self::NOW + 500, self::NOW + 11));
     }
 
     public function testFileStoreThatCannotWriteFailsClosed(): void
     {
-        $this->expectException(NonceStoreException::class);
+        \mkdir($this->dir . '/gone');
+        $store = new FileNonceStore($this->dir . '/gone', 0);
+        \rmdir($this->dir . '/gone');
 
-        (new FileNonceStore($this->dir . '/missing', 0))->claim('k:n1', self::NOW + 121, self::NOW);
+        $this->expectException(NonceStoreException::class);
+        $store->claim('k:n1', self::NOW + 121, self::NOW);
+    }
+
+    public function testFileStoreRefusesADirectoryThatIsNotAnAbsoluteExistingOne(): void
+    {
+        foreach (['empty' => '', 'relative' => 'nonces', 'missing' => $this->dir . '/missing', 'root' => '/', 'root via dots' => $this->dir . '/../../../../../../../..'] as $label => $dir) {
+            try {
+                new FileNonceStore($dir);
+                $this->fail("{$label} must be refused");
+            } catch (ConfigurationException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function testFileStoreReadsACutShortOrEmptyClaimAsUsedForever(): void
+    {
+        $store = new FileNonceStore($this->dir, 0);
+        foreach (['k:cut' => '18000', 'k:empty' => '', 'k:no-newline' => (string) (self::NOW - 999), 'k:junk' => "12\n34\n"] as $id => $content) {
+            \file_put_contents($this->dir . '/' . \hash('sha256', $id), $content);
+            $this->assertFalse($store->claim($id, self::NOW + 121, self::NOW + 100_000), "{$id} must stay used");
+        }
+    }
+
+    public function testFileStoreWritesTheExpiryLineAndAPrivateMode(): void
+    {
+        (new FileNonceStore($this->dir, 0))->claim('k:n1', self::NOW + 121, self::NOW);
+        $file = $this->dir . '/' . \hash('sha256', 'k:n1');
+
+        $this->assertSame((self::NOW + 121) . "\n", \file_get_contents($file));
+        if (\DIRECTORY_SEPARATOR === '/') {
+            $this->assertSame(0o600, \fileperms($file) & 0o777);
+        }
+    }
+
+    public function testFileStoreShortWriteThrowsAndLeavesTheNonceUsed(): void
+    {
+        if (!\function_exists('pcntl_fork') || !\function_exists('posix_setrlimit')) {
+            $this->markTestSkipped('pcntl and posix are needed to cap the file size in a child process.');
+        }
+        $results = $this->dir . '.results';
+        $pid = \pcntl_fork();
+        if ($pid === 0) {
+            // the claim line is 11 bytes; a 5-byte file size limit cuts it short (EFBIG instead of SIGXFSZ)
+            \pcntl_signal(\SIGXFSZ, \SIG_IGN);
+            \posix_setrlimit(\POSIX_RLIMIT_FSIZE, 5, 5);
+            try {
+                $out = (new FileNonceStore($this->dir, 0))->claim('k:n1', self::NOW + 121, self::NOW) ? 'W' : 'L';
+            } catch (NonceStoreException) {
+                $out = 'E';
+            } catch (Throwable) {
+                $out = 'X';
+            }
+            @\file_put_contents($results, $out);
+            \posix_kill(\posix_getpid(), \SIGKILL);
+        }
+        \pcntl_waitpid($pid, $status);
+
+        $this->assertSame('E', @\file_get_contents($results), 'the claim that could not be written is refused');
+        @\unlink($results);
+        $this->assertSame('18000', \file_get_contents($this->dir . '/' . \hash('sha256', 'k:n1')));
+        $this->assertFalse((new FileNonceStore($this->dir, 0))->claim('k:n1', self::NOW + 121, self::NOW + 100_000), 'and the nonce stays used');
+    }
+
+    public function testFileStoreTakeoverOfAnExpiredClaimHasOneWinnerUnderConcurrency(): void
+    {
+        if (!\function_exists('pcntl_fork') || !\function_exists('posix_kill')) {
+            $this->markTestSkipped('pcntl and posix are needed to race processes.');
+        }
+        $multi = [];
+        for ($round = 0; $round < 150; ++$round) {
+            $id = 'k:reuse' . $round;
+            $this->assertTrue((new FileNonceStore($this->dir, 0))->claim($id, self::NOW - 500, self::NOW - 600), 'an earlier claim, expired by now');
+            $winners = $this->race($id, 12);
+            if ($winners !== 1) {
+                $multi[$round] = $winners;
+            }
+        }
+        $this->assertSame([], $multi, 'rounds (=> winners) where the expired claim did not have exactly one new winner');
     }
 
     public function testRedisStoreUsesSetNxWithTheRemainingTtl(): void
@@ -120,6 +205,19 @@ final class BridgeNonceStoreTest extends TestCase
 
         $this->assertTrue($store->claim('k:n1', self::NOW + 121, self::NOW));
         $this->assertFalse($store->claim('k:n1', self::NOW + 121, self::NOW));
+    }
+
+    public function testRedisFalseWithAServerErrorIsAnOutageNotAReplay(): void
+    {
+        if (!\extension_loaded('redis')) {
+            $this->markTestSkipped('phpredis is not loaded.');
+        }
+        $redis = $this->createMock(Redis::class);
+        $redis->method('set')->willReturn(false);
+        $redis->method('getLastError')->willReturn('OOM command not allowed');
+
+        $this->expectException(NonceStoreException::class);
+        (new RedisNonceStore($redis))->claim('k:n1', self::NOW + 121, self::NOW);
     }
 
     public function testRedisStoreThatThrowsFailsClosed(): void
@@ -158,5 +256,40 @@ final class BridgeNonceStoreTest extends TestCase
         $this->assertFalse($store->claim($id, $now + 5, $now));
         $this->assertGreaterThan(0, $redis->ttl('razy-test:bridge:' . \hash('sha256', $id)));
         $redis->del('razy-test:bridge:' . \hash('sha256', $id));
+    }
+
+    /**
+     * Fork $procs processes that claim $id at the same instant; count the winners.
+     */
+    private function race(string $id, int $procs): int
+    {
+        $results = $this->dir . '.results';
+        @\unlink($results);
+        $start = \microtime(true) + 0.02;
+        $pids = [];
+        for ($i = 0; $i < $procs; ++$i) {
+            $pid = \pcntl_fork();
+            if ($pid === 0) {
+                $store = new FileNonceStore($this->dir, 0);
+                while (\microtime(true) < $start) {
+                }
+                try {
+                    $out = $store->claim($id, self::NOW + 181, self::NOW) ? 'W' : 'L';
+                } catch (Throwable) {
+                    $out = 'E';
+                }
+                \file_put_contents($results, $out, \FILE_APPEND | \LOCK_EX);
+                \posix_kill(\posix_getpid(), \SIGKILL); // no PHPUnit shutdown in the child
+            }
+            $pids[] = $pid;
+        }
+        foreach ($pids as $pid) {
+            \pcntl_waitpid($pid, $status);
+        }
+        $out = (string) @\file_get_contents($results);
+        @\unlink($results);
+        $this->assertSame($procs, \strlen($out), 'every process answered');
+
+        return \substr_count($out, 'W');
     }
 }
