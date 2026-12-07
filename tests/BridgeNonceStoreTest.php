@@ -139,9 +139,16 @@ final class BridgeNonceStoreTest extends TestCase
         if (!\extension_loaded('redis')) {
             $this->markTestSkipped('phpredis is not loaded.');
         }
+        // same server settings as RedisAdapterTest: REDIS_HOST / REDIS_PORT, skipped when nothing answers
+        $host = \getenv('REDIS_HOST') ?: '127.0.0.1';
+        $port = (int) (\getenv('REDIS_PORT') ?: 6379);
         $redis = new Redis();
-        if (!@$redis->connect(\getenv('REDIS_HOST') ?: '127.0.0.1', (int) (\getenv('REDIS_PORT') ?: 6379), 1.0)) {
-            $this->markTestSkipped('No Redis server.');
+        try {
+            if (!@$redis->connect($host, $port, 1.0)) {
+                $this->markTestSkipped("Cannot connect to Redis at {$host}:{$port}.");
+            }
+        } catch (RedisException $e) {
+            $this->markTestSkipped('Redis connection failed: ' . $e->getMessage());
         }
         $id = 'k:' . \bin2hex(\random_bytes(8));
         $store = new RedisNonceStore($redis, 'razy-test:bridge:');

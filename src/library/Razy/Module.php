@@ -670,15 +670,16 @@ class Module implements ModuleInterface
      */
     public function executeBridgeCommand(string $sourceDistributor, string $command, array $args, array $meta = []): mixed
     {
-        return $this->executeBridgeChecked($sourceDistributor, $command, $args, $meta)['value'];
+        if (!BridgeSignature::verifyMeta($sourceDistributor, $this->getModuleInfo()->getCode(), $command, $args, $meta)) {
+            return null;
+        }
+
+        return $this->commands->executeBridgeCommand($sourceDistributor, $command, $args, $this->controller, $this->closureLoader);
     }
 
     /**
-     * Run a bridge command through the __onBridgeCall gate and say what happened.
-     *
-     * Signature enforcement (2026 audit §S3): when RAZY_BRIDGE_SECRET is set, $meta must carry a matching
-     * ['ts' => int, 'nonce' => string, 'sig' => string] envelope (BridgeSignature::signedPayload() on the
-     * sender side); without one the call is `denied` and nothing runs (BridgeSignature::verifyMeta()).
+     * Run a bridge command through the __onBridgeCall gate and say what happened. When RAZY_BRIDGE_SECRET is set,
+     * $meta must sign the call (BridgeSignature::verifyMeta(), audit §S3); otherwise it is `denied` and nothing runs.
      *
      * @param bool $containHook Swallow an exception thrown by __onError() (the HTTP bridge answers JSON)
      *
@@ -693,9 +694,7 @@ class Module implements ModuleInterface
         return $this->commands->executeBridgeChecked($sourceDistributor, $command, $args, $this->controller, $this->closureLoader, $containHook);
     }
 
-    /**
-     * R1: answer signed bridge calls over HTTP for this dist, at the endpoint's path (docs/bridge-http.md).
-     */
+    /** R1: answer signed bridge calls over HTTP for this dist, at the endpoint's path (docs/bridge-http.md). */
     public function serveBridgeHttp(HttpEndpoint $endpoint): static
     {
         $this->distributor->getRequestResolver()->add($endpoint->resolver($this->distributor->getRegistry()), $this->getModuleInfo()->getCode() . '#bridge-http');
