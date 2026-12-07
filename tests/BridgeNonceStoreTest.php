@@ -112,15 +112,19 @@ final class BridgeNonceStoreTest extends TestCase
 
     public function testFileStoreRefusesADirectoryThatIsNotAnAbsoluteExistingOne(): void
     {
-        \mkdir($this->dir . '/open', 0o700);
-        \chmod($this->dir . '/open', 0o777);
+        $cases = [
+            'empty' => '', 'relative (existing)' => \basename($this->dir), 'missing' => $this->dir . '/missing', 'root' => '/',
+            'root via dots' => $this->dir . '/../../../../../../../..',
+        ];
+        if (\DIRECTORY_SEPARATOR === '/') { // the mode check is POSIX only, as in the store
+            \mkdir($this->dir . '/open', 0o700);
+            \chmod($this->dir . '/open', 0o777);
+            $cases['world-writable'] = $this->dir . '/open';
+        }
         $cwd = (string) \getcwd();
         \chdir(\dirname($this->dir));
         try {
-            foreach ([
-                'empty' => '', 'relative (existing)' => \basename($this->dir), 'missing' => $this->dir . '/missing', 'root' => '/',
-                'root via dots' => $this->dir . '/../../../../../../../..', 'world-writable' => $this->dir . '/open',
-            ] as $label => $dir) {
+            foreach ($cases as $label => $dir) {
                 $this->assertRefused($label, static fn () => new FileNonceStore($dir));
             }
         } finally {

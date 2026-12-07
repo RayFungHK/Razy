@@ -38,11 +38,46 @@ final class BridgeFileNonceStoreLockTest extends TestCase
 
     public function testTheLockFileIsPrivate(): void
     {
+        if (\DIRECTORY_SEPARATOR !== '/') {
+            $this->markTestSkipped('File modes are POSIX only.');
+        }
         (new FileNonceStore($this->dir, 0))->sweep(self::NOW);
 
-        if (\DIRECTORY_SEPARATOR === '/') {
-            $this->assertSame(0o600, \fileperms($this->dir . '/.lock') & 0o777);
+        $this->assertSame(0o600, \fileperms($this->dir . '/.lock') & 0o777);
+    }
+
+    public function testAnExpiredClaimThatCannotBeRemovedIsAStoreFailureNotAReplay(): void
+    {
+        if (\DIRECTORY_SEPARATOR !== '/' || !\function_exists('pcntl_fork') || !\function_exists('posix_geteuid')) {
+            $this->markTestSkipped('POSIX directory modes and pcntl are needed.');
         }
+        $store = new FileNonceStore($this->dir, 0);
+        $store->claim('k:n1', self::NOW - 500, self::NOW - 600);  // expired by NOW
+        $store->sweep(self::NOW - 1000);                           // makes .lock; the claim is not expired yet then
+        \chmod($this->dir . '/' . \hash('sha256', 'k:n1'), 0o644);
+        \chmod($this->dir . '/.lock', 0o666);
+        \chmod($this->dir, 0o555);                                 // readable, not writable: the claim cannot be unlinked
+        [$parent, $child] = \stream_socket_pair(\STREAM_PF_UNIX, \STREAM_SOCK_STREAM, 0) ?: [null, null];
+        $this->assertIsResource($parent);
+
+        $pid = \pcntl_fork();
+        if ($pid === 0) {
+            if (\posix_geteuid() === 0) { // root ignores directory modes: drop to nobody
+                \posix_setgid(65534);
+                \posix_setuid(65534);
+            }
+            try {
+                $out = (new FileNonceStore($this->dir, 0, 1000))->claim('k:n1', self::NOW + 181, self::NOW) ? 'W' : 'L';
+            } catch (NonceStoreException) {
+                $out = 'E';
+            }
+            \fwrite($child, $out);
+            \posix_kill(\posix_getpid(), \SIGKILL);
+        }
+        \pcntl_waitpid($pid, $status);
+        \chmod($this->dir, 0o700);
+
+        $this->assertSame('E', \fread($parent, 1), 'unlink failed: 503, not a replay (401) and not a win');
     }
 
     public function testAHeldLockMakesATakeoverFailClosedWithinItsLimit(): void

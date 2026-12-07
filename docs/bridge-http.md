@@ -79,8 +79,8 @@ the **same skew**, and the clocks of their hosts must agree within it (see the n
 | `ArrayNonceStore()` | tests, one long-lived worker | per process only; bounded (default 100 000 live nonces), then refuses |
 
 `FileNonceStore`:
-- `$dir` must be an existing absolute directory that is not the filesystem root and not world-writable, or the
-  constructor throws `ConfigurationException`. Keep it private to the PHP user (0700) and outside any served or
+- `$dir` must be an existing absolute directory that is not the filesystem root and not world-writable (a mode
+  check on POSIX only), or the constructor throws `ConfigurationException`. Keep it private to the PHP user (0700) and outside any served or
   shared folder.
 - A claim is one file, `sha256(id)`, created with `O_EXCL`, mode 0600, holding `<expiry>\n`. A short or failed
   write throws `NonceStoreException`.
