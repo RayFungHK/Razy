@@ -22,6 +22,8 @@ use Razy\Http\RequestBody;
 use Razy\Http\RequestContext;
 use Razy\Http\Response;
 use Razy\Module;
+use Razy\ModuleInfo;
+use Throwable;
 
 /**
  * R1: the HTTP transport of bridge commands (protocol: docs/bridge-http.md).
@@ -31,7 +33,7 @@ use Razy\Module;
  * `POST <path>` with a JSON body `{"module", "command", "args"}` and the four
  * signature headers. After {@see HttpVerifier} accepts the signature and uses up
  * the nonce, the key's allow-list is checked, then the call runs through the same
- * door as the CLI and MCP bridges: `Module::executeBridgeChecked()`, which looks
+ * door as the MCP bridge: `Module::executeBridgeChecked()`, which looks
  * the command up in the module's bridge registry and asks `__onBridgeCall()` with
  * the key's source. The answer is JSON: `{"ok": true, "data": …}` or
  * `{"ok": false, "error": "<code>"}`. Output a handler or its `__onError()`
@@ -47,11 +49,10 @@ final class HttpEndpoint
 
     public const MAX_BODY_LIMIT = 16_777_216;
 
+    /** A command name, as addBridgeCommand() accepts it */
+    public const COMMAND_PATTERN = '/^[a-z]\w*$/Di';
+
     private const BODY_KEYS = ['module' => true, 'command' => true, 'args' => true];
-
-    private const MODULE_PATTERN = '/^[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/D';
-
-    private const COMMAND_PATTERN = '/^[a-z]\w*$/Di';
 
     private const JSON_DEPTH = 64;
 
@@ -78,6 +79,14 @@ final class HttpEndpoint
     }
 
     /**
+     * A module code as the framework accepts it (ModuleInfo::REGEX_MODULE_CODE), with no trailing newline.
+     */
+    public static function isModuleCode(string $code): bool
+    {
+        return \preg_match(ModuleInfo::REGEX_MODULE_CODE . 'D', $code) === 1;
+    }
+
+    /**
      * @return array{0: string, 1: string, 2: array<array-key, mixed>} module, command, args
      *
      * @throws BridgeRejection When the body is not {"module", "command", "args"?} with valid names
@@ -91,7 +100,7 @@ final class HttpEndpoint
         }
         $valid = \is_array($data)
             && \array_diff_key($data, self::BODY_KEYS) === []
-            && \is_string($data['module'] ?? null) && \preg_match(self::MODULE_PATTERN, $data['module'])
+            && \is_string($data['module'] ?? null) && self::isModuleCode($data['module'])
             && \is_string($data['command'] ?? null) && \preg_match(self::COMMAND_PATTERN, $data['command'])
             && \is_array($data['args'] ?? []);
         if (!$valid) {
@@ -124,9 +133,11 @@ final class HttpEndpoint
      */
     private static function json(int $status, array $payload): Response
     {
-        $body = \json_encode($payload, \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE);
-        if ($body === false) {
-            [$status, $body] = [500, '{"ok":false,"error":"unencodable_result"}'];
+        try {
+            $body = \json_encode($payload, \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE | \JSON_THROW_ON_ERROR);
+        } catch (Throwable $e) {
+            // not encodable, or a result's jsonSerialize() threw: the answer stays the bridge's own JSON
+            [$status, $body] = [500, $e instanceof JsonException ? '{"ok":false,"error":"unencodable_result"}' : '{"ok":false,"error":"command_failed"}'];
         }
 
         return new Response($status, $body, [
@@ -254,17 +265,18 @@ final class HttpEndpoint
         \ob_start();
         try {
             $outcome = $target->executeBridgeChecked($key->source, $command, $args, self::innerMeta($key->source, $module, $command, $args), true);
+
+            // encoded inside the buffer: what a result's jsonSerialize() prints is dropped too
+            return match ($outcome['status']) {
+                'ok' => self::json(200, ['ok' => true, 'data' => $outcome['value']]),
+                'unknown' => throw new BridgeRejection(BridgeRejection::UNKNOWN_COMMAND, $key->id),
+                'denied' => throw new BridgeRejection(BridgeRejection::DENIED, $key->id),
+                default => self::json(500, ['ok' => false, 'error' => 'command_failed']),
+            };
         } finally {
             while (\ob_get_level() > $level) {
                 \ob_end_clean();
             }
         }
-
-        return match ($outcome['status']) {
-            'ok' => self::json(200, ['ok' => true, 'data' => $outcome['value']]),
-            'unknown' => throw new BridgeRejection(BridgeRejection::UNKNOWN_COMMAND, $key->id),
-            'denied' => throw new BridgeRejection(BridgeRejection::DENIED, $key->id),
-            default => self::json(500, ['ok' => false, 'error' => 'command_failed']),
-        };
     }
 }

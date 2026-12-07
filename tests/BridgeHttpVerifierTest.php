@@ -28,6 +28,7 @@ use Razy\Bridge\NonceStore\ArrayNonceStore;
 use Razy\Bridge\NonceStore\NonceStoreException;
 use Razy\Bridge\NonceStore\NonceStoreInterface;
 use Razy\Exception\ConfigurationException;
+use ReflectionProperty;
 
 #[CoversClass(HttpVerifier::class)]
 #[CoversClass(BridgeKey::class)]
@@ -143,8 +144,14 @@ final class BridgeHttpVerifierTest extends TestCase
         // same order of checks as a known key: a stale request is refused for its clock first
         $this->assertRejected(BridgeRejection::SKEW, fn () => $this->verifier()->verify('POST', self::PATH, $headers, $body, self::NOW + 61));
         $this->assertRejected(BridgeRejection::UNKNOWN_KEY, fn () => $this->verifier()->verify('POST', self::PATH, $headers, $body, self::NOW));
-        $source = (string) \file_get_contents(\dirname(__DIR__) . '/src/library/Razy/Bridge/HttpVerifier.php');
-        $this->assertStringContainsString('($key ?? $this->decoy)->mac(', $source);
+
+        // even a signature made with the throwaway key itself does not let an unknown key id in
+        $verifier = $this->verifier();
+        $decoy = (new ReflectionProperty(HttpVerifier::class, 'decoy'))->getValue($verifier);
+        $this->assertInstanceOf(BridgeKey::class, $decoy);
+        $headers[HttpVerifier::HEADER_SIGNATURE] = $decoy->mac(HttpVerifier::canonical('POST', self::PATH, 'k-old', self::NOW, \str_repeat('a', 32), $body));
+        $this->assertRejected(BridgeRejection::UNKNOWN_KEY, fn () => $verifier->verify('POST', self::PATH, $headers, $body, self::NOW));
+        $this->assertSame(0, $this->store->count());
     }
 
     public function testValidRequestReturnsItsKeyAndUsesTheNonce(): void

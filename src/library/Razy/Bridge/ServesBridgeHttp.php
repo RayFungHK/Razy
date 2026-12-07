@@ -13,6 +13,9 @@ declare(strict_types=1);
 
 namespace Razy\Bridge;
 
+use Razy\Exception\ConfigurationException;
+use Razy\Module\ModuleStatus;
+
 /**
  * R1: the Agent door that mounts the HTTP bridge (kept beside the bridge so
  * Agent.php stays within its size baseline).
@@ -27,12 +30,18 @@ trait ServesBridgeHttp
      * The endpoint runs in the request-resolver stage, before the route table, and
      * dispatches to the bridge commands (`addBridgeCommand`) of every loaded module,
      * through each module's `__onBridgeCall()`. Mount it once per dist, in
-     * `__onLoad` when the dist uses compiled_boot. Protocol: docs/bridge-http.md.
+     * `__onLoad`: a compiled boot does not re-run `__onInit`, so a mount there is
+     * refused instead of vanishing silently. Protocol: docs/bridge-http.md.
      *
      * @return $this Fluent interface
+     *
+     * @throws ConfigurationException When called from __onInit
      */
     public function serveBridgeHttp(HttpEndpoint $endpoint): static
     {
+        if ($this->module->getStatus() === ModuleStatus::Initialing) {
+            throw new ConfigurationException('Mount the HTTP bridge in __onLoad, not __onInit: a compiled boot does not re-run __onInit.');
+        }
         $this->module->serveBridgeHttp($endpoint);
 
         return $this;

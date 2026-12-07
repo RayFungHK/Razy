@@ -6,9 +6,9 @@ The CLI (`php Razy.phar bridge`) and MCP (`php Razy.phar mcp`) transports are lo
 transport, `Razy\Bridge\HttpEndpoint`, for callers on the network: every request is signed, bound to its method,
 path and body bytes, and accepted once.
 
-Code: `src/library/Razy/Bridge/` (the verifier is one file, `HttpVerifier.php`). Tests:
-`tests/BridgeHttpVerifierTest.php`, `tests/BridgeKeyTest.php`, `tests/BridgeHttpEndpointTest.php`,
-`tests/BridgeNonceStoreTest.php`. Test vectors:
+Code: `src/library/Razy/Bridge/` (the verifier is one file, `HttpVerifier.php`). Tests: `tests/Bridge*Test.php`
+(verifier, clock, key, endpoint, session, nonce stores, file-store lock) with the dist in `tests/BridgeHttpFixture.php`.
+Test vectors:
 [`tests/fixtures/bridge-http/vectors.json`](../tests/fixtures/bridge-http/vectors.json).
 
 ## 1. Mount the endpoint
@@ -39,7 +39,8 @@ public function __onLoad(Agent $agent): bool
   doors. Other paths go on to the routes. A resolver registered earlier by another module runs first, so it must
   let the bridge path through.
 - It dispatches to the bridge commands of every loaded module of the dist through `Module::executeBridgeChecked()`:
-  the same registry and the same `__onBridgeCall()` gate as the CLI and MCP bridges. The gate sees the key's
+  the same bridge registry and the same `__onBridgeCall()` gate as the MCP bridge. (The CLI `bridge` command is
+  different: it runs API commands with shell trust, through `executeInternalChecked()`, and asks no gate.) The gate sees the key's
   `source`, never a name taken from the request.
 - When the operator also sets `RAZY_BRIDGE_SECRET`, that in-process envelope check still runs; the endpoint signs
   it after the HTTP signature was verified, as the MCP bridge does.
@@ -61,15 +62,15 @@ public function __onLoad(Agent $agent): bool
 | `id` | 1-64 of `A-Z a-z 0-9 . _ @ -`; the caller names it in `X-Razy-Bridge-Key` |
 | `secret` | at least 32 bytes (draw 32 random bytes and encode them); only the length is checked. It is not a property of the object: `var_export`, `(array)`, `var_dump`/`print_r` (`__debugInfo`) and `json_encode` show no secret, and `serialize`, `unserialize` and `clone` throw |
 | `source` | same alphabet as `id`; the caller name `__onBridgeCall()` receives |
-| `allow` | `vendor/module:command` or `vendor/module:*`; an empty list reaches nothing; there is no global `*` |
+| `allow` | `<module code>:command` or `<module code>:*`, with module codes as the framework accepts them (`acme/notes.v2` too, never `../x`); an empty list reaches nothing; there is no global `*` |
 
 **Rotation:** list the new key beside the old one (two active keys), move every caller to the new id, then remove
 the old key. A request signed with a removed key is refused.
 
 ### Nonce stores
 
-The store must be shared by every process that answers the endpoint, and the clocks of the hosts that share one
-must agree within the skew (see the nonce lifetime under 2).
+The store must be shared by every process that answers the endpoint. Every verifier that shares a store must use
+the **same skew**, and the clocks of their hosts must agree within it (see the nonce lifetime under 2).
 
 | Store | Use | Notes |
 |---|---|---|
@@ -78,22 +79,32 @@ must agree within the skew (see the nonce lifetime under 2).
 | `ArrayNonceStore()` | tests, one long-lived worker | per process only; bounded (default 100 000 live nonces), then refuses |
 
 `FileNonceStore`:
-- `$dir` must be an existing absolute directory that is not the filesystem root, or the constructor throws
-  `ConfigurationException`. Keep it private to the PHP user and outside any served or shared folder.
+- `$dir` must be an existing absolute directory that is not the filesystem root and not world-writable, or the
+  constructor throws `ConfigurationException`. Keep it private to the PHP user (0700) and outside any served or
+  shared folder.
 - A claim is one file, `sha256(id)`, created with `O_EXCL`, mode 0600, holding `<expiry>\n`. A short or failed
   write throws `NonceStoreException`.
-- Taking over an expired claim (re-check, delete, create) and the periodic sweep run under an exclusive `flock` on
-  `$dir/.lock`, so two processes cannot both win the same nonce.
+- Taking over an expired claim and the periodic sweep run under an exclusive `flock` on `$dir/.lock` (created 0600).
+  Under the lock a claim file cannot vanish or be replaced, so a takeover deletes only a file it has just read as
+  expired, and when it finds no file it only creates (`O_EXCL`): of the processes claiming one nonce, one wins.
+- A claim waits for the lock at most `$lockWaitMs` (third argument, default 2000 ms, 1-60000) and then fails closed
+  (503). Only a takeover (a nonce used again after its claim expired) or a sweep needs the lock; a first claim never
+  waits. A sweep holds the lock for its whole pass (about 3 s per 100 000 files).
+- A sweep runs after a claim was written and is best effort: when it fails (lock not available), the claim still
+  stands and the call runs.
 - A file that is empty, cut short or not in that shape counts as **used** (fail closed). The sweep removes it only
   when its mtime is older than `FileNonceStore::STALE_SECONDS` (1 hour), long after any window.
 
 `RedisNonceStore`:
-- The server must never evict these keys before they expire: use `maxmemory-policy noeviction`, or a database or
-  instance that holds nothing else. An evicted nonce can be replayed while its timestamp is in the window.
+- The Redis **instance** must run `maxmemory-policy noeviction`. Eviction is per instance, not per database: a
+  separate database is evicted with the rest, an instance that holds only nonces evicts nonces, and every
+  `volatile-*` policy evicts them too (they have a TTL). An evicted nonce can be replayed while its timestamp is in
+  the window. With `noeviction` a full server refuses writes: the claim fails closed (503).
 - A `false` from `SET NX` counts as a replay only when phpredis reports no error; a server error (`OOM`, `READONLY`)
   throws `NonceStoreException`, as does a connection failure.
 - Tests: `testRedisStoreAgainstARealServer` runs when `REDIS_HOST` / `REDIS_PORT` reach a server and skips
-  otherwise. The hosted `redis-integration` job does not select it yet (its filter is a workflow change).
+  otherwise. The hosted `redis-integration` job does not select the Redis store tests yet; adding
+  `BridgeNonceStoreTest::testRedis` to its `--filter` is a workflow change.
 
 A store that cannot answer throws `NonceStoreException` and the request is refused with 503: the bridge never runs
 a call it could not check. Only a request with a valid signature writes to the store.
@@ -156,7 +167,12 @@ Handler output is dropped (see 1).
 **Nonce lifetime.** A nonce is kept until `timestamp + 2 * skew + 1`. One verifier accepts the timestamp until
 `timestamp + skew` by its own clock; a second verifier on the same store whose clock is up to `skew` behind accepts
 it for `skew` seconds longer. The store must outlive both. Hosts whose clocks differ by more than the skew are not
-supported: keep them on NTP.
+supported (keep them on NTP), and neither are verifiers on one store with different skews: a verifier with a small
+skew keeps a nonce for a short time, and one with a larger skew would then accept the replay.
+
+**Stalls.** The verifier reads its clock before the checks and again after the nonce claim, and refuses (401) when
+the timestamp has left the window in between. A verifier that stalled (a lock wait, a pause) longer than the nonce
+lifetime could otherwise claim a nonce whose earlier claim had just expired.
 
 **Unknown key ids.** An unknown key id is checked under a throwaway key, so it costs the same HMAC as a known key
 with a bad signature and gets the same answer. What still differs: the key-table lookup (a PHP array lookup,
@@ -249,19 +265,19 @@ text and the signature; `verify` gives requests with the clock (`now`) and the e
 
 | Threat | Mitigation | Proved by |
 |---|---|---|
-| Replay | Single-use nonce per key, kept until `timestamp + 2 * skew + 1`, past every window of every verifier sharing the store; the file store takes over an expired claim under a lock; a damaged claim file counts as used | `testReplayInsideTheWindowIsRefused`, `testReplayedRequestIsRefusedAndDoesNotRunTwice`, `testNonceOutlivesTheWindowSoAReplayCanNeverBeFresh`, `testReplayIsRefusedOnASecondVerifierWhoseClockIsBehindOnATtlStore`, `testFileStoreTakeoverOfAnExpiredClaimHasOneWinnerUnderConcurrency` (12 processes x 150 rounds), `testFileStoreReadsACutShortOrEmptyClaimAsUsedForever`, `testFileStoreShortWriteThrowsAndLeavesTheNonceUsed`, `testRedisFalseWithAServerErrorIsAnOutageNotAReplay`, vectors "replay of the same request", "replay near the end of the window" |
+| Replay | Single-use nonce per key, kept until `timestamp + 2 * skew + 1`, past every window of every verifier sharing the store; the file store takes over an expired claim under a lock; a damaged claim file counts as used | `testReplayInsideTheWindowIsRefused`, `testReplayedRequestIsRefusedAndDoesNotRunTwice`, `testNonceOutlivesTheWindowSoAReplayCanNeverBeFresh`, `testReplayIsRefusedOnASecondVerifierWhoseClockIsBehindOnATtlStore`, `testFileStoreTakeoverOfAnExpiredClaimHasOneWinnerUnderConcurrency` (12 processes x 150 rounds), `testATakeoverThatFindsNoFileNeverRemovesAFreshClaim` (the gap held open for 300 ms), `testAClaimPathThatCannotBeCreatedIsAStoreFailureNotAReplay`, `testFileStoreReadsACutShortOrEmptyClaimAsUsedForever`, `testFileStoreShortWriteThrowsAndLeavesTheNonceUsed`, `testRedisFalseWithAServerErrorIsAnOutageNotAReplay`, `testRedisAnswerThatIsNeitherTrueNorFalseIsAnOutage`, vectors "replay of the same request", "replay near the end of the window" |
 | Reordering | Not prevented: each request stands alone inside the window. A caller that needs order puts a sequence in `args` and the command checks it | (documented limit) |
 | Body tamper | SHA-256 of the exact body bytes is signed | `testAnyChangeAfterSigningBreaksTheSignature` (body), vector "body changed by one byte" |
 | Method / path / key swap | Method, path and key id are signed | `testAnyChangeAfterSigningBreaksTheSignature` (method, path, key id), vector "path changed" |
 | Header injection | Each header, and the path, must match its whole pattern (`/D`: no trailing newline; no leading zero in the timestamp) before use; nothing from the request is echoed | `testHeadersOutsideTheirPatternAreRefusedBeforeAnyKeyWork` (a trailing newline on each header), `testPathWithControlOrSpaceCharactersIsRefused`, vectors "newline in a header", "leading zero in the timestamp" |
 | Timing | `hash_equals` on the signature; an unknown key id does the same HMAC under a throwaway key; one public answer for every authentication failure (what remains: see 2) | `testSignatureIsComparedInConstantTime`, `testUnknownKeyIdGoesThroughTheClockAndMacWorkOfAKnownOne`, `testRejectionHidesWhichAuthenticationCheckFailed`, vector "unknown key id outside the window" |
-| Nonce store exhaustion / DoS | Size limit before hashing; only a validly signed request writes a nonce; entries expire; the array store is bounded and refuses when full; a store that fails refuses (503) | `testOversizedBodyIsRefusedBeforeVerification`, `testAnyChangeAfterSigningBreaksTheSignature` (store stays empty), `testArrayStoreIsBoundedAndFailsClosedWhenFull`, `testStoreThatCannotAnswerFailsClosed`, `testFileStoreThatCannotWriteFailsClosed`, `testFileStoreRefusesADirectoryThatIsNotAnAbsoluteExistingOne`, `testJsonNestingIsBoundedAtTheDocumentedDepth` |
-| Clock skew | Window default 60 s, configurable 1-300 s; both directions; hosts sharing a store must agree within the skew | `testExpiredAndFutureTimestampsAreRefused`, vectors "timestamp too old / too far ahead / edge of the window" |
+| Nonce store exhaustion / DoS | Size limit before hashing; only a validly signed request writes a nonce; entries expire; the array store is bounded and refuses when full; a store that fails refuses (503) | `testOversizedBodyIsRefusedBeforeVerification`, `testAnyChangeAfterSigningBreaksTheSignature` (store stays empty), `testArrayStoreIsBoundedAndFailsClosedWhenFull`, `testStoreThatCannotAnswerFailsClosed`, `testFileStoreThatCannotWriteFailsClosed`, `testFileStoreRefusesADirectoryThatIsNotAnAbsoluteExistingOne`, `testTheLockFileIsPrivate`, `testAHeldLockMakesATakeoverFailClosedWithinItsLimit`, `testAFailedSweepDoesNotRefuseAClaimThatWasWritten`, `testJsonNestingIsBoundedAtTheDocumentedDepth` |
+| Clock skew | Window default 60 s, configurable 1-300 s; both directions; hosts sharing a store use one skew and agree within it; the clock is read again after the claim | `testExpiredAndFutureTimestampsAreRefused`, `testAStallAfterTheChecksRefusesTheRequestAndKeepsTheNonceUsed`, vectors "timestamp too old / too far ahead / edge of the window" |
 | Key leak / rotation | Per-key secrets of at least 32 bytes, two active keys for rotation, removal ends a key; secrets never printed, dumped, serialized or put in a message | `testTwoActiveKeysRotate`, `testWrongSecretAndUnknownKeyAreRefused`, `testSecretNeverLeavesTheKey`, `testVerifierConfigurationIsChecked` |
 | Downgrade to unsigned | No unsigned mode: a verifier needs a key; a request without the headers is refused; the dist's `RAZY_BRIDGE_SECRET` check still runs | `testVerifierConfigurationIsChecked` (no key), `testRequestsThatAreNotWellFormedBridgeCalls` (no signature), `testDistSecretGateStillHoldsAndTheEndpointPassesIt`, `testBridgeCheckedSaysWhyThereIsNoValue` |
 | Confused deputy | The caller name is the key's `source`, never the body; a per-key allow-list is checked before the module; `__onBridgeCall()` still decides; unknown module and unknown command look the same | `testCommandOutsideTheKeyAllowListIsForbiddenBeforeTheModule`, `testSignedCallRunsThroughTheModuleGateWithTheKeySource`, `testSignedBodiesThatAreNotCallsAreRefused` (`source` in body), `testModuleGateDenialIsForbidden`, `testUnknownCommandAndUnknownModuleLookTheSame` |
-| Error leak | Handler output and the error page are dropped; an `__onError()` that throws is contained; failure is `command_failed` | `testFailingHandlerAnswersJsonWithoutItsMessageOrTrace`, `testControllerErrorHookThatThrowsStillAnswersJson` |
-| Session side effects | No PHP session on the bridge path: no cookie, no session file, no session lock | `testTheBridgePathIsMarkedSessionlessOnTheDist`, `testSessionlessPathsAreExactAndIgnoreOneTrailingSlash` |
+| Error leak | Handler output and the error page are dropped; an `__onError()` that throws is contained; the result is encoded inside the same buffer, so a `jsonSerialize()` that prints or throws gives the bridge's own JSON; failure is `command_failed` | `testFailingHandlerAnswersJsonWithoutItsMessageOrTrace`, `testControllerErrorHookThatThrowsStillAnswersJson`, `testAResultWhoseSerializerThrowsOrPrintsStillAnswersTheBridgeJson` |
+| Session side effects | No PHP session on the bridge path: no cookie, no session file, no session lock; the mark belongs to the mounted path and moves with it | `testTheBridgePathStartsNoSessionAndOtherPathsDo` and `testAMovedEndpointTakesItsMarkAlong` (a child process with a real `session_start()`), `testASessionlessMarkBelongsToItsOwnerAndGoesWithItsResolver`, `testSessionlessPathsAreExactAndIgnoreOneTrailingSlash` |
 
 Not covered here: the **response** is not signed (use TLS, or a private network, between the hosts); one key shared
 by two endpoints with the same path lets a captured request run once on each (use one key per endpoint).

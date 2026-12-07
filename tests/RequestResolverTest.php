@@ -212,6 +212,22 @@ final class RequestResolverTest extends TestCase
         $this->assertFalse((new RequestResolver())->isSessionless('/_m/bridge'));
     }
 
+    public function testASessionlessMarkBelongsToItsOwnerAndGoesWithItsResolver(): void
+    {
+        $resolver = new RequestResolver();
+        $resolver->addSessionless(static fn (): null => null, 'acme/bridge', '/old/bridge');
+        $resolver->addSessionless(static fn (): null => null, 'acme/other', '/other/bridge');
+        $resolver->addSessionless(static fn (): null => null, 'acme/bridge', '/_m/bridge');
+
+        $this->assertFalse($resolver->isSessionless('/old/bridge'), 'moved: the old path gets a session again');
+        $this->assertTrue($resolver->isSessionless('/_m/bridge'));
+        $this->assertTrue($resolver->isSessionless('/other/bridge'), "another owner's mark stays");
+
+        $resolver->add(static fn (): null => null, 'acme/bridge');
+        $this->assertFalse($resolver->isSessionless('/_m/bridge'), 'replaced by an ordinary resolver: no mark');
+        $this->assertTrue($resolver->isSessionless('/other/bridge'));
+    }
+
     private function request(string $host, string $path): string
     {
         $_SERVER['HTTP_HOST'] = $host;

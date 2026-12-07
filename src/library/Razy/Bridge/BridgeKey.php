@@ -40,9 +40,6 @@ final class BridgeKey
     /** Shortest secret accepted, in bytes (256 bits) */
     public const MIN_SECRET_BYTES = 32;
 
-    /** An allow-list entry: `vendor/module:command` or `vendor/module:*` */
-    private const ALLOW_PATTERN = '/^[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+:(\*|[a-z]\w*)$/Di';
-
     /** @var WeakMap<self, string>|null key => secret, outside the object's properties */
     private static ?WeakMap $secrets = null;
 
@@ -72,7 +69,7 @@ final class BridgeKey
         }
         $entries = [];
         foreach ($allow as $entry) {
-            if (!\is_string($entry) || !\preg_match(self::ALLOW_PATTERN, $entry)) {
+            if (!\is_string($entry) || !self::isAllowEntry($entry)) {
                 throw new ConfigurationException('Bridge key "' . $id . '" has an allow-list entry that is not module:command or module:*.');
             }
             $entries[$entry] = true;
@@ -114,6 +111,20 @@ final class BridgeKey
     public function __clone()
     {
         throw new LogicException('A bridge key cannot be cloned.');
+    }
+
+    /**
+     * `<module code>:<command>` or `<module code>:*`, with the framework's module codes (HttpEndpoint::isModuleCode()).
+     */
+    private static function isAllowEntry(string $entry): bool
+    {
+        $colon = \strrpos($entry, ':');
+        if ($colon === false) {
+            return false;
+        }
+        $command = \substr($entry, $colon + 1);
+
+        return HttpEndpoint::isModuleCode(\substr($entry, 0, $colon)) && ($command === '*' || \preg_match(HttpEndpoint::COMMAND_PATTERN, $command) === 1);
     }
 
     /**

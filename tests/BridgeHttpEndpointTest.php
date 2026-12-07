@@ -22,16 +22,12 @@ use Razy\Bridge\HttpEndpoint;
 use Razy\Bridge\HttpSigner;
 use Razy\Bridge\HttpVerifier;
 use Razy\Bridge\NonceStore\ArrayNonceStore;
-use Razy\Distributor;
-use Razy\Domain;
 use Razy\Error\ErrorRenderer;
 use Razy\Error\ErrorReporter;
 use Razy\Exception\ConfigurationException;
 use Razy\Logger;
 use Razy\Testing\Client;
 use Razy\Testing\TestResponse;
-use Razy\Util\PathUtil;
-use ReflectionMethod;
 
 #[CoversClass(HttpEndpoint::class)]
 final class BridgeHttpEndpointTest extends TestCase
@@ -51,7 +47,7 @@ final class BridgeHttpEndpointTest extends TestCase
     protected function setUp(): void
     {
         $this->server = $_SERVER;
-        $this->key = new BridgeKey('k-1', self::SECRET, 'worker-a', ['acme/notes:put', 'acme/notes:boom', 'acme/notes:locked', 'acme/notes:missing', 'acme/notes:hookboom', 'acme/ghost:*']);
+        $this->key = new BridgeKey('k-1', self::SECRET, 'worker-a', ['acme/notes:put', 'acme/notes:boom', 'acme/notes:locked', 'acme/notes:missing', 'acme/notes:hookboom', 'acme/notes:jsthrow', 'acme/notes:jsprint', 'acme/notes.v2:*', 'acme/ghost:*']);
         $GLOBALS['r1_ran'] = [];
         $GLOBALS['r1_gate'] = [];
         $GLOBALS['r1_rejected'] = [];
@@ -61,7 +57,7 @@ final class BridgeHttpEndpointTest extends TestCase
                 $GLOBALS['r1_rejected'][] = $r->reason;
             },
         );
-        $this->makeDist();
+        BridgeHttpFixture::make(self::DIST);
         $stream = \fopen('php://memory', 'w+');
         $this->assertIsResource($stream);
         $this->stderr = $stream;
@@ -75,8 +71,8 @@ final class BridgeHttpEndpointTest extends TestCase
         $_SERVER = $this->server;
         ErrorRenderer::useCliStream(null);
         ErrorReporter::setLogger(null);
-        unset($GLOBALS['r1_ran'], $GLOBALS['r1_gate'], $GLOBALS['r1_rejected'], $GLOBALS['r1_endpoint'], $_ENV['RAZY_BRIDGE_SECRET']);
-        $this->removeDir(PathUtil::append(SITES_FOLDER, self::DIST));
+        unset($GLOBALS['r1_ran'], $GLOBALS['r1_gate'], $GLOBALS['r1_rejected'], $GLOBALS['r1_endpoint'], $GLOBALS['r1_mount_in_init'], $GLOBALS['r1_init_refused'], $_ENV['RAZY_BRIDGE_SECRET']);
+        BridgeHttpFixture::remove(self::DIST);
     }
 
     public function testSignedCallRunsThroughTheModuleGateWithTheKeySource(): void
@@ -170,21 +166,46 @@ final class BridgeHttpEndpointTest extends TestCase
         $this->assertSame([400, 'bad_body'], [$over->status(), $over->json()['error']]);
     }
 
-    public function testTheBridgePathIsMarkedSessionlessOnTheDist(): void
+    public function testAResultWhoseSerializerThrowsOrPrintsStillAnswersTheBridgeJson(): void
     {
-        $_SERVER['HTTP_HOST'] = $_SERVER['SERVER_NAME'] = 'bridge.example.test';
-        $domain = $this->createStub(Domain::class);
-        $domain->method('getDomainName')->willReturn('bridge.example.test');
-        $dist = new Distributor(self::DIST, '*', $domain, '/', '/');
-        $dist->initialize();
-        $resolver = $dist->getRequestResolver();
+        $throws = $this->call('acme/notes', 'jsthrow', []);
+        $prints = $this->call('acme/notes', 'jsprint', []);
 
-        $this->assertTrue($resolver->isSessionless(HttpEndpoint::DEFAULT_PATH));
-        $this->assertTrue($resolver->isSessionless(HttpEndpoint::DEFAULT_PATH . '/'));
-        $this->assertFalse($resolver->isSessionless('/notes/hello'));
-        $this->assertFalse($resolver->isSessionless('/'));
-        $source = (string) \file_get_contents((string) (new ReflectionMethod(Distributor::class, 'setSession'))->getFileName());
-        $this->assertStringContainsString('WEB_MODE && !$this->requestResolver->isSessionless($this->urlQuery)', $source, 'setSession() skips session_start() there');
+        $this->assertSame([500, '{"ok":false,"error":"command_failed"}'], [$throws->status(), $throws->body()], 'no dist error page');
+        $this->assertSame([200, '{"ok":true,"data":1}'], [$prints->status(), $prints->body()], 'the serializer output is dropped');
+    }
+
+    public function testModuleCodesFollowTheFrameworkRuleWithoutTraversal(): void
+    {
+        $dotted = $this->call('acme/notes.v2', 'put', []);
+
+        $this->assertSame([404, 'unknown_command'], [$dotted->status(), $dotted->json()['error']], 'a valid code that is not loaded');
+        $this->assertTrue(HttpEndpoint::isModuleCode('acme/notes.v2'));
+        foreach (['../notes', 'acme/../notes', 'acme/notes/', "acme/notes\n", 'acme', '/acme/notes'] as $code) {
+            $this->assertFalse(HttpEndpoint::isModuleCode($code), $code);
+        }
+    }
+
+    public function testMountingInOnInitIsRefusedSoACompiledBootCannotLoseIt(): void
+    {
+        $GLOBALS['r1_mount_in_init'] = true;
+
+        $this->call('acme/notes', 'put', ['n', 't']);
+
+        $this->assertStringContainsString('__onLoad', $GLOBALS['r1_init_refused'] ?? '');
+    }
+
+    public function testNonStringContentTypeIsRefused(): void
+    {
+        $endpoint = $GLOBALS['r1_endpoint'];
+        $this->assertInstanceOf(HttpEndpoint::class, $endpoint);
+        $body = HttpSigner::body('acme/notes', 'put', ['n', 't']);
+        $headers = ['Content-Type' => ['application/json']] + HttpSigner::headers($this->key, 'POST', HttpEndpoint::DEFAULT_PATH, $body);
+
+        /** @phpstan-ignore argument.type (a non-string header value, as a careless caller could pass) */
+        $response = $endpoint->handle('POST', HttpEndpoint::DEFAULT_PATH, $headers, $body, static fn (): null => null);
+
+        $this->assertSame(415, $response->getStatus());
     }
 
     public function testRequestsThatAreNotWellFormedBridgeCalls(): void
@@ -277,63 +298,5 @@ final class BridgeHttpEndpointTest extends TestCase
     private function post(array $headers, string $body): TestResponse
     {
         return (new Client(['/' => self::DIST], 'bridge.example.test'))->request('POST', HttpEndpoint::DEFAULT_PATH, $headers, $body);
-    }
-
-    private function makeDist(): void
-    {
-        $root = PathUtil::append(SITES_FOLDER, self::DIST);
-        $controller = PathUtil::append($root, 'acme', 'notes', 'default', 'controller');
-        \mkdir($controller, 0o777, true);
-        \file_put_contents($root . '/dist.php', "<?php\nreturn ['dist' => '" . self::DIST . "'];\n");
-        \file_put_contents($root . '/acme/notes/module.php', "<?php\nreturn ['module_code' => 'acme/notes', 'author' => 't', 'description' => 't'];\n");
-        \file_put_contents($root . '/acme/notes/default/package.php', "<?php\nreturn ['alias' => 'notes'];\n");
-        \file_put_contents($controller . '/notes.php', <<<'PHP'
-            <?php
-            use Razy\Controller;
-            return new class(null) extends Controller {
-                public function __onInit($agent): bool
-                {
-                    $agent->addBridgeCommand(['put' => 'put', 'boom' => 'boom', 'locked' => 'put', 'wipe' => 'put', 'hookboom' => 'boom']);
-                    $agent->addLazyRoute(['hello' => 'hello']);
-                    return true;
-                }
-                public function __onLoad($agent): bool
-                {
-                    $agent->serveBridgeHttp($GLOBALS['r1_endpoint']);
-                    return true;
-                }
-                public function __onError(string $path, \Throwable $exception): void
-                {
-                    if ($path === 'hookboom') {
-                        $GLOBALS['r1_ran'][] = 'hook';
-                        throw new \LogicException('hook detail /srv/secret.sql');
-                    }
-                    parent::__onError($path, $exception);
-                }
-                public function __onBridgeCall(string $source, string $command): bool
-                {
-                    $GLOBALS['r1_gate'][] = [$source, $command];
-                    return $command !== 'locked';
-                }
-            };
-            PHP);
-        \file_put_contents($controller . '/notes.put.php', "<?php\nreturn function (string \$id, string \$title) {\n\$GLOBALS['r1_ran'][] = 'put';\nreturn ['stored' => \$id . ':' . \$title];\n};\n");
-        \file_put_contents($controller . '/notes.boom.php', "<?php\nreturn function () {\n\$GLOBALS['r1_ran'][] = 'boom';\nthrow new \\RuntimeException('internal detail /srv/secret.sql');\n};\n");
-        \file_put_contents($controller . '/notes.hello.php', "<?php\nreturn function () {\necho 'hello';\n};\n");
-    }
-
-    private function removeDir(string $dir): void
-    {
-        if (!\is_dir($dir)) {
-            return;
-        }
-        foreach ((array) \scandir($dir) as $f) {
-            if ($f === '.' || $f === '..') {
-                continue;
-            }
-            $p = $dir . '/' . $f;
-            \is_dir($p) ? $this->removeDir($p) : \unlink($p);
-        }
-        \rmdir($dir);
     }
 }

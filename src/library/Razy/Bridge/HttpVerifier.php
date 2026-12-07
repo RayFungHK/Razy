@@ -13,6 +13,7 @@ declare(strict_types=1);
 
 namespace Razy\Bridge;
 
+use Closure;
 use Razy\Bridge\NonceStore\NonceStoreException;
 use Razy\Bridge\NonceStore\NonceStoreInterface;
 use Razy\Exception\ConfigurationException;
@@ -64,15 +65,20 @@ final class HttpVerifier
     /** A random key no caller holds: an unknown key id is checked under it (equal cost) */
     private readonly BridgeKey $decoy;
 
+    /** @var Closure(): int Unix seconds; read before the checks and again after the claim */
+    private readonly Closure $clock;
+
     /**
      * @param list<BridgeKey> $keys Active keys (two during a rotation)
      * @param NonceStoreInterface $nonces Shared by every process that answers the endpoint
-     * @param int $skewSeconds Largest |now - timestamp| accepted (1-300)
+     * @param int $skewSeconds Largest |now - timestamp| accepted (1-300); the same on every verifier sharing $nonces
+     * @param (Closure(): int)|null $clock Unix seconds (default time())
      *
      * @throws ConfigurationException On no key, a repeated key id or a skew outside 1-300
      */
-    public function __construct(array $keys, private readonly NonceStoreInterface $nonces, private readonly int $skewSeconds = self::DEFAULT_SKEW)
+    public function __construct(array $keys, private readonly NonceStoreInterface $nonces, private readonly int $skewSeconds = self::DEFAULT_SKEW, ?Closure $clock = null)
     {
+        $this->clock = $clock ?? \time(...);
         $byId = [];
         foreach ($keys as $key) {
             if (isset($byId[$key->id])) {
@@ -130,6 +136,7 @@ final class HttpVerifier
      * @param string $path Request path as sent, without the query string
      * @param array<string, string> $headers The four bridge headers, by their canonical names
      * @param string $body Raw body bytes
+     * @param int|null $now Fixed Unix seconds for every check (tests); null reads the clock, and reads it again after the claim
      *
      * @return BridgeKey The key that signed the request
      *
@@ -137,7 +144,8 @@ final class HttpVerifier
      */
     public function verify(string $method, string $path, array $headers, string $body, ?int $now = null): BridgeKey
     {
-        $now ??= \time();
+        $fixedClock = $now !== null;
+        $now ??= ($this->clock)();
         [$keyId, $timestamp, $nonce, $signature] = self::parseHeaders($path, $headers);
         $key = $this->keys[$keyId] ?? null;
         if (\abs($now - $timestamp) > $this->skewSeconds) {
@@ -153,6 +161,10 @@ final class HttpVerifier
             throw new BridgeRejection(BridgeRejection::SIGNATURE, $keyId);
         }
         $this->useNonce($keyId, $nonce, $timestamp, $now);
+        // a verifier that stalled (store lock, GC, a long body) must not accept a timestamp that left the window
+        if (!$fixedClock && \abs(($this->clock)() - $timestamp) > $this->skewSeconds) {
+            throw new BridgeRejection(BridgeRejection::SKEW, $keyId);
+        }
 
         return $key;
     }

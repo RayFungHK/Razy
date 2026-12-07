@@ -24,13 +24,17 @@ use Razy\Exception\ConfigurationException;
  * expired; an empty, cut-short or unreadable file counts as used (fail closed).
  *
  * Removing a file (taking over an expired claim, or a sweep) happens only while
- * holding an exclusive lock on `<dir>/.lock`, and the file is read again under the
- * lock, so no process can remove a claim another one has just made. A malformed
- * file is swept only once its mtime is older than {@see STALE_SECONDS}.
+ * holding an exclusive lock on `<dir>/.lock` (mode 0600, waited for at most
+ * $lockWaitMs, then the store fails closed). Under the lock a claim file cannot
+ * vanish (only lock holders remove one) or be replaced (O_EXCL fails while it
+ * exists), so the file read under the lock is the file removed: a takeover
+ * removes only a file it found expired, and when it finds no file it only
+ * creates. A malformed file is swept only once its mtime is older than
+ * {@see STALE_SECONDS}. A sweep after a written claim is best effort.
  *
  * Use a local directory (not NFS: O_EXCL and flock are not reliable there),
- * outside the web root, writable only by the PHP user. Several hosts share
- * {@see RedisNonceStore} instead.
+ * outside the web root, writable only by the PHP user (a world-writable
+ * directory is refused). Several hosts share {@see RedisNonceStore} instead.
  */
 final class FileNonceStore implements NonceStoreInterface
 {
@@ -42,29 +46,26 @@ final class FileNonceStore implements NonceStoreInterface
     private readonly string $directory;
 
     /**
-     * @param string $directory Absolute path of an existing directory, not the filesystem root
+     * @param string $directory Absolute path of an existing directory, not the filesystem root, not world-writable
      * @param int $sweepEvery Sweep on average once every this many claims (0 = never; call sweep() yourself)
+     * @param int $lockWaitMs Longest wait for the directory lock (1-60000 ms); then the claim fails closed
      *
-     * @throws ConfigurationException On an empty, relative, missing or root directory
+     * @throws ConfigurationException On an empty, relative, missing, root or world-writable directory, or a bad wait
      */
-    public function __construct(string $directory, private readonly int $sweepEvery = 1000)
+    public function __construct(string $directory, private readonly int $sweepEvery = 1000, private readonly int $lockWaitMs = 2000)
     {
         $real = $directory === '' ? false : \realpath($directory);
         $absolute = \str_starts_with($directory, '/') || \preg_match('/^[A-Za-z]:[\\\\\/]/', $directory) === 1;
         if ($real === false || !$absolute || !\is_dir($real) || \dirname($real) === $real) {
             throw new ConfigurationException('The nonce directory must be an existing absolute directory other than the filesystem root.');
         }
+        if (\DIRECTORY_SEPARATOR === '/' && ((int) \fileperms($real) & 0o002) !== 0) {
+            throw new ConfigurationException('The nonce directory must not be world-writable.');
+        }
+        if ($lockWaitMs < 1 || $lockWaitMs > 60_000) {
+            throw new ConfigurationException('The nonce lock wait must be 1-60000 ms.');
+        }
         $this->directory = $real;
-    }
-
-    /**
-     * Whether a claim file exists and is not expired (read again under the lock).
-     */
-    private static function live(string $path, int $now): bool
-    {
-        \clearstatcache(true, $path);
-
-        return \is_file($path) && !self::expired($path, $now);
     }
 
     /**
@@ -99,19 +100,8 @@ final class FileNonceStore implements NonceStoreInterface
 
             return true;
         }
-        if (!\is_file($path)) {
-            throw new NonceStoreException('The nonce directory is not writable.');
-        }
 
-        return $this->locked(function () use ($path, $expiresAt, $now): bool {
-            if (self::live($path, $now)) {
-                return false;
-            }
-            @\unlink($path);
-
-            // a fresh claim may win the gap between unlink and create (O_EXCL): then this one lost
-            return $this->create($path, $expiresAt);
-        });
+        return $this->locked(fn (): bool => $this->takeOver($path, $expiresAt, $now));
     }
 
     /**
@@ -131,6 +121,33 @@ final class FileNonceStore implements NonceStoreInterface
 
             return $removed;
         });
+    }
+
+    /**
+     * Under the lock: replace the claim file only when it exists and is expired; with no file, only create.
+     *
+     * @throws NonceStoreException When the store cannot remove or write the claim
+     */
+    private function takeOver(string $path, int $expiresAt, int $now): bool
+    {
+        \clearstatcache(true, $path);
+        if (\is_file($path)) {
+            if (!self::expired($path, $now)) {
+                return false;
+            }
+            if (!@\unlink($path)) {
+                throw new NonceStoreException('An expired nonce file could not be removed.');
+            }
+        }
+        if ($this->create($path, $expiresAt)) {
+            return true;
+        }
+        \clearstatcache(true, $path);
+        if (\is_file($path)) {
+            return false; // a fresh claim (no lock needed) won the gap: this one lost
+        }
+
+        throw new NonceStoreException('The nonce directory is not writable.');
     }
 
     /**
@@ -166,9 +183,20 @@ final class FileNonceStore implements NonceStoreInterface
      */
     private function locked(callable $work): mixed
     {
-        $lock = @\fopen($this->directory . \DIRECTORY_SEPARATOR . self::LOCK_FILE, 'c');
-        if ($lock === false || !\flock($lock, \LOCK_EX)) {
-            throw new NonceStoreException('The nonce directory lock could not be taken.');
+        $file = $this->directory . \DIRECTORY_SEPARATOR . self::LOCK_FILE;
+        $lock = @\fopen($file, 'c');
+        if ($lock === false) {
+            throw new NonceStoreException('The nonce directory lock could not be opened.');
+        }
+        @\chmod($file, 0o600);
+        $deadline = \hrtime(true) + $this->lockWaitMs * 1_000_000;
+        while (!\flock($lock, \LOCK_EX | \LOCK_NB)) {
+            if (\hrtime(true) >= $deadline) {
+                \fclose($lock);
+
+                throw new NonceStoreException('The nonce directory lock was not free in time.');
+            }
+            \usleep(2000);
         }
         try {
             return $work();
@@ -181,7 +209,11 @@ final class FileNonceStore implements NonceStoreInterface
     private function maybeSweep(int $now): void
     {
         if ($this->sweepEvery > 0 && \random_int(1, $this->sweepEvery) === 1) {
-            $this->sweep($now);
+            try {
+                $this->sweep($now);
+            } catch (NonceStoreException) {
+                // the claim is written: a failed sweep must not refuse a valid call (the next one retries)
+            }
         }
     }
 }

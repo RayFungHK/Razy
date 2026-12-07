@@ -40,12 +40,8 @@ final class BridgeNonceStoreTest extends TestCase
 
     protected function tearDown(): void
     {
-        foreach (\glob($this->dir . '/*') ?: [] as $file) {
-            \unlink($file);
-        }
-        if (\is_dir($this->dir)) {
-            \rmdir($this->dir);
-        }
+        BridgeHttpFixture::removeDir($this->dir); // claim files and the store's .lock
+        $this->assertDirectoryDoesNotExist($this->dir);
     }
 
     public function testArrayStoreClaimsOnceUntilExpiry(): void
@@ -116,14 +112,22 @@ final class BridgeNonceStoreTest extends TestCase
 
     public function testFileStoreRefusesADirectoryThatIsNotAnAbsoluteExistingOne(): void
     {
-        foreach (['empty' => '', 'relative' => 'nonces', 'missing' => $this->dir . '/missing', 'root' => '/', 'root via dots' => $this->dir . '/../../../../../../../..'] as $label => $dir) {
-            try {
-                new FileNonceStore($dir);
-                $this->fail("{$label} must be refused");
-            } catch (ConfigurationException) {
-                $this->addToAssertionCount(1);
+        \mkdir($this->dir . '/open', 0o700);
+        \chmod($this->dir . '/open', 0o777);
+        $cwd = (string) \getcwd();
+        \chdir(\dirname($this->dir));
+        try {
+            foreach ([
+                'empty' => '', 'relative (existing)' => \basename($this->dir), 'missing' => $this->dir . '/missing', 'root' => '/',
+                'root via dots' => $this->dir . '/../../../../../../../..', 'world-writable' => $this->dir . '/open',
+            ] as $label => $dir) {
+                $this->assertRefused($label, static fn () => new FileNonceStore($dir));
             }
+        } finally {
+            \chdir($cwd);
         }
+        $this->assertRefused('no lock wait', fn () => new FileNonceStore($this->dir, 0, 0));
+        $this->assertRefused('a lock wait over a minute', fn () => new FileNonceStore($this->dir, 0, 60_001));
     }
 
     public function testFileStoreReadsACutShortOrEmptyClaimAsUsedForever(): void
@@ -220,6 +224,19 @@ final class BridgeNonceStoreTest extends TestCase
         (new RedisNonceStore($redis))->claim('k:n1', self::NOW + 121, self::NOW);
     }
 
+    public function testRedisAnswerThatIsNeitherTrueNorFalseIsAnOutage(): void
+    {
+        if (!\extension_loaded('redis')) {
+            $this->markTestSkipped('phpredis is not loaded.');
+        }
+        $redis = $this->createMock(Redis::class);
+        $redis->method('set')->willReturn('QUEUED');
+        $redis->method('getLastError')->willReturn(null);
+
+        $this->expectException(NonceStoreException::class);
+        (new RedisNonceStore($redis))->claim('k:n1', self::NOW + 121, self::NOW);
+    }
+
     public function testRedisStoreThatThrowsFailsClosed(): void
     {
         if (!\extension_loaded('redis')) {
@@ -291,5 +308,15 @@ final class BridgeNonceStoreTest extends TestCase
         $this->assertSame($procs, \strlen($out), 'every process answered');
 
         return \substr_count($out, 'W');
+    }
+
+    private function assertRefused(string $label, callable $build): void
+    {
+        try {
+            $build();
+            $this->fail("{$label} must be refused");
+        } catch (ConfigurationException) {
+            $this->addToAssertionCount(1);
+        }
     }
 }

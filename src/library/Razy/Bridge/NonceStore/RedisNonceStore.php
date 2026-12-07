@@ -21,9 +21,10 @@ use Throwable;
  * which Redis runs atomically. Needs the phpredis extension and a connected
  * client; the key expires by itself, so the store needs no sweeping.
  *
- * Give the nonces a Redis database whose `maxmemory-policy` is `noeviction` (or a
- * dedicated instance): an evicting policy may drop a live nonce under memory
- * pressure and let its request run again.
+ * The Redis instance must run `maxmemory-policy noeviction`: eviction is per
+ * instance (a separate database is evicted with the rest, and `volatile-*`
+ * policies evict these keys, which have a TTL), and an evicted live nonce lets
+ * its request run again. A full noeviction server refuses the write: fail closed.
  */
 final class RedisNonceStore implements NonceStoreInterface
 {
