@@ -106,6 +106,7 @@ class EventDispatcher implements EventDispatcherInterface
      *
      * If the listener is a string path, it resolves to either a direct controller method
      * or a closure file loaded via the ClosureLoader. If it's a Closure, it's invoked directly.
+     * A throw goes to the controller's __onError() hook (by default the error page).
      *
      * @param string $moduleCode The source module code
      * @param string $event The event name
@@ -120,30 +121,29 @@ class EventDispatcher implements EventDispatcherInterface
         $result = null;
 
         try {
-            if (isset($this->events[$moduleCode]) && \array_key_exists($event, $this->events[$moduleCode])) {
-                $path = $this->events[$moduleCode][$event];
-                if (\is_string($path)) {
-                    // String path: try direct controller method first, then load closure file
-                    $closure = null;
-                    if (!\str_contains($event, '/') && \method_exists($controller, $event)) {
-                        $closure = [$controller, $event];
-                    } elseif (($closure = $closureLoader->getClosure($path, $controller)) !== null) {
-                        $closure = $closure->bindTo($controller);
-                    }
-
-                    if ($closure) {
-                        $result = \call_user_func_array($closure, $args);
-                    }
-                } else {
-                    // Closure path: invoke directly as a callable
-                    $result = \call_user_func_array($path, $args);
-                }
-            }
+            $result = $this->invokeListener($moduleCode, $event, $args, $controller, $closureLoader);
         } catch (Throwable $exception) {
             $controller->__onError($event, $exception);
         }
 
         return $result;
+    }
+
+    /**
+     * Fire an event and contain a throw: no __onError() call, no error page.
+     *
+     * The caller (EventEmitter in isolated mode) reports the error and moves on
+     * to the next listener; the listener's slot is null.
+     *
+     * @return array{value: mixed, error: ?Throwable}
+     */
+    public function fireEventIsolated(string $moduleCode, string $event, array $args, Controller $controller, ClosureLoader $closureLoader): array
+    {
+        try {
+            return ['value' => $this->invokeListener($moduleCode, $event, $args, $controller, $closureLoader), 'error' => null];
+        } catch (Throwable $exception) {
+            return ['value' => null, 'error' => $exception];
+        }
     }
 
     /**
@@ -201,5 +201,31 @@ class EventDispatcher implements EventDispatcherInterface
     {
         $this->events = [];
         $this->observers = [];
+    }
+
+    /**
+     * Resolve and call the registered listener; an exception propagates.
+     */
+    private function invokeListener(string $moduleCode, string $event, array $args, Controller $controller, ClosureLoader $closureLoader): mixed
+    {
+        if (!isset($this->events[$moduleCode]) || !\array_key_exists($event, $this->events[$moduleCode])) {
+            return null;
+        }
+
+        $path = $this->events[$moduleCode][$event];
+        if (!\is_string($path)) {
+            // Closure path: invoke directly as a callable
+            return \call_user_func_array($path, $args);
+        }
+
+        // String path: try direct controller method first, then load closure file
+        $closure = null;
+        if (!\str_contains($event, '/') && \method_exists($controller, $event)) {
+            $closure = [$controller, $event];
+        } elseif (($closure = $closureLoader->getClosure($path, $controller)) !== null) {
+            $closure = $closure->bindTo($controller);
+        }
+
+        return $closure ? \call_user_func_array($closure, $args) : null;
     }
 }
