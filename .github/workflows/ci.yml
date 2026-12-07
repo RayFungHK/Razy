@@ -309,7 +309,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          vendor/bin/phpunit --no-coverage --filter "RedisQueueStoreTest|SessionRedisDriverTest|RedisAdapterTest" 2>&1 | tee redis.log
+          vendor/bin/phpunit --no-coverage --filter "RedisQueueStoreTest|SessionRedisDriverTest|RedisAdapterTest|BridgeNonceStoreTest::testRedis" 2>&1 | tee redis.log
           # The old gate grepped 'Skipped: 0' — a line PHPUnit 11.5 only prints
           # on non-clean summaries: a FULLY GREEN run ("OK (82 tests, …)") had
           # no such line and reddened itself as "skipped". Gate the positive way:

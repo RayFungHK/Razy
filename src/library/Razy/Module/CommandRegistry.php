@@ -255,14 +255,19 @@ class CommandRegistry
      */
     public function executeBridgeCommand(string $sourceDistributor, string $command, array $args, Controller $controller, ClosureLoader $closureLoader): mixed
     {
-        return $this->executeCommand(
-            $this->bridgeCommands,
-            $command,
-            $args,
-            $controller,
-            $closureLoader,
-            fn () => $controller->__onBridgeCall($sourceDistributor, $command),
-        );
+        return $this->executeBridgeChecked($sourceDistributor, $command, $args, $controller, $closureLoader)['value'];
+    }
+
+    /**
+     * Execute a bridge command through the __onBridgeCall gate and report the outcome.
+     *
+     * @param bool $containHook Swallow an exception thrown by __onError() (the HTTP bridge answers JSON)
+     *
+     * @return array{status: 'ok'|'denied'|'unknown'|'failed', value: mixed, error: ?Throwable}
+     */
+    public function executeBridgeChecked(string $sourceDistributor, string $command, array $args, Controller $controller, ClosureLoader $closureLoader, bool $containHook = false): array
+    {
+        return $this->dispatch($this->bridgeCommands, $command, $args, $controller, $closureLoader, fn () => $controller->__onBridgeCall($sourceDistributor, $command), $containHook);
     }
 
     /**

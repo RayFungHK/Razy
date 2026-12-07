@@ -540,7 +540,7 @@ class Distributor implements DistributorInterface
             // RZ-15: the test client keeps $_SESSION between its requests; the
             // native session would warn (CLI output already sent headers).
             $_SESSION ??= [];
-        } elseif (WEB_MODE) {
+        } elseif (WEB_MODE && !$this->requestResolver->isSessionless($this->urlQuery)) {
             \session_set_cookie_params([
                 'lifetime' => 0,
                 'path' => \defined('RELATIVE_COOKIE_PATH') ? RELATIVE_COOKIE_PATH : '/',

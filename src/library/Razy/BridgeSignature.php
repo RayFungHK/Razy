@@ -15,9 +15,10 @@ namespace Razy;
  * RAZY_BRIDGE_SECRET. Endpoint implementers that build their own HTTP bridge
  * transport call verifyPayload() on inbound requests and sign() on outbound.
  *
- * Replay stance: the ±window is intentionally small (default 60s); nonce-based
- * single-use replay protection needs shared state the framework does not
- * guarantee, so replays inside the window remain possible — keep the window tight.
+ * Replay stance: the ±window is intentionally small (default 60s); this envelope
+ * has no nonce store, so a replay inside the window is possible here. Calls that
+ * cross a network use the HTTP transport (Razy\Bridge\HttpEndpoint, R1), which
+ * signs the method, path and body bytes and accepts each nonce once.
  */
 class BridgeSignature
 {
@@ -91,6 +92,23 @@ class BridgeSignature
         $expected = self::sign($secret, $sourceDistributor, $module, $command, $args, $timestamp, $nonce);
 
         return \hash_equals($expected, $signature);
+    }
+
+    /**
+     * The envelope check of Module::executeBridgeChecked(): true when enforcement is
+     * off (RAZY_BRIDGE_SECRET unset), else whether $meta (['ts' => int, 'nonce' =>
+     * string, 'sig' => string]) signs this exact call.
+     */
+    public static function verifyMeta(string $sourceDistributor, string $module, string $command, array $args, array $meta): bool
+    {
+        $secret = self::secretFromEnv();
+        if ($secret === '') {
+            return true;
+        }
+
+        return isset($meta['ts'], $meta['nonce'], $meta['sig'])
+            && \is_int($meta['ts']) && \is_string($meta['nonce']) && \is_string($meta['sig'])
+            && self::verify($secret, $sourceDistributor, $module, $command, $args, $meta['ts'], $meta['nonce'], $meta['sig']);
     }
 
     /**

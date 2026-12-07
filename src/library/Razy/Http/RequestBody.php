@@ -26,6 +26,20 @@ final class RequestBody
     }
 
     /**
+     * R1: at most $max + 1 bytes of the raw body, so a caller can refuse an
+     * oversized body without reading all of it.
+     */
+    public static function rawUpTo(int $max): string
+    {
+        if (self::$override !== null) {
+            return \substr(self::$override, 0, $max + 1);
+        }
+        $raw = \file_get_contents('php://input', false, null, 0, $max + 1);
+
+        return \is_string($raw) ? $raw : '';
+    }
+
+    /**
      * RZ-15: make raw() return $body (null = read php://input again). For the test client.
      *
      * @internal

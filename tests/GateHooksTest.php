@@ -524,6 +524,38 @@ return function (string $msg = "x"): string {
         $this->assertNull($module->executeBridgeCommand('trusted@9.9.9', 'ping', ['hi'], $this->meta($env)));
     }
 
+    public function testBridgeCheckedSaysWhyThereIsNoValue(): void
+    {
+        $module = $this->createModule();
+        $controller = $this->createGateController($module);
+        $this->injectController($module, $controller);
+        $module->addBridgeCommand('ping', 'bridge/ping');
+
+        $this->assertSame(['ok', 'pong:hi'], $this->outcome($module->executeBridgeChecked('siteB@1.0.0', 'ping', ['hi'])));
+        $this->assertSame(['unknown', null], $this->outcome($module->executeBridgeChecked('siteB@1.0.0', 'nope', [])));
+        $controller->bridgeAllow = false;
+        $this->assertSame(['denied', null], $this->outcome($module->executeBridgeChecked('siteB@1.0.0', 'ping', ['hi'])));
+        $controller->bridgeAllow = true;
+        $controller->bridgeSeen = [];
+
+        // R1: the dist secret still gates the checked door, before __onBridgeCall
+        $this->setSecret();
+        $this->assertSame(['denied', null], $this->outcome($module->executeBridgeChecked('siteB@1.0.0', 'ping', ['hi'])));
+        $this->assertSame([], $controller->bridgeSeen);
+        $env = BridgeSignature::signedPayload(self::SECRET, 'siteB@1.0.0', $this->moduleCode($module), 'ping', ['hi']);
+        $this->assertSame(['ok', 'pong:hi'], $this->outcome($module->executeBridgeChecked('siteB@1.0.0', 'ping', ['hi'], $this->meta($env))));
+    }
+
+    /**
+     * @param array{status: string, value: mixed, error: mixed} $outcome
+     *
+     * @return array{0: string, 1: mixed}
+     */
+    private function outcome(array $outcome): array
+    {
+        return [$outcome['status'], $outcome['value']];
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private function setSecret(): void

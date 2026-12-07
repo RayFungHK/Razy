@@ -142,4 +142,23 @@ class BridgeSignatureTest extends TestCase
         $this->assertSame('', BridgeSignature::secretFromEnv());
         $this->assertFalse(BridgeSignature::isEnabled());
     }
+
+    public function testVerifyMetaIsOpenOnlyWithoutADistSecret(): void
+    {
+        unset($_ENV['RAZY_BRIDGE_SECRET'], $_SERVER['RAZY_BRIDGE_SECRET']);
+        \putenv('RAZY_BRIDGE_SECRET');
+        $this->assertTrue(BridgeSignature::verifyMeta('siteA', 'm', 'c', [], []), 'enforcement off: nothing to check');
+
+        $_ENV['RAZY_BRIDGE_SECRET'] = self::SECRET;
+        try {
+            $env = BridgeSignature::signedPayload(self::SECRET, 'siteA', 'm', 'c', ['x']);
+            $meta = ['ts' => $env['ts'], 'nonce' => $env['nonce'], 'sig' => $env['sig']];
+            $this->assertTrue(BridgeSignature::verifyMeta('siteA', 'm', 'c', ['x'], $meta));
+            $this->assertFalse(BridgeSignature::verifyMeta('siteA', 'm', 'c', ['y'], $meta));
+            $this->assertFalse(BridgeSignature::verifyMeta('siteA', 'm', 'c', ['x'], []));
+            $this->assertFalse(BridgeSignature::verifyMeta('siteA', 'm', 'c', ['x'], ['ts' => (string) $env['ts']] + $meta));
+        } finally {
+            unset($_ENV['RAZY_BRIDGE_SECRET']);
+        }
+    }
 }

@@ -19,6 +19,7 @@
 namespace Razy;
 
 use Closure;
+use Razy\Bridge\HttpEndpoint;
 use Razy\Contract\ContainerInterface;
 use Razy\Contract\DistributorInterface;
 use Razy\Contract\MiddlewareInterface;
@@ -661,44 +662,44 @@ class Module implements ModuleInterface
      * Execute a bridge command for cross-distributor calls.
      * Unlike API commands, bridge commands are designed for external distributor access.
      *
-     * Signature enforcement (2026 audit §S3): when RAZY_BRIDGE_SECRET is set, the
-     * call MUST carry a matching HMAC envelope in $meta (['ts'=>int,'nonce'=>string,
-     * 'sig'=>string]) — see BridgeSignature::signedPayload() for the sender side.
-     * Unsigned/failed calls are denied (null), closing the self-declared-source hole.
-     *
-     * @param string $sourceDistributor The identifier of the calling distributor
-     * @param string $command The bridge command
-     * @param array $args The arguments to pass
      * @param array $meta Signature envelope: ts/nonce/sig (required when RAZY_BRIDGE_SECRET is set)
      *
-     * @return mixed
+     * @return mixed The value, or null when unknown, denied or failed (executeBridgeChecked() tells which)
      *
      * @throws Throwable
      */
     public function executeBridgeCommand(string $sourceDistributor, string $command, array $args, array $meta = []): mixed
     {
-        $secret = BridgeSignature::secretFromEnv();
-
-        if ($secret !== '') {
-            $verified = isset($meta['ts'], $meta['nonce'], $meta['sig'])
-                && \is_int($meta['ts']) && \is_string($meta['nonce']) && \is_string($meta['sig'])
-                && BridgeSignature::verify(
-                    $secret,
-                    $sourceDistributor,
-                    $this->getModuleInfo()->getCode(),
-                    $command,
-                    $args,
-                    $meta['ts'],
-                    $meta['nonce'],
-                    $meta['sig'],
-                );
-
-            if (!$verified) {
-                return null;
-            }
+        if (!BridgeSignature::verifyMeta($sourceDistributor, $this->getModuleInfo()->getCode(), $command, $args, $meta)) {
+            return null;
         }
 
         return $this->commands->executeBridgeCommand($sourceDistributor, $command, $args, $this->controller, $this->closureLoader);
+    }
+
+    /**
+     * Run a bridge command through the __onBridgeCall gate and say what happened. When RAZY_BRIDGE_SECRET is set,
+     * $meta must sign the call (BridgeSignature::verifyMeta(), audit §S3); otherwise it is `denied` and nothing runs.
+     *
+     * @param bool $containHook Swallow an exception thrown by __onError() (the HTTP bridge answers JSON)
+     *
+     * @return array{status: 'ok'|'denied'|'unknown'|'failed', value: mixed, error: ?Throwable}
+     */
+    public function executeBridgeChecked(string $sourceDistributor, string $command, array $args, array $meta = [], bool $containHook = false): array
+    {
+        if (!BridgeSignature::verifyMeta($sourceDistributor, $this->getModuleInfo()->getCode(), $command, $args, $meta)) {
+            return ['status' => CommandRegistry::STATUS_DENIED, 'value' => null, 'error' => null];
+        }
+
+        return $this->commands->executeBridgeChecked($sourceDistributor, $command, $args, $this->controller, $this->closureLoader, $containHook);
+    }
+
+    /** R1: answer signed bridge calls over HTTP for this dist, at the endpoint's path, without a session (docs/bridge-http.md). */
+    public function serveBridgeHttp(HttpEndpoint $endpoint): static
+    {
+        $this->distributor->getRequestResolver()->addSessionless($endpoint->resolver($this->distributor->getRegistry()), $this->getModuleInfo()->getCode() . '#bridge-http', $endpoint->path());
+
+        return $this;
     }
 
     /**
