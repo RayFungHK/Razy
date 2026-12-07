@@ -38,6 +38,16 @@ class EventDispatcher implements EventDispatcherInterface
     private array $observers = [];
 
     /**
+     * Close every output buffer above `$level`, passing its content down or dropping it.
+     */
+    private static function closeBuffers(int $level, bool $keep): void
+    {
+        while (\ob_get_level() > $level) {
+            $keep ? \ob_end_flush() : \ob_end_clean();
+        }
+    }
+
+    /**
      * Register a listener for an event from another module.
      *
      * @param string $event Event name in format 'vendor/module:event_name'
@@ -132,6 +142,12 @@ class EventDispatcher implements EventDispatcherInterface
     /**
      * Fire an event and contain a throw: no __onError() call, no error page.
      *
+     * The listener runs in its own output buffer. On success whatever it printed (and any
+     * buffer it left open) passes through to the caller's buffer in order; on a throw the
+     * partial output is dropped and the buffer level is restored, so the caller's response
+     * is untouched. A `flush()` inside the listener is therefore held until it returns.
+     * `exit()` and engine fatals are not Throwables and are not contained.
+     *
      * The caller (EventEmitter in isolated mode) reports the error and moves on
      * to the next listener; the listener's slot is null.
      *
@@ -139,9 +155,17 @@ class EventDispatcher implements EventDispatcherInterface
      */
     public function fireEventIsolated(string $moduleCode, string $event, array $args, Controller $controller, ClosureLoader $closureLoader): array
     {
+        $level = \ob_get_level();
+        \ob_start();
+
         try {
-            return ['value' => $this->invokeListener($moduleCode, $event, $args, $controller, $closureLoader), 'error' => null];
+            $value = $this->invokeListener($moduleCode, $event, $args, $controller, $closureLoader);
+            self::closeBuffers($level, true);
+
+            return ['value' => $value, 'error' => null];
         } catch (Throwable $exception) {
+            self::closeBuffers($level, false);
+
             return ['value' => null, 'error' => $exception];
         }
     }

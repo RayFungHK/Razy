@@ -783,6 +783,8 @@ class Module implements ModuleInterface
 
     /**
      * Trigger the event; a listener's throw goes to its controller's __onError().
+     *
+     * @throws Throwable
      */
     public function fireEvent(string $moduleCode, string $event, array $args): mixed
     {

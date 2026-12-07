@@ -225,6 +225,26 @@ class EventListenerIsolationTest extends TestCase
         $this->assertSame('outer boom', $outer->getFailures()[0]['error']->getMessage());
     }
 
+    public function testNestedNonIsolatedTriggerInsideAnIsolatedListenerStillUsesOnError(): void
+    {
+        $this->addListener('vendor/bad', 'inner', static function (): never {
+            throw new RuntimeException('inner boom');
+        });
+        $inner = null;
+        $this->addListener('vendor/outer', 'outer', function () use (&$inner): string {
+            $inner = $this->emitter('inner')->resolve();
+
+            return 'outer done';
+        });
+
+        $outer = $this->emitter('outer')->isolate()->resolve();
+
+        $this->assertSame(['outer done'], $outer->getAllResponse());
+        $this->assertSame([], $outer->getFailures());
+        $this->assertSame(['inner'], $this->onErrorCalls(), 'per emitter: the inner trigger did not opt in');
+        $this->assertSame([], $inner->getFailures());
+    }
+
     public function testIsolateFalseRestoresTheDefault(): void
     {
         $this->addListener('vendor/bad', 'save', static function (): never {

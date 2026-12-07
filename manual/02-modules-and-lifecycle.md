@@ -254,12 +254,17 @@ failed listener is tolerable, ask the emitter to contain it:
 ```php
 $emitter = $this->trigger('order_placed')->isolate()->resolve($orderData);
 $responses = $emitter->getAllResponse();   // a failed listener's slot is null, order unchanged
-foreach ($emitter->getFailures() as $f) {  // ['source', 'event', 'listener', 'error', 'error_id']
+foreach ($emitter->getFailures() as $f) {  // ['source', 'event', 'listener', 'slot', 'error', 'error_id']
     // each was already reported through ErrorReporter with the module code and the event
 }
 ```
 
 Isolated, `__onError()` is not called for the contained throw and the response is untouched.
+`slot` is the index into `getAllResponse()`, so a failed slot is told from a listener that
+returned `null`; `getFailures()` holds the last `resolve()` only. Each isolated listener runs in
+its own output buffer: its output reaches the caller's buffer when it returns and is dropped when
+it throws, so a `flush()` inside it is held until it returns. Only a `Throwable` is contained:
+`exit()` and engine fatals (memory, time limit) still end the request.
 Isolation covers listeners only, not `observe()` callbacks, and is per emitter (a listener's
 own nested `trigger()` chooses for itself).
 

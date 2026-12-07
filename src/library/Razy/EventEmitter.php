@@ -39,7 +39,7 @@ class EventEmitter
     /** @var bool Contain a throwing listener instead of calling its __onError() hook */
     private bool $isolated = false;
 
-    /** @var list<array{source: string, event: string, listener: string, error: Throwable, error_id: string}> Listener failures of the last isolated resolve() */
+    /** @var list<array{source: string, event: string, listener: string, slot: int, error: Throwable, error_id: string}> Listener failures of the last resolve() */
     private array $failures = [];
 
     /**
@@ -72,10 +72,12 @@ class EventEmitter
      * rethrows stops the remaining listeners. That default is what a consumer may rely on to
      * fail closed, so it stays.
      *
-     * Isolated, each listener runs on its own: a throw (any Throwable) is reported through
+     * Isolated, each listener runs on its own: a throw (any Throwable; not `exit()` or an engine fatal) is reported through
      * {@see ErrorReporter} with the listener's module code and the event, that listener's
      * slot in {@see getAllResponse()} is null (the callback still sees null), `__onError()`
      * is not called, the response is not touched and the other listeners run in order.
+     * Each listener runs in its own output buffer: its output reaches the caller's buffer when
+     * it returns and is dropped when it throws, so a `flush()` inside it is held until then.
      * {@see getFailures()} lists what failed. An exception thrown by the callback itself
      * is the caller's and still propagates.
      *
@@ -91,9 +93,11 @@ class EventEmitter
     }
 
     /**
-     * Listeners that failed in the last isolated resolve(), in dispatch order.
+     * Listeners that failed in the last resolve() (empty for a default one), in dispatch order.
+     * `slot` is the index of the listener's entry in {@see getAllResponse()}, which tells a
+     * failed slot from a listener that returned null.
      *
-     * @return list<array{source: string, event: string, listener: string, error: Throwable, error_id: string}>
+     * @return list<array{source: string, event: string, listener: string, slot: int, error: Throwable, error_id: string}>
      */
     public function getFailures(): array
     {
@@ -147,6 +151,6 @@ class EventEmitter
         $errorId = ErrorReporter::newErrorId();
         ErrorReporter::warn(\sprintf('[%s] event listener `%s` failed on `%s:%s` and was isolated', $errorId, $listenerCode, $sourceCode, $this->event));
         ErrorReporter::report($error, ['event' => $this->event, 'source_module' => $sourceCode, 'listener_module' => $listenerCode], $errorId);
-        $this->failures[] = ['source' => $sourceCode, 'event' => $this->event, 'listener' => $listenerCode, 'error' => $error, 'error_id' => $errorId];
+        $this->failures[] = ['source' => $sourceCode, 'event' => $this->event, 'listener' => $listenerCode, 'slot' => \count($this->responses), 'error' => $error, 'error_id' => $errorId];
     }
 }
