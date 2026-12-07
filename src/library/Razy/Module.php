@@ -782,18 +782,19 @@ class Module implements ModuleInterface
     }
 
     /**
-     * Trigger the event.
-     *
-     * @param string $event The event name
-     * @param array $args The arguments will pass to the listener
-     *
-     * @return mixed|null
+     * Trigger the event; a listener's throw goes to its controller's __onError().
      *
      * @throws Throwable
      */
     public function fireEvent(string $moduleCode, string $event, array $args): mixed
     {
         return $this->eventDispatcher->fireEvent($moduleCode, $event, $args, $this->controller, $this->closureLoader);
+    }
+
+    /** @return array{value: mixed, error: ?Throwable} listener outcome, a throw contained (EventEmitter::isolate()) */
+    public function fireEventIsolated(string $moduleCode, string $event, array $args): array
+    {
+        return $this->eventDispatcher->fireEventIsolated($moduleCode, $event, $args, $this->controller, $this->closureLoader);
     }
 
     public function fireObserver(string $moduleCode, string $event, array $args): mixed

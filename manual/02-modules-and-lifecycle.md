@@ -246,6 +246,37 @@ unsubscribes** (`readme.md` Core Concepts). Event names in the demos are namespa
 convention so `--dist` audits stay greppable. No cross-module shared state via event
 payloads by reference — send plain values (RZ-008).
 
+**A listener that throws.** By default the throw goes to that listener module's
+`__onError()`; the default hook replaces the caller's buffered response with the error page,
+and a hook that rethrows stops the later listeners (so a module can fail closed). Where a
+failed listener is tolerable, ask the emitter to contain it:
+
+```php
+$emitter = $this->trigger('order_placed')->isolate()->resolve($orderData);
+$responses = $emitter->getAllResponse();   // a failed listener's slot is null, order unchanged
+foreach ($emitter->getFailures() as $f) {  // ['source', 'event', 'listener', 'slot', 'error', 'error_id']
+    // each was already reported through ErrorReporter with the module code and the event
+}
+```
+
+Isolated, `__onError()` is not called for the contained throw and the response is untouched.
+`slot` is the index into `getAllResponse()`, so a failed slot is told from a listener that
+returned `null`; `getFailures()` holds the last `resolve()` only. Each isolated listener runs in
+its own output buffer: its output reaches the caller's buffer when it returns and is dropped when
+it throws, so a `flush()` inside it is held until it returns and all of its output is held in
+memory until then (do not isolate a listener that streams a large body). Only buffers the listener
+opens are managed: one it marks non-removable stays open, and closing more buffers than it
+opened (which would destroy the caller's) is not undone. Only a `Throwable` is contained:
+`exit()` and engine fatals (memory, time limit) still end the request.
+Isolation covers listeners only, not `observe()` callbacks, and is per emitter (a listener's
+own nested `trigger()` chooses for itself).
+
+Known limits: (1) a nested `trigger()` inside an isolated listener that does not opt in still goes
+to `__onError()`, and its error page is appended to the caller's body instead of replacing it
+(the default hook clears only the top buffer, which is the isolated listener's); call
+`isolate()` on the inner emitter too. (2) `slot` is valid only when `resolve()` returns: if the
+per-listener callback throws after a failure, `resolve()` exits before that response is appended.
+
 ⚠️ The readme/RZ-008 snippet `$this->trigger('post:onPublished', ['id' => …])` passes an
 array where the signature takes `?callable` (`Controller.php:339`) — use the
 `trigger()/resolve()/getAllResponse()` pattern above instead (drift list in

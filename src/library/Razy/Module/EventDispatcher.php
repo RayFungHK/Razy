@@ -38,6 +38,41 @@ class EventDispatcher implements EventDispatcherInterface
     private array $observers = [];
 
     /**
+     * Remove the top output buffer (flush or clean); an output callback may throw.
+     *
+     * @throws Throwable
+     */
+    private static function endBuffer(bool $keep): void
+    {
+        $keep ? @\ob_end_flush() : @\ob_end_clean();
+    }
+
+    /**
+     * Close every output buffer above `$level`, passing its content down or dropping it.
+     *
+     * Never spins: it stops as soon as PHP refuses to remove a buffer (a non-removable one,
+     * which stays open), whatever an error handler or an output callback does. Dropping never
+     * throws; a callback that throws while flushing (its buffer is gone) goes to the caller's catch.
+     */
+    private static function closeBuffers(int $level, bool $keep): void
+    {
+        while (($before = \ob_get_level()) > $level) {
+            try {
+                self::endBuffer($keep);
+            } catch (Throwable $exception) {
+                // a callback throw while flushing (buffer gone) goes to the caller's catch; a
+                // throw from the notice PHP raises for a buffer it refuses to remove is not one
+                if ($keep && \ob_get_level() < $before) {
+                    throw $exception;
+                }
+            }
+            if (\ob_get_level() >= $before) {
+                return;
+            }
+        }
+    }
+
+    /**
      * Register a listener for an event from another module.
      *
      * @param string $event Event name in format 'vendor/module:event_name'
@@ -106,6 +141,7 @@ class EventDispatcher implements EventDispatcherInterface
      *
      * If the listener is a string path, it resolves to either a direct controller method
      * or a closure file loaded via the ClosureLoader. If it's a Closure, it's invoked directly.
+     * A throw goes to the controller's __onError() hook (by default the error page).
      *
      * @param string $moduleCode The source module code
      * @param string $event The event name
@@ -120,30 +156,45 @@ class EventDispatcher implements EventDispatcherInterface
         $result = null;
 
         try {
-            if (isset($this->events[$moduleCode]) && \array_key_exists($event, $this->events[$moduleCode])) {
-                $path = $this->events[$moduleCode][$event];
-                if (\is_string($path)) {
-                    // String path: try direct controller method first, then load closure file
-                    $closure = null;
-                    if (!\str_contains($event, '/') && \method_exists($controller, $event)) {
-                        $closure = [$controller, $event];
-                    } elseif (($closure = $closureLoader->getClosure($path, $controller)) !== null) {
-                        $closure = $closure->bindTo($controller);
-                    }
-
-                    if ($closure) {
-                        $result = \call_user_func_array($closure, $args);
-                    }
-                } else {
-                    // Closure path: invoke directly as a callable
-                    $result = \call_user_func_array($path, $args);
-                }
-            }
+            $result = $this->invokeListener($moduleCode, $event, $args, $controller, $closureLoader);
         } catch (Throwable $exception) {
             $controller->__onError($event, $exception);
         }
 
         return $result;
+    }
+
+    /**
+     * Fire an event and contain a throw: no __onError() call, no error page.
+     *
+     * The listener runs in its own output buffer. On success whatever it printed (and any
+     * buffer it left open) passes through to the caller's buffer in order; on a throw the
+     * partial output is dropped and the buffer level is restored, so the caller's response
+     * is untouched. A `flush()` inside the listener is therefore held until it returns, and all of
+     * its output is held in memory until then. Only buffers the listener opens are managed; one it marks
+     * non-removable stays open.
+     * `exit()` and engine fatals are not Throwables and are not contained.
+     *
+     * The caller (EventEmitter in isolated mode) reports the error and moves on
+     * to the next listener; the listener's slot is null.
+     *
+     * @return array{value: mixed, error: ?Throwable}
+     */
+    public function fireEventIsolated(string $moduleCode, string $event, array $args, Controller $controller, ClosureLoader $closureLoader): array
+    {
+        $level = \ob_get_level();
+        \ob_start();
+
+        try {
+            $value = $this->invokeListener($moduleCode, $event, $args, $controller, $closureLoader);
+            self::closeBuffers($level, true);
+
+            return ['value' => $value, 'error' => null];
+        } catch (Throwable $exception) {
+            self::closeBuffers($level, false);
+
+            return ['value' => null, 'error' => $exception];
+        }
     }
 
     /**
@@ -201,5 +252,31 @@ class EventDispatcher implements EventDispatcherInterface
     {
         $this->events = [];
         $this->observers = [];
+    }
+
+    /**
+     * Resolve and call the registered listener; an exception propagates.
+     */
+    private function invokeListener(string $moduleCode, string $event, array $args, Controller $controller, ClosureLoader $closureLoader): mixed
+    {
+        if (!isset($this->events[$moduleCode]) || !\array_key_exists($event, $this->events[$moduleCode])) {
+            return null;
+        }
+
+        $path = $this->events[$moduleCode][$event];
+        if (!\is_string($path)) {
+            // Closure path: invoke directly as a callable
+            return \call_user_func_array($path, $args);
+        }
+
+        // String path: try direct controller method first, then load closure file
+        $closure = null;
+        if (!\str_contains($event, '/') && \method_exists($controller, $event)) {
+            $closure = [$controller, $event];
+        } elseif (($closure = $closureLoader->getClosure($path, $controller)) !== null) {
+            $closure = $closure->bindTo($controller);
+        }
+
+        return $closure ? \call_user_func_array($closure, $args) : null;
     }
 }
