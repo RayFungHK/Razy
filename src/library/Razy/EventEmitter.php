@@ -77,7 +77,9 @@ class EventEmitter
      * slot in {@see getAllResponse()} is null (the callback still sees null), `__onError()`
      * is not called, the response is not touched and the other listeners run in order.
      * Each listener runs in its own output buffer: its output reaches the caller's buffer when
-     * it returns and is dropped when it throws, so a `flush()` inside it is held until then.
+     * it returns and is dropped when it throws, so a `flush()` inside it is held until then and all of
+     * its output is held in memory until it returns. Only buffers the listener opens are managed
+     * (one it marks non-removable stays open; closing more buffers than it opened is not undone).
      * {@see getFailures()} lists what failed. An exception thrown by the callback itself
      * is the caller's and still propagates.
      *

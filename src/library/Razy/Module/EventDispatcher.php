@@ -38,12 +38,35 @@ class EventDispatcher implements EventDispatcherInterface
     private array $observers = [];
 
     /**
+     * Remove the top output buffer (flush or clean); an output callback may throw.
+     *
+     * @throws Throwable
+     */
+    private static function endBuffer(bool $keep): void
+    {
+        $keep ? @\ob_end_flush() : @\ob_end_clean();
+    }
+
+    /**
      * Close every output buffer above `$level`, passing its content down or dropping it.
+     *
+     * Never spins: it stops as soon as PHP refuses to remove a buffer (a non-removable one,
+     * which stays open), whatever an error handler or an output callback does. Dropping never
+     * throws; a callback that throws while flushing goes to the caller's catch.
      */
     private static function closeBuffers(int $level, bool $keep): void
     {
-        while (\ob_get_level() > $level) {
-            $keep ? \ob_end_flush() : \ob_end_clean();
+        while (($before = \ob_get_level()) > $level) {
+            try {
+                self::endBuffer($keep);
+            } catch (Throwable $exception) {
+                if ($keep) {
+                    throw $exception;
+                }
+            }
+            if (\ob_get_level() >= $before) {
+                return;
+            }
         }
     }
 
@@ -145,7 +168,9 @@ class EventDispatcher implements EventDispatcherInterface
      * The listener runs in its own output buffer. On success whatever it printed (and any
      * buffer it left open) passes through to the caller's buffer in order; on a throw the
      * partial output is dropped and the buffer level is restored, so the caller's response
-     * is untouched. A `flush()` inside the listener is therefore held until it returns.
+     * is untouched. A `flush()` inside the listener is therefore held until it returns, and all of
+     * its output is held in memory until then. Only buffers the listener opens are managed; one it marks
+     * non-removable stays open.
      * `exit()` and engine fatals are not Throwables and are not contained.
      *
      * The caller (EventEmitter in isolated mode) reports the error and moves on

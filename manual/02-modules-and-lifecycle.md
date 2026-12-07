@@ -263,7 +263,10 @@ Isolated, `__onError()` is not called for the contained throw and the response i
 `slot` is the index into `getAllResponse()`, so a failed slot is told from a listener that
 returned `null`; `getFailures()` holds the last `resolve()` only. Each isolated listener runs in
 its own output buffer: its output reaches the caller's buffer when it returns and is dropped when
-it throws, so a `flush()` inside it is held until it returns. Only a `Throwable` is contained:
+it throws, so a `flush()` inside it is held until it returns and all of its output is held in
+memory until then (do not isolate a listener that streams a large body). Only buffers the listener
+opens are managed: one it marks non-removable stays open, and closing more buffers than it
+opened (which would destroy the caller's) is not undone. Only a `Throwable` is contained:
 `exit()` and engine fatals (memory, time limit) still end the request.
 Isolation covers listeners only, not `observe()` callbacks, and is per emitter (a listener's
 own nested `trigger()` chooses for itself).
