@@ -271,6 +271,12 @@ opened (which would destroy the caller's) is not undone. Only a `Throwable` is c
 Isolation covers listeners only, not `observe()` callbacks, and is per emitter (a listener's
 own nested `trigger()` chooses for itself).
 
+Known limits: (1) a nested `trigger()` inside an isolated listener that does not opt in still goes
+to `__onError()`, and its error page is appended to the caller's body instead of replacing it
+(the default hook clears only the top buffer, which is the isolated listener's); call
+`isolate()` on the inner emitter too. (2) `slot` is valid only when `resolve()` returns: if the
+per-listener callback throws after a failure, `resolve()` exits before that response is appended.
+
 ⚠️ The readme/RZ-008 snippet `$this->trigger('post:onPublished', ['id' => …])` passes an
 array where the signature takes `?callable` (`Controller.php:339`) — use the
 `trigger()/resolve()/getAllResponse()` pattern above instead (drift list in

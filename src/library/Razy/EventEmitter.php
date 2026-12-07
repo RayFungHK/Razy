@@ -80,6 +80,12 @@ class EventEmitter
      * it returns and is dropped when it throws, so a `flush()` inside it is held until then and all of
      * its output is held in memory until it returns. Only buffers the listener opens are managed
      * (one it marks non-removable stays open; closing more buffers than it opened is not undone).
+     *
+     * Known limits: a nested `trigger()` inside an isolated listener that does not opt in still goes
+     * to `__onError()`, and its error page is appended to the caller's body (the default hook
+     * clears only the top buffer, the listener's own); isolate the inner emitter too. `slot` in
+     * {@see getFailures()} is valid only when `resolve()` returns: if the per-listener callback
+     * throws after a failure, `resolve()` exits before that response is appended.
      * {@see getFailures()} lists what failed. An exception thrown by the callback itself
      * is the caller's and still propagates.
      *

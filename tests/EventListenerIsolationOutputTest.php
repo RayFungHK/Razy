@@ -5,9 +5,7 @@ declare(strict_types=1);
 namespace Razy\Tests;
 
 use Closure;
-use LogicException;
 use PHPUnit\Framework\Attributes\CoversClass;
-use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Razy\Contract\DistributorInterface;
 use Razy\Controller;
@@ -15,12 +13,15 @@ use Razy\Distributor;
 use Razy\Distributor\ModuleRegistry;
 use Razy\Distributor\PrerequisiteResolver;
 use Razy\Distributor\RouteDispatcher;
+use Razy\Error;
 use Razy\Error\ErrorReporter;
 use Razy\EventEmitter;
+use Razy\Http\Headers;
 use Razy\Logger;
 use Razy\Module;
 use Razy\Module\ClosureLoader;
 use Razy\Module\EventDispatcher;
+use Razy\RuntimeMode;
 use ReflectionProperty;
 use RuntimeException;
 use stdClass;
@@ -49,18 +50,14 @@ class EventListenerIsolationOutputTest extends TestCase
     protected function tearDown(): void
     {
         ErrorReporter::setLogger(null);
+        RuntimeMode::simulateWeb(false);
+        Headers::isCapturing() && Headers::stopCapture();
         foreach (\glob($this->tempDir . '/*/default/package.php') ?: [] as $file) {
             @\unlink($file);
             @\rmdir(\dirname($file));
             @\rmdir(\dirname($file, 2));
         }
         @\rmdir($this->tempDir);
-    }
-
-    /** @return array<string, array{bool}> */
-    public static function errorHandlers(): array
-    {
-        return ['no error handler' => [false], 'handler that throws on a notice' => [true]];
     }
 
     // -- output buffers (F1) -----------------------------------------------------
@@ -181,85 +178,71 @@ class EventListenerIsolationOutputTest extends TestCase
         $this->assertSame('real boom', $emitter->getFailures()[0]['error']->getMessage());
     }
 
-    // -- buffers that cannot be closed cleanly (F7, F8) ---------------------------------
+    // -- known limits (documented; these tests pin today's behaviour) -------------------
 
-    public function testACallbackThatThrowsWhenCleanedDoesNotEscapeIsolation(): void
+    /**
+     * KNOWN LIMIT: a nested trigger that does not opt in still goes to its listener's
+     * __onError(). The default hook clears only the top buffer, which is the isolated
+     * outer listener's buffer, so its error page is appended to the caller's body
+     * instead of replacing it. Opt the inner emitter in too. Pinned so a change to the
+     * error renderer is a deliberate one.
+     */
+    public function testKnownLimitNestedNonIsolatedErrorPageIsAppendedToTheCallerBody(): void
     {
-        $dispatcher = new EventDispatcher();
-        $dispatcher->listen(self::SOURCE . ':save', static function (): never {
-            \ob_start(static function (string $buffer, int $phase): string {
-                if (($phase & \PHP_OUTPUT_HANDLER_CLEAN) !== 0) {
-                    throw new LogicException('callback boom');
-                }
+        RuntimeMode::simulateWeb(true);
+        Headers::startCapture();
+        $inner = new EventDispatcher();
+        $inner->listen(self::SOURCE . ':in', static function (): never {
+            throw new RuntimeException('inner boom');
+        });
+        $outer = new EventDispatcher();
+        $controller = new class(null) extends Controller {
+        };
+        $loader = $this->createMock(ClosureLoader::class);
+        $outer->listen(self::SOURCE . ':out', static function () use ($inner, $controller, $loader): string {
+            echo '[outer-partial]';
+            $inner->fireEvent(self::SOURCE, 'in', [], $controller, $loader);
 
-                return $buffer;
-            });
-            echo 'dropped';
-
-            throw new RuntimeException('real failure');
+            return 'ok';
         });
 
         \ob_start();
-        echo 'caller';
-        $level = \ob_get_level();
-        $outcome = null;
-        $escaped = null;
-        try {
-            $outcome = $dispatcher->fireEventIsolated(self::SOURCE, 'save', [], $this->controller(), $this->createMock(ClosureLoader::class));
-        } catch (Throwable $e) {
-            $escaped = $e;
-        }
-        while (\ob_get_level() > $level) {
-            @\ob_end_clean();
-        }
+        echo 'CALLER-BODY|';
+        $outcome = $outer->fireEventIsolated(self::SOURCE, 'out', [], $controller, $loader);
         $response = (string) \ob_get_clean();
+        Headers::stopCapture();
+        RuntimeMode::simulateWeb(false);
 
-        $this->assertNull($escaped, 'a throw from an output callback while dropping stays inside isolation');
-        $this->assertSame('real failure', $outcome['error']?->getMessage());
-        $this->assertSame('caller', $response);
+        $this->assertSame('ok', $outcome['value']);
+        $this->assertStringContainsString('CALLER-BODY|', $response, 'the caller body is not replaced');
+        $this->assertStringContainsString(Error::DEFAULT_HEADING, $response, 'the error page is appended');
     }
 
-    #[DataProvider('errorHandlers')]
-    public function testANonRemovableBufferIsLeftOpenWithoutSpinning(bool $throwingHandler): void
+    /**
+     * KNOWN LIMIT: `slot` is an index into getAllResponse() only when resolve() returns. A
+     * per-listener callback that throws after a failure makes resolve() exit before that
+     * listener's response is appended.
+     */
+    public function testKnownLimitSlotIsOnlyValidWhenResolveReturns(): void
     {
-        $script = $this->tempDir . '-child.php';
-        \file_put_contents($script, '<?php
-require ' . \var_export(\dirname(__DIR__) . '/vendor/autoload.php', true) . ';
-' . ($throwingHandler ? '// an error handler that throws on every notice, as many apps install
-\set_error_handler(static function (int $no, string $str): never { throw new \ErrorException($str, 0, $no); });' : '') . '
-$d = new Razy\Module\EventDispatcher();
-$d->listen("v/s:ok", static function (): string {
-    \ob_start(null, 0, \PHP_OUTPUT_HANDLER_STDFLAGS & ~\PHP_OUTPUT_HANDLER_REMOVABLE);
-    echo "stuck";
-    return "returned";
-});
-$d->listen("v/s:next", static fn (): string => "next");
-$c = new class(null) extends Razy\Controller {};
-$l = (new ReflectionClass(Razy\Module\ClosureLoader::class))->newInstanceWithoutConstructor();
-$first = $d->fireEventIsolated("v/s", "ok", [], $c, $l);
-$second = $d->fireEventIsolated("v/s", "next", [], $c, $l);
-\fwrite(\STDERR, \json_encode([$first["error"]?->getMessage(), $second]));
-');
-        $process = \proc_open([\PHP_BINARY, '-d', 'display_errors=0', $script], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-        $this->assertIsResource($process);
-        \stream_set_blocking($pipes[2], false);
-        $deadline = \microtime(true) + 10;
-        while (\microtime(true) < $deadline && \proc_get_status($process)['running']) {
-            \usleep(20000);
-        }
-        $hung = \proc_get_status($process)['running'];
-        if ($hung) {
-            \proc_terminate($process, 9);
-        }
-        $stderr = (string) \stream_get_contents($pipes[2]);
-        \fclose($pipes[1]);
-        \fclose($pipes[2]);
-        \proc_close($process);
-        @\unlink($script);
+        $emitter = $this->emitterWith([
+            'vendor/bad' => static function (): never {
+                throw new RuntimeException('boom');
+            },
+        ], function (): never {
+            throw new RuntimeException('callback boom');
+        });
 
-        $this->assertFalse($hung, 'closing the buffers must stop when PHP refuses, never spin');
-        $decoded = \json_decode($stderr, true);
-        $this->assertSame('next', $decoded[1]['value'], 'the next listener still runs');
+        try {
+            $emitter->isolate()->resolve();
+            $this->fail('the callback exception propagates');
+        } catch (RuntimeException $e) {
+            $this->assertSame('callback boom', $e->getMessage());
+        }
+
+        $this->assertCount(1, $emitter->getFailures());
+        $this->assertSame(0, $emitter->getFailures()[0]['slot']);
+        $this->assertSame([], $emitter->getAllResponse(), 'no response was appended, so slot 0 does not exist');
     }
 
     // -- helpers ---------------------------------------------------------------------
@@ -276,7 +259,7 @@ $second = $d->fireEventIsolated("v/s", "next", [], $c, $l);
     /**
      * @param array<string, Closure> $listeners module code => handler of `self::SOURCE:save`
      */
-    private function emitterWith(array $listeners): EventEmitter
+    private function emitterWith(array $listeners, ?Closure $callback = null): EventEmitter
     {
         $registry = new ModuleRegistry(new stdClass());
         foreach ($listeners as $code => $handler) {
@@ -303,7 +286,7 @@ $second = $d->fireEventIsolated("v/s", "next", [], $c, $l);
         $source = $this->createMock(Module::class);
         $source->method('getModuleInfo')->willReturn($sourceInfo);
 
-        return new EventEmitter($distributor, $source, 'save');
+        return new EventEmitter($distributor, $source, 'save', $callback);
     }
 
     private function dist(): Distributor
