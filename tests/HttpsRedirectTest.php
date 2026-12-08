@@ -342,6 +342,30 @@ final class HttpsRedirectTest extends TestCase
         $this->assertStringContainsString('landed', $plain['out']);
     }
 
+    public function testTheStreamProxyDoesNotLeaveHttpsAfterAPlainStart(): void
+    {
+        $viaHttps = self::$bases['http'] . '/?to=' . \rawurlencode($this->redirect($this->cleartext()));
+
+        $run = $this->drive('stream-proxy', $viaHttps);
+        $this->assertSame(StreamProxy::RESULT_FAILED, $run['result']);
+        $this->assertStringContainsString('insecure redirect refused (HTTPS required)', $run['log']);
+        $this->assertStringNotContainsString('landed', $run['out']);
+        $this->assertCount(1, $this->hits('https'));
+        $this->assertCount(1, $this->hits('http'), 'Only the plain start URL.');
+
+        $this->assertSame(StreamProxy::RESULT_COMPLETED, $this->drive('stream-proxy', $viaHttps, '1')['result']);
+    }
+
+    public function testAPlainHealthcheckFollowsNoRedirectEither(): void
+    {
+        $viaHttps = self::$bases['http'] . '/?to=' . \rawurlencode($this->redirect($this->cleartext()));
+
+        $this->assertFalse($this->drive('healthcheck', $viaHttps)['result']);
+        $this->assertSame([], $this->hits('https'));
+        $this->assertCount(1, $this->hits('http'));
+        $this->assertTrue($this->drive('healthcheck', $this->cleartext())['result']);
+    }
+
     public function testAnHttpsHealthcheckIsNotSentToPlainHttp(): void
     {
         $this->assertFalse($this->drive('healthcheck', $this->redirect($this->cleartext()))['result']);
@@ -367,15 +391,14 @@ final class HttpsRedirectTest extends TestCase
         $this->assertCount(1, $this->hits('http'));
     }
 
-    public function testStreamOptionsAreUntouchedWithTheOptInOrAPlainStartUrl(): void
+    public function testStreamOptionsAreUntouchedOnlyWithTheOptIn(): void
     {
         $options = ['http' => ['timeout' => 5, 'ignore_errors' => true]];
 
-        $this->assertSame($options, RedirectPolicy::streamOptions('https://example.test/', true, $options));
-        $this->assertSame($options, RedirectPolicy::streamOptions('http://example.test/', false, $options));
+        $this->assertSame($options, RedirectPolicy::streamOptions(true, $options));
         $this->assertSame(
             ['max_redirects' => 1, 'ignore_errors' => false, 'timeout' => 5],
-            RedirectPolicy::streamOptions('HTTPS://example.test/', false, $options)['http'],
+            RedirectPolicy::streamOptions(false, $options)['http'],
         );
     }
 
@@ -427,10 +450,12 @@ final class HttpsRedirectTest extends TestCase
     /** @return array<string, mixed> What tests/fixtures/https-redirect/driver.php printed */
     private function drive(string $path, string $url, string $optIn = ''): array
     {
+        // Quoted: in an unquoted INI value "~" is an operator, and a Windows temp path can hold one (RUNNER~1).
+        $certificate = "'" . self::$dir . "/cert.pem'";
         $cmd = [
             \PHP_BINARY,
-            '-d', 'curl.cainfo=' . self::$dir . '/cert.pem',
-            '-d', 'openssl.cafile=' . self::$dir . '/cert.pem',
+            '-d', 'curl.cainfo=' . $certificate,
+            '-d', 'openssl.cafile=' . $certificate,
             __DIR__ . '/fixtures/https-redirect/driver.php',
             $path, $url, $optIn, self::$dir,
         ];

@@ -31,10 +31,10 @@ use SensitiveParameter;
 final class RedirectPolicy
 {
     /**
-     * Whether the request leaves on HTTPS. For callers that also accept a plain
-     * HTTP start URL: such a request has no HTTPS to be taken off.
+     * Whether a hop is on HTTPS. For callers that also accept a plain HTTP start
+     * URL: the restriction begins with the first hop this is true for.
      */
-    public static function startsOnHttps(#[SensitiveParameter] string $url): bool
+    public static function isHttps(#[SensitiveParameter] string $url): bool
     {
         return \preg_match('~^https:~i', $url) === 1;
     }
@@ -53,7 +53,7 @@ final class RedirectPolicy
 
     /**
      * Context options for PHP's http wrapper. It cannot limit the protocol of a
-     * redirect, so an https URL without the opt-in follows none, and the 3xx is
+     * redirect at any hop, so without the opt-in none is followed, and the 3xx is
      * a failed read. `ignore_errors` is off there: with it on, the wrapper
      * returns the 3xx body when it hits the redirect limit.
      *
@@ -61,9 +61,9 @@ final class RedirectPolicy
      *
      * @return array<string, mixed>
      */
-    public static function streamOptions(#[SensitiveParameter] string $url, bool $allowInsecure, array $options = []): array
+    public static function streamOptions(bool $allowInsecure, array $options = []): array
     {
-        if (!$allowInsecure && self::startsOnHttps($url)) {
+        if (!$allowInsecure) {
             $options['http'] = ['max_redirects' => 1, 'ignore_errors' => false] + ($options['http'] ?? []);
         }
 

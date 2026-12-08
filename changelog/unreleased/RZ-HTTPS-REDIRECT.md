@@ -8,14 +8,14 @@ cleartext. Fix the server or the URL. For a trusted local mirror only, opt in as
 | Path | Without the opt-in | Opt-in | What the caller sees |
 |---|---|---|---|
 | `HttpClient` (and what uses it: `OAuth2`, `Office365SSO`, `Security\OAuth\*` and the `oauth` module, `RepoInstaller`, `RepositoryManager`, `PackageManager\HttpTransport`, `install` / `search` / `pkg` / `sync` / `publish`) | every redirect must go to HTTPS, at every hop | `allowInsecureTransport(true)` or `RAZY_ALLOW_INSECURE_TRANSPORT` | `HttpTransportException`: `Insecure redirect refused (HTTPS required) for <METHOD> <host> — …` (errno `CURLE_UNSUPPORTED_PROTOCOL`), not retried |
-| `SSE\StreamProxy` (`SSE::proxy()`) | an `https` upstream may only redirect to HTTPS | `RAZY_ALLOW_INSECURE_TRANSPORT` | `RESULT_FAILED`; the warning reads `upstream <host> failed: insecure redirect refused (HTTPS required)` |
-| `PackageRunner` dependency healthcheck | an `https` URL follows no redirect | `RAZY_ALLOW_INSECURE_TRANSPORT` | unchanged: a 3xx never counted as healthy |
-| `install` disclaimer / terms fetch on a PHP without curl | an `https` URL follows no redirect | `RAZY_ALLOW_INSECURE_TRANSPORT` or `PackageManager::$allowInsecureTransport` | the file reads as missing |
+| `SSE\StreamProxy` (`SSE::proxy()`) | once a hop is on `https`, redirects may only go to HTTPS | `RAZY_ALLOW_INSECURE_TRANSPORT` | `RESULT_FAILED`; the warning reads `upstream <host> failed: insecure redirect refused (HTTPS required)` |
+| `PackageRunner` dependency healthcheck | no redirect is followed | `RAZY_ALLOW_INSECURE_TRANSPORT` | unchanged: a 3xx never counted as healthy |
+| `install` disclaimer / terms fetch on a PHP without curl | no redirect is followed | `RAZY_ALLOW_INSECURE_TRANSPORT` or `PackageManager::$allowInsecureTransport` | the file reads as missing |
 
 - The message names the host of the URL the request started with, not the redirect target.
 - PHP's stream wrapper cannot limit a redirect's protocol, so the last two follow no redirect at all, to HTTPS included.
-- `StreamProxy`, the healthcheck and the curl-less fetch accept a plain `http://` start URL without an opt-in, as
-  before; such a request has no HTTPS to leave, and its redirects are unchanged.
+- `StreamProxy` and the healthcheck accept a plain `http://` start URL without an opt-in, as before. `StreamProxy` still
+  follows its redirects from HTTP to HTTP or HTTPS, but not from HTTPS back to HTTP.
 - For `HttpClient`, `withCurlOption()` and `beforeSending()` cannot widen the redirect protocols without the opt-in.
   A caller's cURL callback that calls `curl_setopt()` during the transfer still can.
 - With the opt-in on, and with `withoutRedirects()`, nothing changes.
@@ -25,9 +25,10 @@ cleartext. Fix the server or the URL. For a trusted local mirror only, opt in as
 **If you set only the flag and a download is redirected from HTTPS to HTTP, it now fails:** set the variable.
 
 ## Where the reason is not shown
-These already reduced every transport failure to a plain failure, and do so for a refused redirect:
-`PackageManager\HttpTransport` (`false`), `RepoInstaller`'s existence checks (a custom URL reads as not accessible)
-and the `install` command's disclaimer / terms fetch (treated as no file).
+These already hid the reason of every transport failure, and do so for a refused redirect: `PackageManager\HttpTransport`
+(`null` or `false`), `RepoInstaller`'s GitHub API lookups and existence checks (a custom URL reads as not accessible), the
+`install` command's disclaimer / terms fetch (treated as no file), the `Office365SSO` profile photo (`null`) and the
+GitHub provider's e-mail lookup.
 
 ## Not covered
 - A custom `ClientInterface` or `PackageTransportInterface` decides its own redirects.

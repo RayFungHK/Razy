@@ -810,8 +810,8 @@ class PackageRunner
      */
     private function httpCheck(string $url): bool
     {
-        // Without the opt-in an https check follows no redirect.
-        $ctx = \stream_context_create(RedirectPolicy::streamOptions($url, ArchiveSafety::insecureTransportOptIn(), [
+        // Without the opt-in no redirect is followed; a 3xx is never healthy either way.
+        $ctx = \stream_context_create(RedirectPolicy::streamOptions(ArchiveSafety::insecureTransportOptIn(), [
             'http' => ['method' => 'GET', 'timeout' => 5, 'ignore_errors' => true],
         ]));
 

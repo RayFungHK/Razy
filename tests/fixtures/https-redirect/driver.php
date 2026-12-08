@@ -62,7 +62,7 @@ switch ($path) {
 
     case 'stream-wrapper':
         // What the curl-less fallback of the `install` command does.
-        $options = RedirectPolicy::streamOptions($url, $optIn === '1', stream_context_get_options(stream_context_get_default()));
+        $options = RedirectPolicy::streamOptions($optIn === '1', stream_context_get_options(stream_context_get_default()));
         $result['result'] = @file_get_contents($url, false, stream_context_create($options));
 
         break;

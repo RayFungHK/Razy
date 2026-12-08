@@ -52,7 +52,7 @@ return function (string $repository = '', string $targetPath = '', ...$options) 
             return false;
         }
         if (!\function_exists('curl_init')) {
-            $context = RedirectPolicy::streamOptions($url, PackageVerifier::insecureTransportAllowed(), \stream_context_get_options(\stream_context_get_default()));
+            $context = RedirectPolicy::streamOptions(PackageVerifier::insecureTransportAllowed(), \stream_context_get_options(\stream_context_get_default()));
 
             return @\file_get_contents($url, false, \stream_context_create($context));
         }
