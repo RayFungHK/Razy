@@ -259,7 +259,7 @@ own handler sets it after `boot()`. Chaining is a follow-up, not part of this en
       and `deploy/Dockerfile.worker` today; verify `USER` is present in any derived image
 - [ ] **Real webserver** (FrankenPHP/Caddy pattern above), HTTPS terminated at Caddy, HSTS
 - [ ] `config.inc.php` `'debug' => false` (the shipped default is already `false` — keep it)
-- [ ] Secrets from environment via the global `env()` helper
+- [ ] Secrets from environment via the `Razy\env()` helper
       (`src/system/bootstrap.inc.php:294`) — note there is **no `RZY__*` auto-override
       layer** despite the readme security-table claim (drift, see [README](README.md));
       config stays PHP `return`-arrays, so generate them at container entrypoint if needed

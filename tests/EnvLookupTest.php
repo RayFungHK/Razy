@@ -191,6 +191,26 @@ final class EnvLookupTest extends TestCase
     }
 
     #[DataProvider('sources')]
+    public function testBridgeSecretIsReadFromEverySource(string $source): void
+    {
+        $this->setIn($source, 'RAZY_BRIDGE_SECRET', 'from-source');
+
+        $this->assertSame('from-source', BridgeSignature::secretFromEnv());
+    }
+
+    /** An empty .env placeholder must not switch enforcement off for a secret set after boot. */
+    public function testBridgeSecretSetInEnvAfterBootWinsOverTheEnvFile(): void
+    {
+        $this->setIn('file', 'RAZY_BRIDGE_SECRET', '');
+        $this->assertFalse(BridgeSignature::isEnabled());
+
+        $_ENV['RAZY_BRIDGE_SECRET'] = 'set-after-boot';
+
+        $this->assertSame('set-after-boot', BridgeSignature::secretFromEnv());
+        $this->assertFalse(BridgeSignature::verifyMeta('dist', 'vendor/module', 'command', [], []), 'an unsigned call is refused');
+    }
+
+    #[DataProvider('sources')]
     public function testOAuthFlowReadsItsVariablesFromEverySource(string $source): void
     {
         foreach (self::OAUTH_NAMES as $name) {
