@@ -130,6 +130,14 @@ final class HttpVerifier
     }
 
     /**
+     * R1b: this verifier's clock, in Unix seconds (the `now` of the built-in ping).
+     */
+    public function now(): int
+    {
+        return ($this->clock)();
+    }
+
+    /**
      * Verify a request and use up its nonce.
      *
      * @param string $method Upper-case request method

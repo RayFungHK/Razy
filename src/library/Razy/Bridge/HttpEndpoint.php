@@ -40,6 +40,14 @@ use Throwable;
  * prints is dropped, so an error page or trace never reaches the caller (unless
  * the handler itself closes the endpoint's output buffer: handlers are trusted
  * code). The dist starts no PHP session for the endpoint's path.
+ *
+ * R1b: a handler refuses with a typed outcome by throwing {@see BridgeRefusal}
+ * (`{"ok": false, "error": "refused", "kind": …}`); every 503 carries
+ * `Retry-After`; an answer over `maxResponseBytes` is refused as
+ * `result_too_large`, never cut; every answer has a `Content-Length`. The
+ * built-in `{"module": "razy", "command": "ping"}` answers the protocol and the
+ * server clock to any valid key. The error codes are the closed list
+ * {@see ERROR_CODES}.
  */
 final class HttpEndpoint
 {
@@ -48,6 +56,34 @@ final class HttpEndpoint
     public const DEFAULT_MAX_BODY = 1_048_576;
 
     public const MAX_BODY_LIMIT = 16_777_216;
+
+    /** R1b: largest encoded answer by default, and the range accepted */
+    public const DEFAULT_MAX_RESPONSE = 1_048_576;
+
+    public const MIN_RESPONSE_LIMIT = 1024;
+
+    public const MAX_RESPONSE_LIMIT = 16_777_216;
+
+    /** R1b: Retry-After of every 503, in seconds, by default, and the largest accepted */
+    public const DEFAULT_RETRY_AFTER = 2;
+
+    public const MAX_RETRY_AFTER = 3600;
+
+    /** R1b: the built-in call: no module code can be `razy` (a module code has a slash) */
+    public const BUILTIN_MODULE = 'razy';
+
+    public const PING_COMMAND = 'ping';
+
+    /**
+     * R1b: every `error` the endpoint can answer. Closed and additive-only; docs/bridge-http.md has the table.
+     *
+     * @var list<string>
+     */
+    public const ERROR_CODES = [
+        'method_not_allowed', 'malformed_request', 'unsupported_media_type', 'body_too_large', 'unauthorized',
+        'unavailable', 'bad_body', 'forbidden', 'unknown_command', 'refused', 'command_failed',
+        'unencodable_result', 'result_too_large',
+    ];
 
     /** A command name, as addBridgeCommand() accepts it */
     public const COMMAND_PATTERN = '/^[a-z]\w*$/Di';
@@ -61,20 +97,30 @@ final class HttpEndpoint
      * @param string $path Dist-relative path the endpoint answers
      * @param int $maxBodyBytes Largest body accepted (1 byte - 16 MiB)
      * @param Closure(BridgeRejection): void|null $onReject Told why a request was refused (log it; it holds no secret)
+     * @param int $maxResponseBytes Largest encoded answer (1 KiB - 16 MiB); a larger result is refused, not cut
+     * @param int $retryAfterSeconds Retry-After of every 503 (1-3600)
      *
-     * @throws ConfigurationException On a bad path or body limit
+     * @throws ConfigurationException On a bad path, body or response limit, or Retry-After
      */
     public function __construct(
         private readonly HttpVerifier $verifier,
         private readonly string $path = self::DEFAULT_PATH,
         private readonly int $maxBodyBytes = self::DEFAULT_MAX_BODY,
         private readonly ?Closure $onReject = null,
+        private readonly int $maxResponseBytes = self::DEFAULT_MAX_RESPONSE,
+        private readonly int $retryAfterSeconds = self::DEFAULT_RETRY_AFTER,
     ) {
         if (!\preg_match('/^(\/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$/D', $path)) {
             throw new ConfigurationException('The bridge endpoint path must look like /segment/segment (no dot segments).');
         }
         if ($maxBodyBytes < 1 || $maxBodyBytes > self::MAX_BODY_LIMIT) {
             throw new ConfigurationException('The bridge body limit must be 1-' . self::MAX_BODY_LIMIT . ' bytes.');
+        }
+        if ($maxResponseBytes < self::MIN_RESPONSE_LIMIT || $maxResponseBytes > self::MAX_RESPONSE_LIMIT) {
+            throw new ConfigurationException('The bridge response limit must be ' . self::MIN_RESPONSE_LIMIT . '-' . self::MAX_RESPONSE_LIMIT . ' bytes.');
+        }
+        if ($retryAfterSeconds < 1 || $retryAfterSeconds > self::MAX_RETRY_AFTER) {
+            throw new ConfigurationException('The bridge Retry-After must be 1-' . self::MAX_RETRY_AFTER . ' seconds.');
         }
     }
 
@@ -100,14 +146,23 @@ final class HttpEndpoint
         }
         $valid = \is_array($data)
             && \array_diff_key($data, self::BODY_KEYS) === []
-            && \is_string($data['module'] ?? null) && self::isModuleCode($data['module'])
-            && \is_string($data['command'] ?? null) && \preg_match(self::COMMAND_PATTERN, $data['command'])
-            && \is_array($data['args'] ?? []);
+            && \is_string($data['module'] ?? null) && \is_string($data['command'] ?? null) && \is_array($data['args'] ?? [])
+            && (self::isPing($data) || (self::isModuleCode($data['module']) && \preg_match(self::COMMAND_PATTERN, $data['command'])));
         if (!$valid) {
             throw new BridgeRejection(BridgeRejection::BAD_BODY, $keyId);
         }
 
         return [$data['module'], $data['command'], $data['args'] ?? []];
+    }
+
+    /**
+     * The built-in ping: module `razy`, command `ping`, no arguments.
+     *
+     * @param array<array-key, mixed> $data
+     */
+    private static function isPing(array $data): bool
+    {
+        return $data['module'] === self::BUILTIN_MODULE && $data['command'] === self::PING_COMMAND && ($data['args'] ?? []) === [];
     }
 
     /**
@@ -126,25 +181,6 @@ final class HttpEndpoint
         $envelope = BridgeSignature::signedPayload(BridgeSignature::secretFromEnv(), $source, $module, $command, $args);
 
         return ['ts' => $envelope['ts'], 'nonce' => $envelope['nonce'], 'sig' => $envelope['sig']];
-    }
-
-    /**
-     * @param array<string, mixed> $payload
-     */
-    private static function json(int $status, array $payload): Response
-    {
-        try {
-            $body = \json_encode($payload, \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE | \JSON_THROW_ON_ERROR);
-        } catch (Throwable $e) {
-            // not encodable, or a result's jsonSerialize() threw: the answer stays the bridge's own JSON
-            [$status, $body] = [500, $e instanceof JsonException ? '{"ok":false,"error":"unencodable_result"}' : '{"ok":false,"error":"command_failed"}'];
-        }
-
-        return new Response($status, $body, [
-            'Content-Type' => 'application/json; charset=UTF-8',
-            'Cache-Control' => 'no-store',
-            'X-Content-Type-Options' => 'nosniff',
-        ]);
     }
 
     /**
@@ -212,6 +248,10 @@ final class HttpEndpoint
             $this->checkEnvelope($method, $target, $headers, $body);
             $key = $this->verifier->verify($method, $target, $headers, $body);
             [$module, $command, $args] = self::parseBody($body, $key->id);
+            if ($module === self::BUILTIN_MODULE) {
+                // every valid key may ping: it runs no module code and tells a key holder only the protocol and the clock
+                return $this->success(['protocol' => HttpVerifier::VERSION, 'now' => $this->verifier->now()], $key->id);
+            }
             if (!$key->allows($module, $command)) {
                 throw new BridgeRejection(BridgeRejection::NOT_ALLOWED, $key->id);
             }
@@ -222,8 +262,49 @@ final class HttpEndpoint
                 ($this->onReject)($rejection);
             }
 
-            return self::json($rejection->httpStatus(), ['ok' => false, 'error' => $rejection->publicError()]);
+            return $this->answer($rejection->httpStatus(), $rejection->publicPayload());
         }
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function answer(int $status, array $payload): Response
+    {
+        try {
+            $body = \json_encode($payload, \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE | \JSON_THROW_ON_ERROR);
+        } catch (Throwable $e) {
+            // not encodable, or a result's jsonSerialize() threw: the answer stays the bridge's own JSON
+            [$status, $body] = $e instanceof JsonException ? [500, '{"ok":false,"error":"unencodable_result"}'] : [500, '{"ok":false,"error":"command_failed"}'];
+        }
+
+        $headers = [
+            'Content-Type' => 'application/json; charset=UTF-8',
+            'Content-Length' => (string) \strlen($body),
+            'Cache-Control' => 'no-store',
+            'X-Content-Type-Options' => 'nosniff',
+        ];
+        if ($status === 503) {
+            // both 503 causes (nonce store down, a command refusing as unavailable) mean: retry later, fail closed
+            $headers['Retry-After'] = (string) $this->retryAfterSeconds;
+        }
+
+        return new Response($status, $body, $headers);
+    }
+
+    /**
+     * A 200 answer, refused whole when it is over the response cap.
+     *
+     * @throws BridgeRejection result_too_large
+     */
+    private function success(mixed $data, string $keyId): Response
+    {
+        $response = $this->answer(200, ['ok' => true, 'data' => $data]);
+        if ($response->getStatus() === 200 && \strlen($response->getBody()) > $this->maxResponseBytes) {
+            throw new BridgeRejection(BridgeRejection::RESULT_TOO_LARGE, $keyId);
+        }
+
+        return $response;
     }
 
     /**
@@ -256,7 +337,7 @@ final class HttpEndpoint
      * @param array<array-key, mixed> $args
      * @param Closure(string): ?Module $findModule
      *
-     * @throws BridgeRejection When the module or command is unknown, or the module gate refuses
+     * @throws BridgeRejection When the module or command is unknown, the module gate or the command refuses, or the answer is too large
      */
     private function dispatch(BridgeKey $key, string $module, string $command, array $args, Closure $findModule): Response
     {
@@ -265,13 +346,17 @@ final class HttpEndpoint
         \ob_start();
         try {
             $outcome = $target->executeBridgeChecked($key->source, $command, $args, self::innerMeta($key->source, $module, $command, $args), true);
+            if ($outcome['status'] === 'failed' && $outcome['error'] instanceof BridgeRefusal) {
+                // only the kind leaves: the refusal's message and cause stay on the server
+                throw new BridgeRejection(BridgeRejection::REFUSED, $key->id, $outcome['error']->kind);
+            }
 
             // encoded inside the buffer: what a result's jsonSerialize() prints is dropped too
             return match ($outcome['status']) {
-                'ok' => self::json(200, ['ok' => true, 'data' => $outcome['value']]),
+                'ok' => $this->success($outcome['value'], $key->id),
                 'unknown' => throw new BridgeRejection(BridgeRejection::UNKNOWN_COMMAND, $key->id),
                 'denied' => throw new BridgeRejection(BridgeRejection::DENIED, $key->id),
-                default => self::json(500, ['ok' => false, 'error' => 'command_failed']),
+                default => $this->answer(500, ['ok' => false, 'error' => 'command_failed']),
             };
         } finally {
             while (\ob_get_level() > $level) {

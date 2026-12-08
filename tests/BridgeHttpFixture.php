@@ -6,7 +6,8 @@
  * Globals the controller reads: r1_endpoint (mounted in __onLoad), r1_remount (mounted
  * first, then replaced by r1_endpoint), r1_mount_in_init (tries a mount in __onInit and
  * records the refusal in r1_init_refused). It records gate calls in r1_gate and handler
- * runs in r1_ran.
+ * runs in r1_ran. R1b: `refuse` throws a BridgeRefusal of the kind it is given, `big`
+ * returns a string of the length it is given, and the gate refuses `gaterefuse` as a conflict.
  *
  * @license MIT
  */
@@ -26,7 +27,7 @@ final class BridgeHttpFixture
         return new class(null) extends Controller {
             public function __onInit($agent): bool
             {
-                $agent->addBridgeCommand(['put' => 'put', 'boom' => 'boom', 'locked' => 'put', 'wipe' => 'put', 'hookboom' => 'boom', 'jsthrow' => 'jsthrow', 'jsprint' => 'jsprint']);
+                $agent->addBridgeCommand(['put' => 'put', 'boom' => 'boom', 'locked' => 'put', 'wipe' => 'put', 'hookboom' => 'boom', 'jsthrow' => 'jsthrow', 'jsprint' => 'jsprint', 'refuse' => 'refuse', 'big' => 'big', 'gaterefuse' => 'put']);
                 $agent->addLazyRoute(['hello' => 'hello']);
                 if (!empty($GLOBALS['r1_mount_in_init'])) {
                     try {
@@ -56,6 +57,9 @@ final class BridgeHttpFixture
             public function __onBridgeCall(string $source, string $command): bool
             {
                 $GLOBALS['r1_gate'][] = [$source, $command];
+                if ($command === 'gaterefuse') {
+                    throw new \Razy\Bridge\BridgeRefusal('conflict', new \RuntimeException('gate cause /srv/secret.sql'));
+                }
                 return $command !== 'locked';
             }
         };
@@ -75,6 +79,8 @@ final class BridgeHttpFixture
             'boom' => "function () {\n\$GLOBALS['r1_ran'][] = 'boom';\nthrow new \\RuntimeException('internal detail /srv/secret.sql');\n}",
             'hello' => "function () {\necho 'hello';\n}",
             'jsthrow' => "function () {\nreturn new class() implements \\JsonSerializable { public function jsonSerialize(): mixed { throw new \\RuntimeException('serializer detail /srv/secret.sql'); } };\n}",
+            'refuse' => "function (string \$kind) {\n\$GLOBALS['r1_ran'][] = 'refuse';\nthrow new \\Razy\\Bridge\\BridgeRefusal(\$kind, new \\RuntimeException('refusal cause /srv/secret.sql'));\n}",
+            'big' => "function (int \$bytes) {\n\$GLOBALS['r1_ran'][] = 'big';\nreturn \\str_repeat('x', \$bytes);\n}",
             'jsprint' => "function () {\nreturn new class() implements \\JsonSerializable { public function jsonSerialize(): mixed { echo 'PRINTED-BY-SERIALIZER'; return 1; } };\n}",
         ];
         foreach ($handlers as $name => $code) {

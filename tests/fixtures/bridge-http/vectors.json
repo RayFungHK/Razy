@@ -62,6 +62,18 @@
       "body_sha256": "63d063a019c66239bb6524414a8fb79e132d20fd9f261528231aab0c163d827f",
       "canonical": "RAZY-BRIDGE-HTTP-1\nPOST\n/api/_razy/bridge\nk-2026a\n1800000000\nfedcba9876543210fedcba9876543210\n63d063a019c66239bb6524414a8fb79e132d20fd9f261528231aab0c163d827f",
       "signature": "2fd480b824b839fa72aae8e0bf7e32b943ef677fb139387c6d1535bc37ac9211"
+    },
+    {
+      "name": "built-in ping",
+      "key": "k-2026a",
+      "method": "POST",
+      "path": "/_razy/bridge",
+      "timestamp": 1800000010,
+      "nonce": "ping_vector_nonce_0001",
+      "body": "{\"module\":\"razy\",\"command\":\"ping\"}",
+      "body_sha256": "3f5745036d6c8a01914cb0a04080082c7eac80f5705307fa9a5f57490e3f339d",
+      "canonical": "RAZY-BRIDGE-HTTP-1\nPOST\n/_razy/bridge\nk-2026a\n1800000010\nping_vector_nonce_0001\n3f5745036d6c8a01914cb0a04080082c7eac80f5705307fa9a5f57490e3f339d",
+      "signature": "a23769f1b0d06fbf573eafc2920b556cf7be50c6f4c9c4efccfc09728262fc21"
     }
   ],
   "verify": [
@@ -367,6 +379,38 @@
       ],
       "expect": [
         "malformed_request"
+      ]
+    },
+    {
+      "name": "built-in ping, then its replay",
+      "now": 1800000011,
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/_razy/bridge",
+          "body": "{\"module\":\"razy\",\"command\":\"ping\"}",
+          "headers": {
+            "X-Razy-Bridge-Key": "k-2026a",
+            "X-Razy-Bridge-Timestamp": "1800000010",
+            "X-Razy-Bridge-Nonce": "ping_vector_nonce_0001",
+            "X-Razy-Bridge-Signature": "a23769f1b0d06fbf573eafc2920b556cf7be50c6f4c9c4efccfc09728262fc21"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/_razy/bridge",
+          "body": "{\"module\":\"razy\",\"command\":\"ping\"}",
+          "headers": {
+            "X-Razy-Bridge-Key": "k-2026a",
+            "X-Razy-Bridge-Timestamp": "1800000010",
+            "X-Razy-Bridge-Nonce": "ping_vector_nonce_0001",
+            "X-Razy-Bridge-Signature": "a23769f1b0d06fbf573eafc2920b556cf7be50c6f4c9c4efccfc09728262fc21"
+          }
+        }
+      ],
+      "expect": [
+        "k-2026a",
+        "nonce_reused"
       ]
     }
   ]
