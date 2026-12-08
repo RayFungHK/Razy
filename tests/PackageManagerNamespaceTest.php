@@ -10,7 +10,8 @@ use PHPUnit\Framework\TestCase;
  * sites were never updated — so the package-extract path of `compose` has
  * been dead since (undefined function), and the RAZY_ALLOW_INSECURE_TRANSPORT
  * operator switch silently never fired there. Live playground `compose`
- * dogfood (manual/12 tutorial prep) surfaced both as red CLI lines.
+ * dogfood (manual/12 tutorial prep) surfaced both as red CLI lines. The switch
+ * has since moved to one shared reader (ArchiveSafety::insecureTransportOptIn).
  *
  * Pins (positive-form only — the repaired files' own comments legitimately
  * MENTION the legacy form): the call sites must keep the fully-qualified
@@ -31,25 +32,24 @@ final class PackageManagerNamespaceTest extends TestCase
         );
     }
 
-    public function testInsecureTransportSwitchChecksTheNamespacedEnv(): void
+    public function testInsecureTransportSwitchGoesThroughTheOneStrictReader(): void
     {
-        $source = (string) \file_get_contents(SYSTEM_ROOT . '/src/library/Razy/PackageManager.php');
+        $path = SYSTEM_ROOT . '/src/library/Razy/PackageManager.php';
+        $source = (string) \file_get_contents($path);
+        $code = \php_strip_whitespace($path);
 
         self::assertStringContainsString(
-            "function_exists('Razy\\env')",
+            'ArchiveSafety::isSecureUrl($distUrl, PackageVerifier::insecureTransportAllowed())',
             $source,
-            'the existence check must name the namespace bootstrap defines env() in',
+            'the dist-URL gate takes its answer from the shared opt-in',
         );
-        self::assertStringContainsString(
-            '\Razy\env(\'RAZY_ALLOW_INSECURE_TRANSPORT\', false)',
-            $source,
-            'the call itself must be fully qualified, not the never-resolving \env() global form',
+        self::assertDoesNotMatchRegularExpression(
+            '/[\'"]RAZY_ALLOW_INSECURE_TRANSPORT[\'"]/',
+            $code,
+            'no lookup of its own: a second reader would not be strict',
         );
-        self::assertStringContainsString(
-            '\getenv(\'RAZY_ALLOW_INSECURE_TRANSPORT\')',
-            $source,
-            'test/no-bootstrap contexts still see the switch through getenv',
-        );
+        self::assertStringNotContainsString('getenv(', $code);
+        self::assertStringNotContainsString('Razy\env', $code);
     }
 
     public function testPackAssetsCopyUsesTheFullyQualifiedNamespacedXcopy(): void

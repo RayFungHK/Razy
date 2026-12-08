@@ -18,6 +18,7 @@
  * @return array{registry: ProviderRegistry, flow: OAuth2, configFor: callable(string): ?OAuthConfig, postLoginRedirect: string}
  */
 
+use Razy\Env;
 use Razy\Exception\OAuthException;
 use Razy\Http\HttpClient;
 use Razy\Security\OAuth\OAuth2;
@@ -33,9 +34,8 @@ return function (array $config, ?Razy\Cache\CacheInterface $cache): array {
     $providers = \is_array($config['providers'] ?? null) ? $config['providers'] : [];
 
     $readEnv = static function (string $name): string {
-        // env() is the bootstrap helper; getenv is the honest fallback for
-        // any context that reached this file without it.
-        $value = \function_exists('env') ? \env($name, null) : \getenv($name);
+        // Uncast: a secret that reads "true" or "null" stays that text.
+        $value = Env::get($name, null, false);
 
         return \is_string($value) ? \trim($value) : '';
     };

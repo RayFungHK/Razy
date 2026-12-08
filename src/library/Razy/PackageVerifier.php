@@ -174,12 +174,7 @@ final class PackageVerifier
      */
     public static function insecureTransportAllowed(): bool
     {
-        if (PackageManager::$allowInsecureTransport) {
-            return true;
-        }
-
-        // Env::get() is what Razy\env() wraps; it also works without the bootstrap.
-        return (bool) Env::get('RAZY_ALLOW_INSECURE_TRANSPORT', false);
+        return PackageManager::$allowInsecureTransport || ArchiveSafety::insecureTransportOptIn();
     }
 
     /**

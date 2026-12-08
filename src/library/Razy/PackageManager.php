@@ -254,13 +254,7 @@ class PackageManager
         // Package name and dist URL arrive from remote metadata and must never
         // reach a filesystem path or an unencrypted transport unchecked.
         $safeName = ArchiveSafety::sanitizePackageName($this->name);
-        // env() is a bootstrap helper defined INSIDE the Razy namespace — the
-        // legacy global \env() check was always false, so the operator switch
-        // silently never worked here. Fully-qualified (not bare — the cs fixer
-        // re-globalizes bare words), with getenv for no-bootstrap contexts.
-        $insecureEnv = \function_exists('Razy\env') ? \Razy\env('RAZY_ALLOW_INSECURE_TRANSPORT', false) : \getenv('RAZY_ALLOW_INSECURE_TRANSPORT');
-        $allowInsecure = self::$allowInsecureTransport || (bool) $insecureEnv;
-        if ($safeName === null || !\is_string($distUrl) || !ArchiveSafety::isSecureUrl($distUrl, $allowInsecure)) {
+        if ($safeName === null || !\is_string($distUrl) || !ArchiveSafety::isSecureUrl($distUrl, PackageVerifier::insecureTransportAllowed())) {
             $this->notify(self::TYPE_ERROR, [$this->name, 'Rejected: hostile package name or insecure distribution URL']);
 
             return false;

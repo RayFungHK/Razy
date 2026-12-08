@@ -4,11 +4,16 @@ declare(strict_types=1);
 
 namespace Razy\Tests;
 
+use AppendIterator;
 use FilesystemIterator;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Razy\ArchiveSafety;
 use Razy\BridgeSignature;
+use Razy\Cache\CacheInterface;
+use Razy\Contract\DistributorInterface;
+use Razy\Contract\PackageTransportInterface;
 use Razy\Env;
 use Razy\Exception\PackageIntegrityException;
 use Razy\Http\HttpClient;
@@ -19,13 +24,16 @@ use Razy\PackageVerifier;
 use Razy\RepoInstaller;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use ReflectionProperty;
 
 /**
  * There is no global env(): the helper is Razy\env(), a wrapper over Env::get().
  * Library code that asked for the global one never saw its variable, or threw.
  */
+#[CoversClass(ArchiveSafety::class)]
 #[CoversClass(HttpClient::class)]
 #[CoversClass(PackageVerifier::class)]
+#[CoversClass(PackageManager::class)]
 #[CoversClass(RepoInstaller::class)]
 #[CoversClass(BridgeSignature::class)]
 #[CoversClass(PackageSignature::class)]
@@ -33,7 +41,9 @@ final class EnvLookupTest extends TestCase
 {
     private const OPT_IN = 'RAZY_ALLOW_INSECURE_TRANSPORT';
 
-    private const NAMES = [self::OPT_IN, 'RAZY_BRIDGE_SECRET', PackageSignature::ENV_PUBKEY, PackageSignature::ENV_SIGNKEY];
+    private const OAUTH_NAMES = ['RAZY_OAUTH_STATE_SECRET', 'RAZY_TEST_OAUTH_ID', 'RAZY_TEST_OAUTH_SECRET'];
+
+    private const NAMES = [self::OPT_IN, 'RAZY_BRIDGE_SECRET', PackageSignature::ENV_PUBKEY, PackageSignature::ENV_SIGNKEY, ...self::OAUTH_NAMES];
 
     /** @var array<string, array{array<string, mixed>, array<string, mixed>, string|false}> */
     private array $saved = [];
@@ -73,11 +83,11 @@ final class EnvLookupTest extends TestCase
     public static function optInValues(): iterable
     {
         yield 'unset' => [null, false];
-        foreach (['', '0', 'false', 'FALSE', '(false)', 'null', '(null)', 'empty', '(empty)'] as $value) {
+        $refused = ['', '0', 'false', 'FALSE', '(false)', 'null', '(null)', 'empty', '(empty)', 'no', 'off', 'yes', 'on', '(true)', ' 1', 'true ', '2', '01', 'enabled'];
+        foreach ($refused as $value) {
             yield "'{$value}' refuses" => [$value, false];
         }
-        // "1" is the documented value. The cast also lets any other non-empty text through, "no" and "off" included.
-        foreach (['1', 'true', 'TRUE', '(true)', 'yes', 'no', 'off'] as $value) {
+        foreach (['1', 'true', 'TRUE', 'True'] as $value) {
             yield "'{$value}' allows" => [$value, true];
         }
     }
@@ -128,6 +138,16 @@ final class EnvLookupTest extends TestCase
         }
     }
 
+    #[DataProvider('optInValues')]
+    public function testPackageManagerDistUrlGate(?string $value, bool $allowed): void
+    {
+        $this->set(self::OPT_IN, $value);
+        $errors = [];
+
+        $this->assertSame($allowed, $this->packageManager($errors)->validate());
+        $this->assertCount($allowed ? 0 : 1, $errors);
+    }
+
     public function testDefaultArchiveInstallReachesTheTransport(): void
     {
         $errors = $this->installErrors('https://127.0.0.1:' . $this->closedPort() . '/module.zip');
@@ -170,10 +190,34 @@ final class EnvLookupTest extends TestCase
         $this->assertFalse(BridgeSignature::isEnabled());
     }
 
+    #[DataProvider('sources')]
+    public function testOAuthFlowReadsItsVariablesFromEverySource(string $source): void
+    {
+        foreach (self::OAUTH_NAMES as $name) {
+            $this->setIn($source, $name, 'null');
+        }
+        $factory = require SYSTEM_ROOT . '/modules/oauth/default/controller/support/flow.php';
+
+        $bundle = $factory(['providers' => ['github' => [
+            'enabled' => true,
+            'client_id_env' => 'RAZY_TEST_OAUTH_ID',
+            'client_secret_env' => 'RAZY_TEST_OAUTH_SECRET',
+            'redirect_uri' => 'https://app.example/callback',
+        ]]], $this->createStub(CacheInterface::class));
+
+        // The factory throws without a state secret; the words are not cast.
+        $config = ($bundle['configFor'])('github');
+        $this->assertSame('null', $config->clientId);
+        $this->assertSame('null', $config->clientSecret);
+    }
+
     public function testNoSourceFileAsksForAGlobalEnvFunction(): void
     {
         $found = [];
-        $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(SYSTEM_ROOT . '/src', FilesystemIterator::SKIP_DOTS));
+        $files = new AppendIterator();
+        foreach (['/src', '/modules'] as $root) {
+            $files->append(new RecursiveIteratorIterator(new RecursiveDirectoryIterator(SYSTEM_ROOT . $root, FilesystemIterator::SKIP_DOTS)));
+        }
         foreach ($files as $file) {
             if ($file->getExtension() !== 'php') {
                 continue;
@@ -185,6 +229,26 @@ final class EnvLookupTest extends TestCase
         }
 
         $this->assertSame([], $found);
+    }
+
+    /** @param list<array<int, mixed>> $errors */
+    private function packageManager(array &$errors): PackageManager
+    {
+        $distributor = $this->createStub(DistributorInterface::class);
+        $distributor->method('getCode')->willReturn('razy_env_test');
+
+        // The locked version is newer than the offered one, so a URL that passes the gate downloads nothing.
+        $manager = new PackageManager($distributor, 'vendor/package', '*', static function (string $type, mixed ...$data) use (&$errors): void {
+            $errors[] = $data;
+        }, $this->createStub(PackageTransportInterface::class));
+        (new ReflectionProperty($manager, 'status'))->setValue($manager, PackageManager::STATUS_READY);
+        (new ReflectionProperty($manager, 'package'))->setValue($manager, [
+            'dist' => ['url' => 'http://mirror.example/a.zip'],
+            'version_normalized' => '0.0.0.0',
+            'require' => [],
+        ]);
+
+        return $manager;
     }
 
     private function clear(string $name): void
