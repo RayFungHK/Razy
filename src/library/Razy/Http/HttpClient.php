@@ -827,7 +827,7 @@ class HttpClient implements ClientInterface
             ($this->beforeCallback)($ch, $method, $url, $options);
         }
 
-        // Last, so no option set above undoes HTTPS-only redirects or the caller's limits
+        // Last, so no option set above undoes HTTPS-only transport or the caller's limits
         $writer = $this->enforceTransferLimits($ch, $sinkHandle);
 
         // Execute
