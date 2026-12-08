@@ -10,7 +10,8 @@ refused plain HTTP. They now read it. It is process-wide: it covers every `HttpC
 included, with their secrets), repository lookups, archive and dist downloads and the `install` / `search` /
 `pkg` / `sync` downloads.
 
-Every reader now uses one strict rule, `ArchiveSafety::insecureTransportOptIn()`:
+Every reader now uses one strict rule, `ArchiveSafety::insecureTransportOptIn()`. It judges the value as loaded: the
+`.env` parser trims an unquoted value first, so `RAZY_ALLOW_INSECURE_TRANSPORT= 1` in a `.env` file allows.
 
 | Value | Plain HTTP |
 |---|---|
@@ -35,7 +36,10 @@ HTTP without the opt-in, unless the client uses `withoutRedirects()`.
 than the environment, signature enforcement is off after the upgrade, with no error: unsigned bridge calls reach
 `__onBridgeCall()`, which allows all by default.** Set the variable in the environment before you upgrade, and check
 that `BridgeSignature::isEnabled()` is `true`. The same holds for the other variables below: a registry key supplied
-that way falls back to the pinned key, and a missing OAuth state secret is an error.
+that way is no longer seen, and a missing OAuth state secret is an error. For the two registry keys:
+`RAZY_REGISTRY_PUBKEY` falls back to the pinned key, but `RAZY_REGISTRY_SIGNKEY` has no fallback: `pkg publish --push`
+then uploads `index.json` unsigned (it prints `[UNVERIFIED]`) and leaves an older `index.sig` in place,
+which no longer matches. Set the signing key in the environment as well.
 
 ## Fixed
 - `RepoInstaller` threw `Error: Call to undefined function env()` on every archive download, unless
