@@ -76,7 +76,8 @@ php Razy.phar install name -r                        # from configured repositor
 **Trust caveat — read it.** `install` downloads an archive and extracts it. The 2026 audit
 recorded a **zip-slip** weakness in the extraction path — now **fixed** in-framework
 (`Razy\ArchiveSafety`: hostile entry names rejected pre-extraction, symlinked output
-purged, plain-HTTP dist URLs refused unless `RAZY_ALLOW_INSECURE_TRANSPORT=1`). What
+purged, plain-HTTP dist URLs and redirects from HTTPS to plain HTTP refused unless
+`RAZY_ALLOW_INSECURE_TRANSPORT=1`). What
 remains true: the framework cannot tell you whether a repo is malicious — **only install
 from repositories you trust**, pin versions (`-v`), and review diffs in `vendor/module/`
 like any dependency. Treat `autoload/` + `vendor/module/` as third-party code with your

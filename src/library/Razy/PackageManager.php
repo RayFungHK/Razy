@@ -85,7 +85,8 @@ class PackageManager
      * Operator opt-in (static flag, or env RAZY_ALLOW_INSECURE_TRANSPORT=1)
      * permitting plain-HTTP distribution URLs on trusted LAN mirrors. Default
      * false — public installs are HTTPS-only (2026 audit §S2). Never read from
-     * package metadata; only from trusted operator settings.
+     * package metadata; only from trusted operator settings. HttpClient does not
+     * read it, for the URL a request starts with or for a redirect.
      */
     public static bool $allowInsecureTransport = false;
 

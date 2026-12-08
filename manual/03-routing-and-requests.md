@@ -379,8 +379,9 @@ foreach ($feed->since($from) as $row) {
   when the client leaves, sends heartbeats while the upstream is idle, forwards the client's
   `Last-Event-ID` (unless `$headers` sets one), and on a transport error or an upstream
   4xx/5xx logs the detail through `Error::report`'s logger and sends only
-  `event: error` / `data: upstream unavailable`. `SSE::proxy()` is deprecated and delegates
-  to it.
+  `event: error` / `data: upstream unavailable`. A redirect from HTTPS to plain HTTP fails
+  the same way unless `RAZY_ALLOW_INSECURE_TRANSPORT=1`. `SSE::proxy()` is deprecated and
+  delegates to it.
 - Tests: pass a writer closure and an abort probe to the constructor to capture frames
   without a client.
 

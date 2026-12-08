@@ -15,7 +15,9 @@ namespace Razy\Package;
 
 use Phar;
 use Razy\Application;
+use Razy\ArchiveSafety;
 use Razy\Distributor;
+use Razy\Http\RedirectPolicy;
 use Razy\Standalone;
 use Razy\Util\PathUtil;
 use Throwable;
@@ -808,13 +810,10 @@ class PackageRunner
      */
     private function httpCheck(string $url): bool
     {
-        $ctx = \stream_context_create([
-            'http' => [
-                'method' => 'GET',
-                'timeout' => 5,
-                'ignore_errors' => true,
-            ],
-        ]);
+        // Without the opt-in no redirect is followed; a 3xx is never healthy either way.
+        $ctx = \stream_context_create(RedirectPolicy::streamOptions(ArchiveSafety::insecureTransportOptIn(), [
+            'http' => ['method' => 'GET', 'timeout' => 5, 'ignore_errors' => true],
+        ]));
 
         $body = @\file_get_contents($url, false, $ctx);
         if ($body === false) {

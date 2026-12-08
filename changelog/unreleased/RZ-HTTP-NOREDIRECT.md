@@ -33,5 +33,6 @@ if (!$response->successful()) {
 - An oversize response is not retried, and `afterResponse()` does not run for it.
 
 ## Compatibility
-- Additive. By default redirects are still followed (at most 3, to `http` or `https`) and the body has no limit.
+- Additive. By default redirects are still followed (at most 3; to plain `http` only with the opt-in since
+  [RZ-HTTPS-REDIRECT](RZ-HTTPS-REDIRECT.md)) and the body has no limit.
 - The framework's own callers, including the `oauth` module's token exchange, keep the default.

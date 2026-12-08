@@ -299,7 +299,8 @@ class HttpClient implements ClientInterface
     }
 
     /**
-     * Permit plain-HTTP transport for this client (OAuth dossier Q5).
+     * Permit plain-HTTP transport for this client (OAuth dossier Q5), as the
+     * start URL and as a redirect target.
      *
      * The ONLY escape hatches from the HTTPS-only default are this flag and
      * the process-wide RAZY_ALLOW_INSECURE_TRANSPORT=1 — never a silent
@@ -826,7 +827,7 @@ class HttpClient implements ClientInterface
             ($this->beforeCallback)($ch, $method, $url, $options);
         }
 
-        // Last, so no option set above undoes withoutRedirects() or maxResponseBytes()
+        // Last, so no option set above undoes HTTPS-only redirects or the caller's limits
         $writer = $this->enforceTransferLimits($ch, $sinkHandle);
 
         // Execute
@@ -846,6 +847,7 @@ class HttpClient implements ClientInterface
         if ($body === false) {
             $errno = \curl_errno($ch);
             // handle frees out of scope (see sink-branch note; PHP 8.5 deprecates curl_close)
+            $this->throwIfRedirectRefused($ch, $method, $url);
 
             // Fail loud (S1): a request that never produced a response is an
             // error, not a fabricated status-0 response. The old synthetic
@@ -872,9 +874,7 @@ class HttpClient implements ClientInterface
      */
     protected function assertSecureTransport(#[SensitiveParameter] string $url): void
     {
-        $allow = $this->allowInsecureTransport || ArchiveSafety::insecureTransportOptIn();
-
-        if (!ArchiveSafety::isSecureUrl($url, $allow)) {
+        if (!ArchiveSafety::isSecureUrl($url, $this->permitsInsecureTransport())) {
             throw new HttpTransportException(
                 'Insecure transport rejected (HTTPS required) for ' . LogTarget::host($url)
                 . ' — allowInsecureTransport(true) / RAZY_ALLOW_INSECURE_TRANSPORT=1 only for a trusted local mirror.',

@@ -18,11 +18,12 @@ namespace Razy\Http;
 
 use CurlHandle;
 use InvalidArgumentException;
+use Razy\ArchiveSafety;
 use SensitiveParameter;
 
 /**
- * How HttpClient moves a response: whether redirects are followed, where the
- * body goes, and how large it may be.
+ * How HttpClient moves a response: whether redirects are followed and where they
+ * may lead, where the body goes, and how large it may be.
  */
 trait ControlsTransfer
 {
@@ -45,7 +46,8 @@ trait ControlsTransfer
     }
 
     /**
-     * Follow redirects, at most MAX_REDIRECTS (default).
+     * Follow redirects, at most MAX_REDIRECTS (default). Without the
+     * insecure-transport opt-in they must stay on HTTPS.
      */
     public function withRedirects(): static
     {
@@ -92,6 +94,29 @@ trait ControlsTransfer
         return $this->maxResponseBytes;
     }
 
+    /**
+     * The opt-in for plain HTTP: this client's flag or the environment.
+     * PackageManager::$allowInsecureTransport is not read here.
+     */
+    private function permitsInsecureTransport(): bool
+    {
+        return $this->allowInsecureTransport || ArchiveSafety::insecureTransportOptIn();
+    }
+
+    /**
+     * @throws HttpTransportException when a failed transfer stopped at a redirect off HTTPS
+     */
+    private function throwIfRedirectRefused(CurlHandle $ch, string $method, #[SensitiveParameter] string $url): void
+    {
+        if (!$this->permitsInsecureTransport() && RedirectPolicy::refused($ch)) {
+            throw new HttpTransportException(
+                \sprintf('Insecure redirect refused (HTTPS required) for %s %s', \strtoupper($method), LogTarget::host($url))
+                . ' — allowInsecureTransport(true) / RAZY_ALLOW_INSECURE_TRANSPORT=1 only for a trusted local mirror.',
+                \curl_errno($ch),
+            );
+        }
+    }
+
     private function applyRedirectPolicy(CurlHandle $ch): void
     {
         \curl_setopt($ch, CURLOPT_FOLLOWLOCATION, $this->followRedirects);
@@ -130,6 +155,10 @@ trait ControlsTransfer
      */
     private function enforceTransferLimits(CurlHandle $ch, mixed $sink): ?BoundedBodyWriter
     {
+        if (!$this->permitsInsecureTransport()) {
+            \curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+        }
+
         if (!$this->followRedirects) {
             \curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
         }
