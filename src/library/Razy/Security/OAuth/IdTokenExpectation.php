@@ -31,7 +31,7 @@ final class IdTokenExpectation
 {
     /**
      * @param array<mixed> $claims Checked here to be non-empty strings
-     * @param array<string, string> $keyIssuerPlaceholders
+     * @param array<mixed> $keyIssuerPlaceholders Checked here: non-empty string keys, string values
      */
     private function __construct(
         public readonly string $issuer,
@@ -52,6 +52,13 @@ final class IdTokenExpectation
         foreach ($claims as $value) {
             if (!\is_string($value) || $value === '') {
                 throw new InvalidArgumentException('Every expected claim must be a non-empty string.');
+            }
+        }
+
+        // Refused here: inside verify(), strtr() would only warn.
+        foreach ($keyIssuerPlaceholders as $placeholder => $value) {
+            if (!\is_string($placeholder) || $placeholder === '' || !\is_string($value)) {
+                throw new InvalidArgumentException('Every key issuer placeholder must be a non-empty string with a string value.');
             }
         }
 

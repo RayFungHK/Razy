@@ -18,6 +18,7 @@ namespace Razy\Tests;
 
 use Closure;
 use DateInterval;
+use Error;
 use InvalidArgumentException;
 use OpenSSLAsymmetricKey;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -126,6 +127,7 @@ class IdTokenVerifierTest extends TestCase
 
         yield 'alg missing' => [['alg' => null]];
         yield 'alg a list' => [['alg' => ['RS256']]];
+        yield 'alg true' => [['alg' => true]];
     }
 
     // --- claims
@@ -136,9 +138,11 @@ class IdTokenVerifierTest extends TestCase
         yield 'iss other' => [['iss' => 'https://id.example.test/dir-2/v2'], IdTokenRefusal::IssuerMismatch];
         yield 'iss trailing slash' => [['iss' => self::ISS . '/'], IdTokenRefusal::IssuerMismatch];
         yield 'iss missing' => [['iss' => null], IdTokenRefusal::IssuerMismatch];
+        yield 'iss true' => [['iss' => true], IdTokenRefusal::IssuerMismatch];
         yield 'aud other' => [['aud' => 'client-2'], IdTokenRefusal::AudienceMismatch];
         yield 'aud a list with ours' => [['aud' => [self::AUD]], IdTokenRefusal::AudienceMismatch];
         yield 'aud missing' => [['aud' => null], IdTokenRefusal::AudienceMismatch];
+        yield 'aud true' => [['aud' => true], IdTokenRefusal::AudienceMismatch];
         yield 'nonce other' => [['nonce' => 'nonce-of-another-login'], IdTokenRefusal::NonceMismatch];
         yield 'nonce is the digest' => [['nonce' => \hash('sha256', self::NONCE)], IdTokenRefusal::NonceMismatch];
         yield 'nonce missing' => [['nonce' => null], IdTokenRefusal::NonceMismatch];
@@ -168,6 +172,7 @@ class IdTokenVerifierTest extends TestCase
         yield 'zero modulus' => [['n' => 'AA']];
         yield 'no exponent' => [['e' => '']];
         yield 'exponent 1' => [['e' => StateSigner::b64url("\x01")]];
+        yield 'exponent 1 behind a zero byte' => [['e' => StateSigner::b64url("\x00\x01")]];
         yield 'even exponent' => [['e' => StateSigner::b64url("\x01\x00\x00")]];
         yield 'huge exponent' => [['e' => StateSigner::b64url(\str_repeat("\xff", 9))]];
         yield 'issuer of another directory' => [['issuer' => 'https://id.example.test/dir-2/v2']];
@@ -191,6 +196,8 @@ class IdTokenVerifierTest extends TestCase
         yield 'keys not a list' => ['{"keys":{"a":{"kid":"k2"}}}'];
         yield 'no key' => ['{"keys":[]}'];
         yield 'an entry that is no object' => ['{"keys":["k2"]}'];
+        yield 'keys an object with numeric names' => ['{"keys":{"0":{"kid":"k2"}}}'];
+        yield 'an entry that is no object beside a key' => ['{"keys":["k2",{"kid":"k2"}]}'];
         yield 'no key with a kid' => ['{"keys":[{"kty":"RSA"}]}'];
         yield 'repeated kid' => ['{"keys":[{"kid":"k2"},{"kid":"k2"}]}'];
     }
@@ -219,7 +226,23 @@ class IdTokenVerifierTest extends TestCase
         yield 'digest in upper case' => [static fn () => IdTokenExpectation::withNonceHash('i', 'a', \strtoupper($digest))];
         yield 'digest with a new line' => [static fn () => IdTokenExpectation::withNonceHash('i', 'a', $digest . "\n")];
         yield 'empty exact claim' => [static fn () => IdTokenExpectation::withNonce('i', 'a', 'n', ['tid' => ''])];
+        yield 'empty placeholder' => [static fn () => IdTokenExpectation::withNonce('i', 'a', 'n', keyIssuerPlaceholders: ['' => 'v'])];
+        yield 'placeholder list' => [static fn () => IdTokenExpectation::withNonce('i', 'a', 'n', keyIssuerPlaceholders: ['v'])];
+        yield 'placeholder value a list' => [static fn () => IdTokenExpectation::withNonce('i', 'a', 'n', keyIssuerPlaceholders: ['{d}' => ['v']])];
+        yield 'placeholder value a number' => [static fn () => IdTokenExpectation::withNonceHash('i', 'a', $digest, keyIssuerPlaceholders: ['{d}' => 1])];
         yield 'max age zero' => [static fn () => IdTokenExpectation::withNonce('i', 'a', 'n', maxAgeSeconds: 0)];
+    }
+
+    /** @return iterable<string, array{string, IdTokenRefusal}> A usable size gets as far as the signature */
+    public static function modulusSizes(): iterable
+    {
+        $ones = static fn (int $bytes): string => \str_repeat("\xff", $bytes);
+
+        yield '2047 bits' => ["\x7f" . $ones(255), IdTokenRefusal::BadKey];
+        yield '2047 bits behind a zero byte' => ["\x00\x7f" . $ones(255), IdTokenRefusal::BadKey];
+        yield '2048 bits' => [$ones(256), IdTokenRefusal::BadSignature];
+        yield '16384 bits' => [$ones(2048), IdTokenRefusal::BadSignature];
+        yield '16385 bits' => ["\x01" . $ones(2048), IdTokenRefusal::BadKey];
     }
 
     /** @return array<string, mixed> */
@@ -498,7 +521,7 @@ class IdTokenVerifierTest extends TestCase
 
         self::assertSame('dir-1', $this->verifier()->verify($this->token(claims: ['tid' => 'dir-1']), $expected)['tid']);
 
-        foreach (['DIR-1', 'dir-2', null, ['dir-1']] as $tid) {
+        foreach (['DIR-1', 'dir-2', null, ['dir-1'], true] as $tid) {
             $e = $this->refusal($this->token(claims: ['tid' => $tid]), $expected);
 
             self::assertSame(IdTokenRefusal::ClaimMismatch, $e->reason);
@@ -530,6 +553,14 @@ class IdTokenVerifierTest extends TestCase
         $this->served = self::jwks([self::jwk('short', 'k1')]);
 
         self::assertSame(IdTokenRefusal::BadKey, $this->refusal($this->token(signer: 'short'))->reason);
+    }
+
+    #[DataProvider('modulusSizes')]
+    public function testModulusSizeBounds(string $modulus, IdTokenRefusal $reason): void
+    {
+        $this->served = self::jwks([['n' => StateSigner::b64url($modulus)] + self::jwk('k1')]);
+
+        self::assertSame($reason, $this->refusal($this->token())->reason);
     }
 
     public function testKeyMayOmitUseAndIssuerOrPublishAnIssuerTemplate(): void
@@ -635,6 +666,17 @@ class IdTokenVerifierTest extends TestCase
         self::assertSame(IdTokenRefusal::KeysUnavailable, $e->reason);
         self::assertSame($before, $this->cache->items['jwks.test']);
         self::assertSame($document === null, $e->getPrevious() instanceof RuntimeException);
+    }
+
+    public function testFetcherThatThrowsAnErrorIsRefused(): void
+    {
+        $error = new Error('fetcher bug');
+        $keys = new JwksCache(static fn () => throw $error, $this->cache, 'jwks.test', self::TTL, self::COOLDOWN);
+
+        $e = $this->refusal($this->token(), verifier: new IdTokenVerifier($keys));
+
+        self::assertSame(IdTokenRefusal::KeysUnavailable, $e->reason);
+        self::assertSame($error, $e->getPrevious());
     }
 
     public function testFetcherThatReturnsNoStringIsRefused(): void

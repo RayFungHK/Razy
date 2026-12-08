@@ -45,7 +45,8 @@ final class JoseCodec
      */
     public static function object(string $json): ?array
     {
-        // Integers beyond PHP's range become strings, so they are never read as numbers.
+        // Integers beyond PHP's range become digit strings (not rounded floats): no time
+        // check accepts one. A string check can match it, see `IdTokenVerifier`.
         if (!\json_decode($json, false, self::JSON_DEPTH, JSON_BIGINT_AS_STRING) instanceof stdClass) {
             return null;
         }

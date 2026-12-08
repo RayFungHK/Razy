@@ -33,6 +33,11 @@ use Razy\Exception\ConfigurationException;
  * `crit` / `kid`, the key, the signature, `iss`, `aud`, the caller's exact
  * claims, `nonce`, `exp`, `nbf`, `iat`.
  *
+ * Known limit: a JSON integer beyond PHP's int range is read as the string of
+ * its digits. Such a number in `iss`, `aud`, `nonce` or an exact claim equals an
+ * expected string of the same digits, and is returned as that string. It is
+ * never accepted as a time.
+ *
  * It proves the token only. Who the subject is, and whether they may sign in,
  * is the caller's decision; so are single use of `state` and `nonce`.
  *

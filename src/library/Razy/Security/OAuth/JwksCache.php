@@ -35,9 +35,13 @@ use Throwable;
  * - A `kid` that a still-good entry lacks: fetch once more (key rotation), only
  *   when the entry is at least the cool-down old. Never two fetches per call.
  * - A failed fetch, or a document with no key id or a repeated one, refuses with
- *   `KeysUnavailable` and leaves the entry as it was. The cool-down counts from
- *   the last successful fetch, so a provider that is down is asked again by each
- *   call that needs it.
+ *   `KeysUnavailable` and leaves the entry as it was.
+ *
+ * Known limit: there is no back-off. The cool-down counts from the last stored
+ * fetch, so while the provider is down each call that needs a fetch makes one,
+ * and so does every call when the cache does not keep what it is given
+ * (`set()` returning false is ignored). A cool-down of 0 lets every unknown
+ * `kid` refetch. Where clients hand in tokens themselves, rate-limit them.
  *
  * The entry is `['keys' => <JSON text>, 'fetched_at' => <unix seconds>]` under
  * the caller's key, so every worker that shares the cache shares the keys.
@@ -136,15 +140,16 @@ final class JwksCache
     private function parse(string $document): ?array
     {
         $set = \strlen($document) <= $this->maxBytes ? JoseCodec::object($document) : null;
-        $list = $set['keys'] ?? null;
 
-        if (!\is_array($list) || !\array_is_list($list)) {
+        // `keys` must be a JSON array. Only the object decode tells: as arrays,
+        // {"0": ...} and [...] look the same.
+        if ($set === null || !\is_array(\json_decode($document)->keys ?? null)) {
             return null;
         }
 
         $keys = [];
 
-        foreach ($list as $jwk) {
+        foreach ($set['keys'] as $jwk) {
             if (!\is_array($jwk)) {
                 return null;
             }

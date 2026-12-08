@@ -16,6 +16,9 @@
 ## Rules
 - `alg` must be the string `RS256`; it is judged before any key is looked at. `crit`, or no `kid`: refused.
   `jku`, `jwk`, `x5u`, `x5c` are never read.
+- The key set's `keys` must be a JSON array; an object, also one with numeric names, is refused.
+- `keyIssuerPlaceholders` must have non-empty string keys and string values (`InvalidArgumentException`
+  when the expectation is built).
 - Key: `kty` RSA, `use` absent or `sig`, `alg` absent or `RS256`, 2048 to 16384 bits, odd exponent above 1,
   and its `issuer` member, when present, equal to the expected issuer after the placeholders are replaced.
 - Claims, read only after the signature passed: `iss` exact; `aud` one string, exact (a list is refused);
@@ -25,8 +28,12 @@
 ## Limits
 - The fetcher owns the transport: URL from configuration, TLS, no redirects, timeout, status. This change
   does not alter `HttpClient`, which follows redirects.
-- The cool-down counts from the last successful fetch: while the provider is down, each call that needs a
-  fetch makes one.
+- No back-off. The cool-down counts from the last stored fetch: while the provider is down, each call that
+  needs a fetch makes one, and so does every call when the cache does not keep what it is given
+  (`set()` returning false is ignored). A cool-down of 0 lets every unknown `kid` refetch. Where clients
+  hand in tokens themselves, rate-limit them.
+- A JSON integer beyond PHP's int range is read as the string of its digits: in `iss`, `aud`, `nonce` or an
+  exact claim it equals an expected string of the same digits. It is never accepted as a time.
 - Whoever can write the cache decides which signatures pass.
 - Single use of `state` / `nonce` stays with the caller.
 
