@@ -407,7 +407,7 @@ After any framework modification, new feature, or demo module:
 - Agent integration: `$agent->group('/prefix', fn(RouteGroup $g) => ...)` — creates group, calls callback, registers resolved routes
 
 **HttpClient** (`src/library/Razy/Http/`):
-- `HttpClient` — Fluent HTTP client wrapping cURL. Static factory `create()`. Config: `baseUrl()`, `withHeaders()`, `withToken()`, `withBasicAuth()`, `timeout()`, `connectTimeout()`, `withoutVerifying()`, `asJson()`, `asForm()`, `asMultipart()`, `withQuery()`, `retry()`. HTTP verbs: `get()`, `post()`, `put()`, `patch()`, `delete()`, `head()`, `options()`. Interceptors: `beforeSending()`, `afterResponse()`.
+- `HttpClient` — Fluent HTTP client wrapping cURL. Static factory `create()`. Config: `baseUrl()`, `withHeaders()`, `withToken()`, `withBasicAuth()`, `timeout()`, `connectTimeout()`, `withoutVerifying()`, `asJson()`, `asForm()`, `asMultipart()`, `withQuery()`, `retry()`, `withoutRedirects()`, `maxResponseBytes()`. HTTP verbs: `get()`, `post()`, `put()`, `patch()`, `delete()`, `head()`, `options()`. Interceptors: `beforeSending()`, `afterResponse()`.
 - `HttpResponse` — Response wrapper. Status: `status()`, `successful()`, `ok()`, `failed()`, `redirect()`, `clientError()`, `serverError()`. Body: `body()`, `json()`, `jsonGet(string $dotKey)`. Headers: `headers()`, `header()`, `hasHeader()`, `contentType()`. Error: `throw()`, `throwIf()`. Conversion: `toArray()`, `__toString()`.
 - `HttpException` — `RuntimeException` with `getResponse()` accessor, auto-generates message from status code
 

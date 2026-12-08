@@ -112,8 +112,31 @@
 
 <h3 id="curl-options">cURL Options</h3>
 <pre><code><span class="hl-cmt">// Set arbitrary cURL options</span>
-<span class="hl-var">$client</span>-&gt;<span class="hl-fn">withCurlOption</span>(<span class="hl-cls">CURLOPT_FOLLOWLOCATION</span>, <span class="hl-kw">true</span>);
-<span class="hl-var">$client</span>-&gt;<span class="hl-fn">withCurlOption</span>(<span class="hl-cls">CURLOPT_MAXREDIRS</span>, <span class="hl-num">5</span>);</code></pre>
+<span class="hl-var">$client</span>-&gt;<span class="hl-fn">withCurlOption</span>(<span class="hl-cls">CURLOPT_ENCODING</span>, <span class="hl-str">''</span>);</code></pre>
+<p>These options are ignored here: <code>CURLOPT_URL</code>, <code>CURLOPT_PROTOCOLS</code>, <code>CURLOPT_REDIR_PROTOCOLS</code>, <code>CURLOPT_SSL_VERIFYPEER</code>, <code>CURLOPT_SSL_VERIFYHOST</code>, <code>CURLOPT_FOLLOWLOCATION</code>, <code>CURLOPT_MAXREDIRS</code>, <code>CURLOPT_PROXY</code>, <code>CURLOPT_HTTPPROXYTUNNEL</code>, <code>CURLOPT_RESOLVE</code> and <code>CURLOPT_RETURNTRANSFER</code>. Any other option is applied, including related ones such as <code>CURLOPT_PRE_PROXY</code>, <code>CURLOPT_CONNECT_TO</code> and <code>CURLOPT_PROTOCOLS_STR</code>: never take an option or its value from untrusted input.</p>
+
+<h3 id="redirects">Redirects</h3>
+<p>Redirects are followed, at most 3. Turn that off when the request carries a secret, or when only the URL you configured may answer. A 3xx then comes back as the response and nothing is sent to its <code>Location</code>.</p>
+<pre><code><span class="hl-var">$response</span> = <span class="hl-cls">HttpClient</span>::<span class="hl-fn">create</span>()
+    -&gt;<span class="hl-fn">withoutRedirects</span>()
+    -&gt;<span class="hl-fn">asForm</span>()
+    -&gt;<span class="hl-fn">post</span>(<span class="hl-var">$tokenUrl</span>, <span class="hl-var">$params</span>);
+
+<span class="hl-kw">if</span> (!<span class="hl-var">$response</span>-&gt;<span class="hl-fn">successful</span>()) {
+    <span class="hl-cmt">// a 3xx lands here; throw() only covers 4xx and 5xx</span>
+}</code></pre>
+
+<h3 id="response-size-limit">Response Size Limit</h3>
+<p>A body larger than the limit aborts the transfer with <code>HttpResponseTooLargeException</code>, a subclass of <code>HttpTransportException</code>. There is no limit by default.</p>
+<pre><code><span class="hl-kw">try</span> {
+    <span class="hl-var">$response</span> = <span class="hl-cls">HttpClient</span>::<span class="hl-fn">create</span>()
+        -&gt;<span class="hl-fn">withoutRedirects</span>()
+        -&gt;<span class="hl-fn">maxResponseBytes</span>(<span class="hl-num">262144</span>)
+        -&gt;<span class="hl-fn">get</span>(<span class="hl-var">$url</span>);
+} <span class="hl-kw">catch</span> (<span class="hl-cls">\Razy\Http\HttpResponseTooLargeException</span> <span class="hl-var">$e</span>) {
+    <span class="hl-var">$e</span>-&gt;<span class="hl-fn">getLimit</span>(); <span class="hl-cmt">// 262144</span>
+}</code></pre>
+<p>The limit counts body bytes after content decoding. It does not count response headers, or the bodies of redirects that are followed. With a <code>sink</code>, one attempt writes at most the limit, and the partial file is yours to discard. With <code>retry()</code> and a stream resource as the sink, each attempt writes after the one before, so the stream can end up holding more than the limit.</p>
 
 <hr>
 
@@ -332,6 +355,9 @@
 <tr><td><code>userAgent</code></td><td><code>(string $ua): static</code></td><td>User-Agent header</td></tr>
 <tr><td><code>retry</code></td><td><code>(int $times, int $sleepMs): static</code></td><td>Retry config</td></tr>
 <tr><td><code>withCurlOption</code></td><td><code>(int $opt, mixed $val): static</code></td><td>cURL option</td></tr>
+<tr><td><code>withoutRedirects</code></td><td><code>(): static</code></td><td>Return a 3xx instead of following it</td></tr>
+<tr><td><code>withRedirects</code></td><td><code>(): static</code></td><td>Follow redirects (default)</td></tr>
+<tr><td><code>maxResponseBytes</code></td><td><code>(?int $bytes): static</code></td><td>Abort a larger response body</td></tr>
 <tr><td><code>beforeSending</code></td><td><code>(Closure $cb): static</code></td><td>Pre-request hook</td></tr>
 <tr><td><code>afterResponse</code></td><td><code>(Closure $cb): static</code></td><td>Post-response hook</td></tr>
 <tr><td><code>get</code></td><td><code>(string $url, array $query = []): HttpResponse</code></td><td>GET request</td></tr>

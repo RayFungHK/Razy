@@ -57,9 +57,12 @@ use Razy\ArchiveSafety;
  * - Response wrapper with status helpers, JSON parsing, header access
  * - Request/response interceptors
  * - Retry support
+ * - Optional no-redirect mode and response size limit (ControlsTransfer)
  */
 class HttpClient implements ClientInterface
 {
+    use ControlsTransfer;
+
     /**
      * Hard cap on followed redirects (OAuth dossier S1). Kept public so tests
      * assert the real number, not a magic literal.
@@ -738,9 +741,8 @@ class HttpClient implements ClientInterface
         \curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
         \curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
 
-        // Follow redirects (S1 tightened the cap from 5 to 3)
-        \curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-        \curl_setopt($ch, CURLOPT_MAXREDIRS, self::MAX_REDIRECTS);
+        // Redirects: followed up to MAX_REDIRECTS (S1 tightened 5 to 3) unless withoutRedirects()
+        $this->applyRedirectPolicy($ch);
 
         // User-Agent
         if ($this->userAgent !== null) {
@@ -777,31 +779,10 @@ class HttpClient implements ClientInterface
             $this->applyBody($ch, $options['body'], $requestHeaders);
         }
 
-        // Sink (S1): stream the response straight to a file/resource instead of
-        // buffering — package downloads migrated off hand-rolled cURL would
-        // otherwise regress to whole-archive-in-RAM, so the sink is first-class.
-        // A path we opened ourselves is always closed below; a caller-supplied
-        // resource stays open — its owner closes it.
-        $sinkHandle = null;
-        $sinkOpened = false;
-        if (isset($options['sink'])) {
-            if (\is_resource($options['sink'])) {
-                $sinkHandle = $options['sink'];
-            } else {
-                $sinkHandle = @\fopen((string) $options['sink'], 'wb') ?: null;
-                $sinkOpened = $sinkHandle !== null;
-            }
-
-            if ($sinkHandle === null) {
-                // No curl_close: CurlHandle frees itself out of scope since PHP 8.0,
-                // and the explicit close is deprecated in 8.5 (kept as a comment so
-                // nobody "restores" it).
-                throw new HttpTransportException('Cannot open download sink: ' . (string) $options['sink']);
-            }
-
-            \curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
-            \curl_setopt($ch, CURLOPT_FILE, $sinkHandle);
-        }
+        // Sink (S1): package downloads must not hold a whole archive in RAM, so
+        // streaming out is first-class. A path opened here is always closed below;
+        // a caller-supplied resource stays open: its owner closes it.
+        [$sinkHandle, $sinkOpened] = isset($options['sink']) ? $this->openSink($ch, $options['sink']) : [null, false];
 
         // Byte-level progress (S1), paired with sink — XFERINFO is the modern
         // replacement for the deprecated progress callback and reports the
@@ -838,6 +819,9 @@ class HttpClient implements ClientInterface
             ($this->beforeCallback)($ch, $method, $url, $options);
         }
 
+        // Last, so no option set above undoes withoutRedirects() or maxResponseBytes()
+        $writer = $this->enforceTransferLimits($ch, $sinkHandle);
+
         // Execute
         $body = \curl_exec($ch);
         $statusCode = (int) \curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -846,6 +830,10 @@ class HttpClient implements ClientInterface
         // caller needs the bytes readable on success AND on failure).
         if ($sinkOpened) {
             \fclose($sinkHandle);
+        }
+
+        if ($writer?->exceeded()) {
+            throw $writer->tooLarge($method, $url, \curl_errno($ch));
         }
 
         if ($body === false) {
@@ -863,7 +851,7 @@ class HttpClient implements ClientInterface
         }
 
         // handle frees out of scope (PHP 8.5 deprecates curl_close)
-        return new HttpResponse($statusCode, \is_string($body) ? $body : '', $responseHeaders);
+        return new HttpResponse($statusCode, $writer?->body() ?? (\is_string($body) ? $body : ''), $responseHeaders);
     }
 
     /**

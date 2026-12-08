@@ -111,6 +111,11 @@ $agent->listen('social.user_resolved', function (array $payload) {
 
   // $fetch(): string 回傳 JWKS 本文，任何失敗就丟例外。URL 由設定組成，不從 token 讀；
   // TLS 驗證、不跟隨 redirect、timeout、大小上限都由它負責。
+  $fetch = static function () use ($jwksUrl): string {
+      $response = \Razy\Http\HttpClient::create()
+          ->withoutRedirects()->maxResponseBytes(262144)->timeout(5)->get($jwksUrl);
+      return $response->ok() ? $response->body() : throw new \RuntimeException('JWKS unavailable');
+  };
   $keys = new JwksCache($fetch, $cache, 'jwks.acme', ttlSeconds: 3600, cooldownSeconds: 300);
   $claims = (new IdTokenVerifier($keys, skewSeconds: 30))
       ->verify($idToken, IdTokenExpectation::withNonce($issuer, $clientId, $nonce));
