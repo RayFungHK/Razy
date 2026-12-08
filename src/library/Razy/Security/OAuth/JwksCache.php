@@ -47,6 +47,12 @@ use Throwable;
  * the caller's key, so every worker that shares the cache shares the keys.
  * Whoever can write that cache decides which signatures pass. A cache that
  * throws is not a refusal: the exception reaches the caller.
+ *
+ * Two workers that refresh the same expired entry are not ordered: the cache
+ * has no compare-and-set, so an older fetch that finishes last can replace a
+ * newer key set. The effect is bounded by the TTL: a rotated `kid` can be refused
+ * (`UnknownKey`) until the cooldown, and a withdrawn key can pass again until the
+ * restored snapshot's own TTL ends. A signature and the claims are still checked.
  */
 final class JwksCache
 {
