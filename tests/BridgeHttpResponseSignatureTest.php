@@ -232,13 +232,16 @@ final class BridgeHttpResponseSignatureTest extends TestCase
         $this->mount(maxResponseBytes: 1024);
         $envelope = \strlen('{"ok":true,"data":""}');
 
+        [$atCap, $fits] = $this->exchange($this->keyA, $this->body('big', [1024 - $envelope]));
+        $this->assertSame([200, 1024], [$fits->status(), \strlen($fits->body())], 'exactly the cap');
+        $this->assertTrue(ResponseSignature::verify($this->keyA, $atCap, 200, $fits->body(), $fits->header(self::HEADER)));
         [$request, $over] = $this->exchange($this->keyA, $this->body('big', [1024 - $envelope + 1]));
         $refusedResult = '{"ok":true,"data":"' . \str_repeat('x', 1024 - $envelope + 1) . '"}';
 
         $this->assertSame([500, '{"ok":false,"error":"result_too_large"}'], [$over->status(), $over->body()]);
         $this->assertTrue(ResponseSignature::verify($this->keyA, $request, 500, $over->body(), $over->header(self::HEADER)));
         $this->assertFalse(ResponseSignature::verify($this->keyA, $request, 200, $refusedResult, $over->header(self::HEADER)), 'the refused 200 was never signed');
-        $this->assertSame(['big'], $GLOBALS['r1_ran']);
+        $this->assertSame(['big', 'big'], $GLOBALS['r1_ran']);
     }
 
     public function testResponseVectorsSignTheSameInPhp(): void
