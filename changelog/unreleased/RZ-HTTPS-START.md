@@ -35,7 +35,8 @@ pass does not mean the value will be sent over TLS.
 
 ## Not covered
 - `SSE\StreamProxy` (`SSE::proxy()`) and the `PackageRunner` dependency healthcheck still accept a plain start URL
-  without the opt-in. `StreamProxy` also sends a scheme-less URL as plain HTTP.
+  without the opt-in. `StreamProxy` also sends a scheme-less URL as plain HTTP. **It sends the caller's headers with
+  it: do not send credentials through `StreamProxy` to anything but an `https://` upstream.** A fix is to follow.
 - A custom `ClientInterface` or `PackageTransportInterface` decides its own protocols, as does a subclass that
   overrides `executeRequest()`.
 - A caller's cURL callback that calls `curl_setopt()` while the request runs can still widen the protocols.
