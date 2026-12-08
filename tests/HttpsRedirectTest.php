@@ -20,8 +20,8 @@ use Razy\RepoInstaller;
 use Razy\SSE\StreamProxy;
 
 /**
- * Without the insecure-transport opt-in a request that starts on HTTPS is not
- * redirected to plain HTTP, against two real local servers: an HTTPS origin with
+ * Without the insecure-transport opt-in no request starts on plain HTTP, and one
+ * that starts on HTTPS is not redirected to it, against two real local servers: an HTTPS origin with
  * a self-signed certificate and a plain-HTTP target.
  */
 #[CoversClass(RedirectPolicy::class)]
@@ -260,6 +260,72 @@ final class HttpsRedirectTest extends TestCase
         $this->assertSame([], $this->hits('http'));
     }
 
+    // ── The start URL ──────────────────────────────────────────────
+
+    public function testASchemelessBaseUrlIsNotSentInCleartext(): void
+    {
+        $authority = $this->plainAuthority();
+
+        foreach ([$authority, 'user@' . $authority] as $base) {
+            $e = $this->refusal($this->client()->baseUrl($base), 'GET', '/landed');
+
+            $this->assertSame('HTTP transport failure for GET the request: Unsupported protocol', $e->getMessage(), $base);
+            $this->assertSame(CURLE_UNSUPPORTED_PROTOCOL, $e->getCurlErrno(), $base);
+        }
+        $this->assertSame([], $this->hits('http'));
+    }
+
+    public function testAnHttpUrlThatDoesNotParseIsRefusedBeforeTheTransfer(): void
+    {
+        $tail = '/' . $this->plainAuthority() . '/landed';
+
+        foreach (['http://' . $tail, 'HTTP://' . $tail] as $url) {
+            $e = $this->refusal($this->client(), 'GET', $url);
+
+            $this->assertStringStartsWith('Insecure transport rejected (HTTPS required) for ', $e->getMessage(), $url);
+            $this->assertSame(0, $e->getCurlErrno(), $url);
+        }
+        $this->refusal($this->client()->baseUrl('http:///' . $this->plainAuthority()), 'GET', '/landed');
+        $this->assertFalse((new HttpTransport())->download('http://' . $tail, self::$dir . '/sink'));
+        $this->assertSame([], $this->hits('http'));
+    }
+
+    public function testNeitherTheCallbackNorACustomOptionMovesTheStartToPlainHttp(): void
+    {
+        $authority = $this->plainAuthority();
+
+        foreach (['http://' . $authority . '/landed', $authority . '/landed'] as $to) {
+            $client = $this->client()
+                ->withCurlOption(CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS)
+                ->beforeSending(static function (CurlHandle $ch) use ($to): void {
+                    \curl_setopt($ch, CURLOPT_URL, $to);
+                    \curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+                    if (\defined('CURLOPT_PROTOCOLS_STR')) {
+                        \curl_setopt($ch, \constant('CURLOPT_PROTOCOLS_STR'), 'http,https');
+                    }
+                });
+
+            $e = $this->refusal($client, 'GET', self::$bases['https'] . '/landed');
+
+            $this->assertSame('HTTP transport failure for GET 127.0.0.1: Unsupported protocol', $e->getMessage(), $to);
+        }
+        $this->assertSame([], $this->hits('http'));
+    }
+
+    public function testTheOptInStillAllowsEveryPlainStartUrl(): void
+    {
+        $authority = $this->plainAuthority();
+        $unparsed = 'http:///' . $authority . '/landed';
+
+        $this->assertSame('landed', $this->client()->allowInsecureTransport()->baseUrl($authority)->get('/landed')->body());
+        $this->assertSame('landed', $this->client()->allowInsecureTransport()->get($unparsed)->body());
+
+        $this->optIn('1');
+        $this->assertSame('landed', $this->client()->baseUrl($authority)->get('/landed')->body());
+        $this->assertSame('landed', $this->client()->get($unparsed)->body());
+        $this->assertCount(4, $this->hits('http'));
+    }
+
     public function testWithoutRedirectsStillReturnsThe3xx(): void
     {
         $response = $this->client()->withoutRedirects()->get($this->redirect($this->cleartext()));
@@ -413,6 +479,11 @@ final class HttpsRedirectTest extends TestCase
     private function client(): HttpClient
     {
         return HttpClient::create()->timeout(10)->withCurlOption(CURLOPT_CAINFO, self::$dir . '/cert.pem');
+    }
+
+    private function plainAuthority(): string
+    {
+        return \substr(self::$bases['http'], \strlen('http://'));
     }
 
     private function cleartext(): string

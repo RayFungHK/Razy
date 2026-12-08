@@ -156,6 +156,8 @@ trait ControlsTransfer
     private function enforceTransferLimits(CurlHandle $ch, mixed $sink): ?BoundedBodyWriter
     {
         if (!$this->permitsInsecureTransport()) {
+            // The start URL too: cURL reads a URL without a scheme, and `http:///host`, as plain HTTP.
+            \curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
             \curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
         }
 

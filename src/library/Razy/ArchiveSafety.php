@@ -166,10 +166,17 @@ class ArchiveSafety
      * Distribution-URL policy: HTTPS only by default. Scheme-less values are
      * treated as local paths (LocalTransport) and pass. Plain HTTP requires an
      * explicit $allowInsecure opt-in (operator config), never a silent default.
+     * A caller that sends the value over the network must restrict the protocol
+     * itself, as a client may read a scheme-less value as a plain-HTTP host.
      */
     public static function isSecureUrl(string $url, bool $allowInsecure = false): bool
     {
-        $scheme = \strtolower((string) (\parse_url($url, \PHP_URL_SCHEME) ?: ''));
+        $scheme = \parse_url($url, \PHP_URL_SCHEME);
+        if ($scheme === false) {
+            // Not parseable, which is not "no scheme": cURL still sends `http:///host`.
+            $scheme = \preg_match('~^[a-z][a-z0-9+.\-]*(?=:)~i', $url, $written) === 1 ? $written[0] : '';
+        }
+        $scheme = \strtolower((string) $scheme);
 
         if ($scheme === '') {
             return true; // local file path — no network exposure

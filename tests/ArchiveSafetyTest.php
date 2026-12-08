@@ -88,6 +88,21 @@ class ArchiveSafetyTest extends TestCase
             ['smb://share/pool.zip', false, true],
             ['gopher://evil/x', false, false],
             ['phar://x/y', false, false],
+            // parse_url() rejects these; that must not read as "no scheme"
+            ['http:///mirror.local/p.zip', false, false],
+            ['HTTP:///mirror.local/p.zip', false, false],
+            ['http:///mirror.local/p.zip', true, true],
+            ['http://:80/p.zip', false, false],
+            ['http://mirror.local:99999999/p.zip', false, false],
+            ['phar:///tmp/a.phar/p.zip', false, false],
+            ['https:///packagist.org/p.zip', false, true],
+            ['ftp:///host/pool.zip', false, true],
+            // local paths keep passing
+            ['dist/vendor/pkg.zip', false, true],
+            ['./pkg.zip', false, true],
+            ['///var/local/repo/pkg.zip', false, true],
+            ['/var/local/repo/pkg:1.zip', false, true],
+            ['\\\server\share\pkg.zip', false, true],
         ];
     }
 

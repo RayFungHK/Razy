@@ -28,8 +28,9 @@ honour it, but `HttpClient` does not read it: a download that goes through `Http
 The variable is read from a loaded `.env` file, `$_ENV`, `$_SERVER` and the process environment, in that order. A
 `.env` file does not replace a variable that was already set when it loaded, so a real `0` still refuses.
 
-The check described here covers the URL a request starts with. Redirects from HTTPS to plain HTTP need the same opt-in
-since [RZ-HTTPS-REDIRECT](RZ-HTTPS-REDIRECT.md), which also lists what is not covered.
+The check described here covers the URL a request starts with. [RZ-HTTPS-START](RZ-HTTPS-START.md) closes the forms of
+that URL it let through, and redirects from HTTPS to plain HTTP need the same opt-in since
+[RZ-HTTPS-REDIRECT](RZ-HTTPS-REDIRECT.md). Both list what is not covered.
 
 ## Security: a global `env()` is no longer consulted, which can turn bridge enforcement off
 **If your application or a library declares a global `env()` that supplied `RAZY_BRIDGE_SECRET` from somewhere other

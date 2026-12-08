@@ -16,7 +16,8 @@ cleartext. Fix the server or the URL. For a trusted local mirror only, opt in as
 - PHP's stream wrapper cannot limit a redirect's protocol, so the last two follow no redirect at all, to HTTPS included.
 - `StreamProxy` and the healthcheck accept a plain `http://` start URL without an opt-in, as before. `StreamProxy` still
   follows its redirects from HTTP to HTTP or HTTPS, but not from HTTPS back to HTTP.
-- For `HttpClient`, `withCurlOption()` and `beforeSending()` cannot widen the redirect protocols without the opt-in.
+- For `HttpClient`, `withCurlOption()` and `beforeSending()` cannot widen the redirect protocols without the opt-in
+  (nor those of the start URL, since [RZ-HTTPS-START](RZ-HTTPS-START.md)).
   A caller's cURL callback that calls `curl_setopt()` during the transfer still can.
 - With the opt-in on, and with `withoutRedirects()`, nothing changes.
 

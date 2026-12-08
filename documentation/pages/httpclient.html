@@ -113,7 +113,10 @@
 <h3 id="curl-options">cURL Options</h3>
 <pre><code><span class="hl-cmt">// Set arbitrary cURL options</span>
 <span class="hl-var">$client</span>-&gt;<span class="hl-fn">withCurlOption</span>(<span class="hl-cls">CURLOPT_ENCODING</span>, <span class="hl-str">''</span>);</code></pre>
-<p>These options are ignored here: <code>CURLOPT_URL</code>, <code>CURLOPT_PROTOCOLS</code>, <code>CURLOPT_REDIR_PROTOCOLS</code>, <code>CURLOPT_SSL_VERIFYPEER</code>, <code>CURLOPT_SSL_VERIFYHOST</code>, <code>CURLOPT_FOLLOWLOCATION</code>, <code>CURLOPT_MAXREDIRS</code>, <code>CURLOPT_PROXY</code>, <code>CURLOPT_HTTPPROXYTUNNEL</code>, <code>CURLOPT_RESOLVE</code> and <code>CURLOPT_RETURNTRANSFER</code>. Any other option is applied, including related ones such as <code>CURLOPT_PRE_PROXY</code>, <code>CURLOPT_CONNECT_TO</code> and <code>CURLOPT_PROTOCOLS_STR</code>: never take an option or its value from untrusted input.</p>
+<p>These options are ignored here: <code>CURLOPT_URL</code>, <code>CURLOPT_PROTOCOLS</code>, <code>CURLOPT_REDIR_PROTOCOLS</code>, <code>CURLOPT_SSL_VERIFYPEER</code>, <code>CURLOPT_SSL_VERIFYHOST</code>, <code>CURLOPT_FOLLOWLOCATION</code>, <code>CURLOPT_MAXREDIRS</code>, <code>CURLOPT_PROXY</code>, <code>CURLOPT_HTTPPROXYTUNNEL</code>, <code>CURLOPT_RESOLVE</code> and <code>CURLOPT_RETURNTRANSFER</code>. Any other option is applied, including related ones such as <code>CURLOPT_PRE_PROXY</code>, <code>CURLOPT_CONNECT_TO</code> and <code>CURLOPT_PROTOCOLS_STR</code>: never take an option or its value from untrusted input. Without the insecure-transport opt-in the client sets the allowed protocols to HTTPS last, which overrides <code>CURLOPT_PROTOCOLS_STR</code>.</p>
+
+<h3 id="https-only">HTTPS Only</h3>
+<p>Requests go over HTTPS. Write the scheme in <code>baseUrl()</code>: <code>https://api.example.com</code>, not <code>api.example.com</code>. A plain-HTTP or scheme-less URL throws <code>HttpTransportException</code>, also when a <code>beforeSending()</code> callback sets it. For a trusted local server only, write <code>http://</code> and use <code>allowInsecureTransport()</code>, or set <code>RAZY_ALLOW_INSECURE_TRANSPORT</code> to <code>1</code> or <code>true</code>.</p>
 
 <h3 id="redirects">Redirects</h3>
 <p>Redirects are followed, at most 3, and only to HTTPS: one to plain HTTP throws <code>HttpTransportException</code> unless the client uses <code>allowInsecureTransport()</code> or <code>RAZY_ALLOW_INSECURE_TRANSPORT</code> is <code>1</code> or <code>true</code>. Turn following off when the request carries a secret, or when only the URL you configured may answer. A 3xx then comes back as the response and nothing is sent to its <code>Location</code>.</p>
@@ -139,7 +142,7 @@
 <p>The limit counts body bytes after content decoding. It does not count response headers, or the bodies of redirects that are followed. With a <code>sink</code>, one attempt writes at most the limit, and the partial file is yours to discard. With <code>retry()</code> and a stream resource as the sink, each attempt writes after the one before, so the stream can end up holding more than the limit.</p>
 
 <h3 id="error-messages">Error Messages</h3>
-<p>An <code>HttpTransportException</code> names the host only, never the userinfo, path or query, which can carry a credential. Where libcurl failed, its code is the cURL error number and the text is the generic one for that number; a refused plain-HTTP URL or a sink that cannot be opened has code 0. A URL with a literal <code>@</code> after the host part is named <code>the request</code>.</p>
+<p>An <code>HttpTransportException</code> names the host only, never the userinfo, path or query, which can carry a credential. Where libcurl failed, its code is the cURL error number and the text is the generic one for that number; a plain-HTTP URL refused before the transfer or a sink that cannot be opened has code 0. A URL that cURL is not allowed to send, such as a scheme-less one, has the number of <code>CURLE_UNSUPPORTED_PROTOCOL</code>. A URL with a literal <code>@</code> after the host part is named <code>the request</code>.</p>
 
 <hr>
 
