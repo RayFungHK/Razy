@@ -17,6 +17,8 @@
 namespace Razy;
 
 use Razy\Exception\PackageIntegrityException;
+use Razy\Http\LogTarget;
+use SensitiveParameter;
 
 /**
  * PackageVerifier — checksum & URL-policy gate for every remote pack/phar fetch.
@@ -157,12 +159,12 @@ final class PackageVerifier
      * @param string $url Repository or artifact URL about to be fetched
      * @param bool|null $allowInsecure Explicit override; null = read operator opt-in
      */
-    public static function assertSecureUrl(string $url, ?bool $allowInsecure = null): void
+    public static function assertSecureUrl(#[SensitiveParameter] string $url, ?bool $allowInsecure = null): void
     {
         $allow = $allowInsecure ?? self::insecureTransportAllowed();
 
         if (!ArchiveSafety::isSecureUrl($url, $allow)) {
-            throw new PackageIntegrityException('Insecure artifact URL rejected (HTTPS required): ' . $url . ' — set RAZY_ALLOW_INSECURE_TRANSPORT=1 only for a trusted local mirror.');
+            throw new PackageIntegrityException('Insecure artifact URL rejected (HTTPS required) for ' . LogTarget::host($url) . ' — set RAZY_ALLOW_INSECURE_TRANSPORT=1 only for a trusted local mirror.');
         }
     }
 

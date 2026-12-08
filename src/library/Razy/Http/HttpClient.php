@@ -17,6 +17,7 @@ namespace Razy\Http;
 use Closure;
 use CurlHandle;
 use Razy\ArchiveSafety;
+use SensitiveParameter;
 
 /**
  * Fluent HTTP client wrapper around PHP's cURL extension.
@@ -447,7 +448,7 @@ class HttpClient implements ClientInterface
      * @param string $url URL or path
      * @param array<string,mixed> $query Additional query parameters
      */
-    public function get(string $url, array $query = []): HttpResponse
+    public function get(#[SensitiveParameter] string $url, #[SensitiveParameter] array $query = []): HttpResponse
     {
         return $this->send('GET', $url, ['query' => $query]);
     }
@@ -458,7 +459,7 @@ class HttpClient implements ClientInterface
      * @param string $url URL or path
      * @param array<string,mixed> $data Request body data
      */
-    public function post(string $url, array $data = []): HttpResponse
+    public function post(#[SensitiveParameter] string $url, array $data = []): HttpResponse
     {
         return $this->send('POST', $url, ['body' => $data]);
     }
@@ -469,7 +470,7 @@ class HttpClient implements ClientInterface
      * @param string $url URL or path
      * @param array<string,mixed> $data Request body data
      */
-    public function put(string $url, array $data = []): HttpResponse
+    public function put(#[SensitiveParameter] string $url, array $data = []): HttpResponse
     {
         return $this->send('PUT', $url, ['body' => $data]);
     }
@@ -480,7 +481,7 @@ class HttpClient implements ClientInterface
      * @param string $url URL or path
      * @param array<string,mixed> $data Request body data
      */
-    public function patch(string $url, array $data = []): HttpResponse
+    public function patch(#[SensitiveParameter] string $url, array $data = []): HttpResponse
     {
         return $this->send('PATCH', $url, ['body' => $data]);
     }
@@ -491,7 +492,7 @@ class HttpClient implements ClientInterface
      * @param string $url URL or path
      * @param array<string,mixed> $data Request body data
      */
-    public function delete(string $url, array $data = []): HttpResponse
+    public function delete(#[SensitiveParameter] string $url, array $data = []): HttpResponse
     {
         return $this->send('DELETE', $url, ['body' => $data]);
     }
@@ -502,7 +503,7 @@ class HttpClient implements ClientInterface
      * @param string $url URL or path
      * @param array<string,mixed> $query Additional query parameters
      */
-    public function head(string $url, array $query = []): HttpResponse
+    public function head(#[SensitiveParameter] string $url, #[SensitiveParameter] array $query = []): HttpResponse
     {
         return $this->send('HEAD', $url, ['query' => $query]);
     }
@@ -512,7 +513,7 @@ class HttpClient implements ClientInterface
      *
      * @param string $url URL or path
      */
-    public function options(string $url): HttpResponse
+    public function options(#[SensitiveParameter] string $url): HttpResponse
     {
         return $this->send('OPTIONS', $url);
     }
@@ -535,7 +536,7 @@ class HttpClient implements ClientInterface
      *
      * @return HttpResponse
      */
-    public function send(string $method, string $url, array $options = []): HttpResponse
+    public function send(string $method, #[SensitiveParameter] string $url, #[SensitiveParameter] array $options = []): HttpResponse
     {
         $fullUrl = $this->buildUrl($url, $options['query'] ?? []);
         $attempt = 0;
@@ -702,7 +703,7 @@ class HttpClient implements ClientInterface
      * @param string $url Full URL
      * @param array<string,mixed> $options Request options
      */
-    protected function executeRequest(string $method, string $url, array $options = []): HttpResponse
+    protected function executeRequest(string $method, #[SensitiveParameter] string $url, #[SensitiveParameter] array $options = []): HttpResponse
     {
         // Fail loud BEFORE any network I/O (OAuth dossier S1, Q5): a plain-HTTP
         // URL is rejected unless this client (or RAZY_ALLOW_INSECURE_TRANSPORT=1)
@@ -782,7 +783,7 @@ class HttpClient implements ClientInterface
         // Sink (S1): package downloads must not hold a whole archive in RAM, so
         // streaming out is first-class. A path opened here is always closed below;
         // a caller-supplied resource stays open: its owner closes it.
-        [$sinkHandle, $sinkOpened] = isset($options['sink']) ? $this->openSink($ch, $options['sink']) : [null, false];
+        [$sinkHandle, $sinkOpened] = isset($options['sink']) ? $this->openSink($ch, $options['sink'], $method, $url) : [null, false];
 
         // Byte-level progress (S1), paired with sink — XFERINFO is the modern
         // replacement for the deprecated progress callback and reports the
@@ -837,15 +838,15 @@ class HttpClient implements ClientInterface
         }
 
         if ($body === false) {
-            $error = \curl_error($ch);
             $errno = \curl_errno($ch);
             // handle frees out of scope (see sink-branch note; PHP 8.5 deprecates curl_close)
 
             // Fail loud (S1): a request that never produced a response is an
             // error, not a fabricated status-0 response. The old synthetic
             // return was the phantom class the queue CLI only just escaped (Q3).
+            // curl_strerror(), not curl_error(): libcurl's detailed text can quote the URL.
             throw new HttpTransportException(
-                \sprintf('HTTP transport failure for %s %s: %s', \strtoupper($method), $url, $error),
+                \sprintf('HTTP transport failure for %s %s: %s', \strtoupper($method), LogTarget::host($url), \curl_strerror($errno) ?? 'cURL error ' . $errno),
                 $errno,
             );
         }
@@ -863,7 +864,7 @@ class HttpClient implements ClientInterface
      *
      * @throws HttpTransportException when plain HTTP is used without opt-in
      */
-    protected function assertSecureTransport(string $url): void
+    protected function assertSecureTransport(#[SensitiveParameter] string $url): void
     {
         // env() is a bootstrap helper; tests may run without it loaded.
         $allow = $this->allowInsecureTransport
@@ -871,7 +872,7 @@ class HttpClient implements ClientInterface
 
         if (!ArchiveSafety::isSecureUrl($url, $allow)) {
             throw new HttpTransportException(
-                'Insecure transport rejected (HTTPS required): ' . $url
+                'Insecure transport rejected (HTTPS required) for ' . LogTarget::host($url)
                 . ' — allowInsecureTransport(true) / RAZY_ALLOW_INSECURE_TRANSPORT=1 only for a trusted local mirror.',
             );
         }

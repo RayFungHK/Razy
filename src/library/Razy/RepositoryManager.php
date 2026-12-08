@@ -246,7 +246,7 @@ class RepositoryManager
 
         $response = $this->httpGet($indexUrl);
         if ($response === null) {
-            $this->notify(self::TYPE_ERROR, ['Failed to fetch index (registry unreachable or index.json not found)', $indexUrl]);
+            $this->notify(self::TYPE_ERROR, ['Failed to fetch index (registry unreachable or index.json not found)', Http\LogTarget::host($indexUrl, 'a repository')]);
             return null;
         }
 
@@ -264,20 +264,20 @@ class RepositoryManager
                 // Signed content we cannot verify is UNVERIFIED content — say so,
                 // never silently drop to "trusted".
                 $this->indexTrust[$repoUrl] = self::TRUST_UNSIGNED;
-                $this->notify(self::TYPE_INFO, ['Index is signed but no pinned public key is available (asset keys/official-repo.pub or ' . PackageSignature::ENV_PUBKEY . ') — treating as UNVERIFIED', $repoUrl]);
+                $this->notify(self::TYPE_INFO, ['Index is signed but no pinned public key is available (asset keys/official-repo.pub or ' . PackageSignature::ENV_PUBKEY . ') — treating as UNVERIFIED', Http\LogTarget::host($repoUrl, 'a repository')]);
             } else {
                 try {
                     $valid = PackageSignature::verify($response, \trim($signature), $pinnedKey);
                 } catch (PackageIntegrityException $e) {
                     $this->indexTrust[$repoUrl] = self::TRUST_INVALID;
-                    $this->notify(self::TYPE_ERROR, ['Index signature check failed: ' . $e->getMessage(), $repoUrl]);
+                    $this->notify(self::TYPE_ERROR, ['Index signature check failed: ' . $e->getMessage(), Http\LogTarget::host($repoUrl, 'a repository')]);
 
                     return null;
                 }
 
                 if ($valid !== true) {
                     $this->indexTrust[$repoUrl] = self::TRUST_INVALID;
-                    $this->notify(self::TYPE_ERROR, ['Index signature INVALID against the pinned publisher key — tampered index? refusing to parse it', $repoUrl]);
+                    $this->notify(self::TYPE_ERROR, ['Index signature INVALID against the pinned publisher key — tampered index? refusing to parse it', Http\LogTarget::host($repoUrl, 'a repository')]);
 
                     return null;
                 }
@@ -287,12 +287,12 @@ class RepositoryManager
             }
         } else {
             $this->indexTrust[$repoUrl] = self::TRUST_UNSIGNED;
-            $this->notify(self::TYPE_INFO, ['UNVERIFIED registry: no index.sig published — integrity is checksum-only', $repoUrl]);
+            $this->notify(self::TYPE_INFO, ['UNVERIFIED registry: no index.sig published — integrity is checksum-only', Http\LogTarget::host($repoUrl, 'a repository')]);
         }
 
         $data = \json_decode($response, true);
         if (\json_last_error() !== JSON_ERROR_NONE) {
-            $this->notify(self::TYPE_ERROR, ['Invalid index JSON', $repoUrl]);
+            $this->notify(self::TYPE_ERROR, ['Invalid index JSON', Http\LogTarget::host($repoUrl, 'a repository')]);
             return null;
         }
 
@@ -590,7 +590,7 @@ class RepositoryManager
         // HTTPS-only rule as artifact downloads (ArchiveSafety::isSecureUrl);
         // insecure sources need the explicit operator opt-in.
         if (!ArchiveSafety::isSecureUrl($url, PackageVerifier::insecureTransportAllowed())) {
-            $this->notify(self::TYPE_ERROR, ['Insecure repository URL rejected (HTTPS required; set RAZY_ALLOW_INSECURE_TRANSPORT=1 to override)', $url]);
+            $this->notify(self::TYPE_ERROR, ['Insecure repository URL rejected (HTTPS required; set RAZY_ALLOW_INSECURE_TRANSPORT=1 to override)', Http\LogTarget::host($url, 'a repository')]);
 
             return null;
         }

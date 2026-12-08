@@ -16,6 +16,7 @@ namespace Razy\Security\OAuth;
 
 use Razy\Exception\OAuthException;
 use Razy\Http\HttpTransportException;
+use SensitiveParameter;
 
 /**
  * The OAuth 2.0 authorization-code core (OAuth dossier S2).
@@ -189,7 +190,7 @@ final class OAuth2
     /**
      * @param array<string,string> $params form fields (secrets stay out of logs — this method never logs)
      */
-    private function tokenRequest(string $url, array $params, OAuthConfig $config): TokenResponse
+    private function tokenRequest(#[SensitiveParameter] string $url, array $params, OAuthConfig $config): TokenResponse
     {
         $headers = [
             'Content-Type' => 'application/x-www-form-urlencoded',

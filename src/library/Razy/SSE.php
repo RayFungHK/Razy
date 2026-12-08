@@ -20,6 +20,7 @@ namespace Razy;
 use Closure;
 use InvalidArgumentException;
 use Razy\SSE\StreamProxy;
+use SensitiveParameter;
 
 /**
  * Server-Sent Events (SSE) stream handler.
@@ -284,7 +285,7 @@ class SSE
      * @param string|null $body
      * @param int|null $timeout
      */
-    public function proxy(string $url, array $headers = [], string $method = 'GET', ?string $body = null, ?int $timeout = null): void
+    public function proxy(#[SensitiveParameter] string $url, array $headers = [], string $method = 'GET', ?string $body = null, ?int $timeout = null): void
     {
         (new StreamProxy($this))->relay($url, $headers, $method, $body, $timeout);
     }

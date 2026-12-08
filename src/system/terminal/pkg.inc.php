@@ -487,26 +487,12 @@ return function (string ...$args) use (&$parameters) {
         $this->writeLineLogging('[{@c:yellow}SEARCH{@reset}] Looking for: {@c:cyan}' . $pkgCode . '{@reset}', true);
 
         $repoManager = new RepositoryManager($repositories);
-        $pkgInfo = $repoManager->getModuleInfo($pkgCode);
-
         // Publisher trust banner (S5/G4): never silent about an unsigned or
         // REFUSED (signature-invalid) registry.
-        foreach ($repoManager->getTrustReport() as $trustUrl => $trustState) {
-            if ($trustState === RepositoryManager::TRUST_INVALID) {
-                $this->writeLineLogging('{@c:red}[SIGNATURE INVALID]{@reset} ' . $trustUrl . ' — index.sig failed verification against the pinned publisher key; index REFUSED.', true);
-            } elseif ($trustState === RepositoryManager::TRUST_UNSIGNED) {
-                $this->writeLineLogging('{@c:yellow}[UNVERIFIED]{@reset} ' . $trustUrl . ' — no index.sig (or no pinned key): integrity is checksum-only.', true);
-            } else {
-                $this->writeLineLogging('{@c:green}[SIGNED]{@reset} ' . $trustUrl . ' — index verified against the pinned publisher key.', true);
-            }
-        }
+        $notFound = '{@c:red}[Error]{@reset} Package "' . $pkgCode . '" not found in configured repositories.';
+        $pkgInfo = RepositoryTrustBanner::moduleInfo($this, $repoManager, $pkgCode, $notFound, 'packages');
 
         if (!$pkgInfo) {
-            $this->writeLineLogging('{@c:red}[Error]{@reset} Package "' . $pkgCode . '" not found in configured repositories.', true);
-            $this->writeLineLogging('', true);
-            $this->writeLineLogging('Use search command to find available packages:', true);
-            $this->writeLineLogging('  {@c:cyan}php Razy.phar search ' . $pkgCode . '{@reset}', true);
-
             return false;
         }
 

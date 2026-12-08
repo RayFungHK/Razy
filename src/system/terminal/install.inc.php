@@ -37,6 +37,7 @@ use Phar;
 use Razy\Exception\PackageIntegrityException;
 use Razy\Http\HttpClient;
 use Razy\Http\HttpTransportException;
+use Razy\Http\LogTarget;
 use Razy\Util\PathUtil;
 
 return function (string $repository = '', string $targetPath = '', ...$options) use (&$parameters) {
@@ -211,25 +212,12 @@ return function (string $repository = '', string $targetPath = '', ...$options) 
 
             // Initialize RepositoryManager with the configured repository list and query
             $repoManager = new RepositoryManager($repositories);
-            $moduleInfo = $repoManager->getModuleInfo($moduleCode);
-
             // Publisher trust banner (S5/G4): never silent about an unsigned or
             // REFUSED (signature-invalid) registry, even when lookup "succeeded".
-            foreach ($repoManager->getTrustReport() as $trustUrl => $trustState) {
-                if ($trustState === RepositoryManager::TRUST_INVALID) {
-                    $this->writeLineLogging('{@c:red}[SIGNATURE INVALID]{@reset} ' . $trustUrl . ' — index.sig failed verification against the pinned publisher key; index REFUSED.', true);
-                } elseif ($trustState === RepositoryManager::TRUST_UNSIGNED) {
-                    $this->writeLineLogging('{@c:yellow}[UNVERIFIED]{@reset} ' . $trustUrl . ' — no index.sig (or no pinned key): integrity is checksum-only.', true);
-                } else {
-                    $this->writeLineLogging('{@c:green}[SIGNED]{@reset} ' . $trustUrl . ' — index verified against the pinned publisher key.', true);
-                }
-            }
+            $notFound = '{@c:red}[ERROR] Module "' . $moduleCode . '" not found in configured repositories.{@reset}';
+            $moduleInfo = RepositoryTrustBanner::moduleInfo($this, $repoManager, $moduleCode, $notFound, 'modules');
 
             if (!$moduleInfo) {
-                $this->writeLineLogging('{@c:red}[ERROR] Module "' . $moduleCode . '" not found in configured repositories.{@reset}', true);
-                $this->writeLineLogging('', true);
-                $this->writeLineLogging('Use search command to find available modules:', true);
-                $this->writeLineLogging('  {@c:cyan}php Razy.phar search ' . $moduleCode . '{@reset}', true);
                 exit(1);
             }
 
@@ -944,9 +932,9 @@ return function (string $repository = '', string $targetPath = '', ...$options) 
                                 // AFTER fetches, so the trust report is populated.
                                 foreach ($repoManager->getTrustReport() as $trustUrl => $trustState) {
                                     if ($trustState === RepositoryManager::TRUST_INVALID) {
-                                        $this->writeLineLogging('  {@c:red}[SIGNATURE INVALID]{@reset} ' . $trustUrl . ' — index REFUSED.', true);
+                                        $this->writeLineLogging('  {@c:red}[SIGNATURE INVALID]{@reset} ' . LogTarget::host($trustUrl, 'a repository') . ' — index REFUSED.', true);
                                     } elseif ($trustState === RepositoryManager::TRUST_UNSIGNED) {
-                                        $this->writeLineLogging('  {@c:yellow}[UNVERIFIED]{@reset} ' . $trustUrl . ' — integrity is checksum-only.', true);
+                                        $this->writeLineLogging('  {@c:yellow}[UNVERIFIED]{@reset} ' . LogTarget::host($trustUrl, 'a repository') . ' — integrity is checksum-only.', true);
                                     }
                                 }
                             }

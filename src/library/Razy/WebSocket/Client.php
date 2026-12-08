@@ -18,7 +18,9 @@
 namespace Razy\WebSocket;
 
 use Closure;
+use Razy\Http\LogTarget;
 use RuntimeException;
+use SensitiveParameter;
 use Throwable;
 
 /**
@@ -75,7 +77,7 @@ class Client
      *
      * @throws RuntimeException on connection or handshake failure
      */
-    public static function connect(string $url, array $headers = [], int $timeout = 5): static
+    public static function connect(#[SensitiveParameter] string $url, array $headers = [], int $timeout = 5): static
     {
         $parsed = self::parseUrl($url);
 
@@ -121,11 +123,11 @@ class Client
      *
      * @throws RuntimeException on invalid URL
      */
-    private static function parseUrl(string $url): array
+    private static function parseUrl(#[SensitiveParameter] string $url): array
     {
         $parsed = \parse_url($url);
         if ($parsed === false || !isset($parsed['host'])) {
-            throw new RuntimeException('Invalid WebSocket URL: ' . $url);
+            throw new RuntimeException('Invalid WebSocket URL for ' . LogTarget::host($url));
         }
 
         $scheme = \strtolower($parsed['scheme'] ?? 'ws');
