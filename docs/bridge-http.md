@@ -44,9 +44,10 @@ public function __onLoad(Agent $agent): bool
   `source`, never a name taken from the request.
 - When the operator also sets `RAZY_BRIDGE_SECRET`, that in-process envelope check still runs; the endpoint signs
   it after the HTTP signature was verified, as the MCP bridge does.
-- `HttpEndpoint` options: `maxBodyBytes` (default 1 MiB, at most 16 MiB) and `onReject`, a
-  `Closure(BridgeRejection): void` told why a request was refused. `$rejection->reason` and `->keyId` are safe to
-  log; they never hold a header value, a body, a signature or a secret.
+- `HttpEndpoint` options: `maxBodyBytes` (default 1 MiB, at most 16 MiB), `onReject`, a
+  `Closure(BridgeRejection): void` told why a request was refused, `maxResponseBytes` (default 1 MiB, 1 KiB-16 MiB;
+  see "Response size") and `retryAfterSeconds` (default 2, 1-3600; see "Retry-After"). `$rejection->reason`,
+  `->keyId` and `->kind` are safe to log; they never hold a header value, a body, a signature or a secret.
 - **No PHP session.** The endpoint's path is registered with `RequestResolver::addSessionless()`, and the dist's
   `setSession()` skips `session_start()` for it: a bridge call, refused or not, sets no cookie, creates no session
   file and never waits on a session lock. Other paths of the dist are unchanged.
@@ -62,7 +63,7 @@ public function __onLoad(Agent $agent): bool
 | `id` | 1-64 of `A-Z a-z 0-9 . _ @ -`; the caller names it in `X-Razy-Bridge-Key` |
 | `secret` | at least 32 bytes (draw 32 random bytes and encode them); only the length is checked. It is not a property of the object: `var_export`, `(array)`, `var_dump`/`print_r` (`__debugInfo`) and `json_encode` show no secret, and `serialize`, `unserialize` and `clone` throw |
 | `source` | same alphabet as `id`; the caller name `__onBridgeCall()` receives |
-| `allow` | `<module code>:command` or `<module code>:*`, with module codes as the framework accepts them (`acme/notes.v2` too, never `../x`); an empty list reaches nothing; there is no global `*` |
+| `allow` | `<module code>:command` or `<module code>:*`, with module codes as the framework accepts them (`acme/notes.v2` too, never `../x`); an empty list reaches no module command; there is no global `*`. Every key may call the built-in `ping` (see 2), which runs no module code |
 
 **Rotation:** list the new key beside the old one (two active keys), move every caller to the new id, then remove
 the old key. A request signed with a removed key is refused.
@@ -169,10 +170,123 @@ against its whole pattern first, so none can add a line.
 | module loaded and command registered | 404 `unknown_command` |
 | `__onBridgeCall($source, $command)` | 403 `forbidden` |
 | handler returns | 200 `{"ok": true, "data": <value>}`; it threw: 500 `command_failed` |
+| handler (or `__onBridgeCall()`) threw a `BridgeRefusal` | its kind's status, `refused` with `kind` (see below) |
+| the answer is at most `maxResponseBytes` | 500 `result_too_large` (the command ran) |
 
-Every answer is JSON, `Cache-Control: no-store`. A refusal is `{"ok": false, "error": "<code>"}`. The four
-authentication failures share one answer, so a caller cannot tell which check failed; `onReject` gets the reason.
-Handler output is dropped (see 1).
+The built-in `ping` leaves this order after the body check: it skips the allow-list, the module lookup and the gate.
+
+Every answer is JSON, `Cache-Control: no-store`, with a `Content-Length`. A refusal is
+`{"ok": false, "error": "<code>"}` (a typed refusal adds `"kind"`). The four authentication failures share one
+answer, so a caller cannot tell which check failed; `onReject` gets the reason. Handler output is dropped (see 1).
+
+### Error codes (closed)
+
+The `error` of a refusal is one of these, and nothing else. The list is closed and only grows: a new code is added
+here, in `HttpEndpoint::ERROR_CODES`, and in the CHANGELOG, and an existing code never changes its meaning or its
+status. A client maps a code it does not know to its own "bad answer" (and fails closed); it never guesses.
+Every answer leaves through one method, `HttpEndpoint::answer()`, which turns an `error` outside
+`HttpEndpoint::ERROR_CODES` into 500 `command_failed`, so an unlisted code cannot reach a client. Beside it,
+`BridgeHttpErrorCodesTest` fails when the endpoint can answer a code that is not in this table (or the other way
+round), and when an `error` in the endpoint is not written as a literal from the list.
+
+| Error | Status | Meaning | Client action |
+|---|---|---|---|
+| `method_not_allowed` | 405 | not `POST` | fix the client |
+| `malformed_request` | 400 | query string, a header or the path outside its pattern, a header missing | fix the client |
+| `unsupported_media_type` | 415 | `Content-Type` is not `application/json` | fix the client |
+| `body_too_large` | 413 | body over `maxBodyBytes` | send less |
+| `unauthorized` | 401 | unknown key, bad signature, timestamp out of the window, or a used nonce (one answer) | check key, secret and clock (`ping`); never retry the same bytes |
+| `unavailable` | 503 | the nonce store could not answer; the call did not run | retry later (sign again), fail closed meanwhile |
+| `bad_body` | 400 | the signed body is not a call | fix the client |
+| `forbidden` | 403 | the key's allow-list or `__onBridgeCall()` refused | do not retry |
+| `unknown_command` | 404 | module not loaded or command not registered (one answer) | do not retry |
+| `refused` | 404 / 422 / 403 / 409 / 413 / 503 (by `kind`) | the command refused with a typed outcome | by `kind` (below) |
+| `command_failed` | 500 | the command threw an ordinary exception | treat as a server fault; a write may have happened |
+| `unencodable_result` | 500 | the command returned a value JSON cannot encode | treat as a server fault; the command ran |
+| `result_too_large` | 500 | the command's answer is over `maxResponseBytes`; it is never cut | treat as a server fault; the command ran |
+
+### Typed refusals
+
+A handler refuses with an outcome the caller can act on by throwing `Razy\Bridge\BridgeRefusal`:
+
+```php
+throw new BridgeRefusal(BridgeRefusal::NOT_FOUND);                 // or ->CONFLICT, ...
+throw new BridgeRefusal(BridgeRefusal::UNAVAILABLE, $dbException);  // the cause stays in the server log
+```
+
+The answer is exactly `{"ok": false, "error": "refused", "kind": "<kind>"}` with the kind's status:
+
+| `kind` | Status | Use it when | Why this status |
+|---|---|---|---|
+| `not_found` | 404 | the thing the arguments name does not exist | the usual "no such resource"; the `error` (`refused`, not `unknown_command`) tells it from a missing command |
+| `invalid_input` | 422 | the arguments are valid JSON but not acceptable | 400 already means the bridge envelope is wrong (`malformed_request`, `bad_body`); 422 is "understood, not acceptable" |
+| `forbidden` | 403 | the command refuses this caller or this target | the usual "refused for who you are" |
+| `conflict` | 409 | the call conflicts with the current state | the usual "state conflict" |
+| `too_large` | 413 | the input is larger than the command accepts | "request too large", as `body_too_large`, but decided by the command |
+| `unavailable` | 503 | a dependency of the command (a database) is down; nothing was changed | "try again later"; it carries `Retry-After` |
+
+- **Closed.** A kind outside the list makes the constructor throw a `LogicException`, which is an ordinary failure:
+  500 `command_failed`. A refusal cannot be unserialized (`LogicException`), and one built without its constructor
+  (reflection), which has no kind, is also 500 `command_failed`.
+- **Not leaky.** The message is fixed by the kind (`Bridge call refused: <kind>.`), and only the kind leaves the
+  server: not the message, not the cause (`$previous`), not a trace. There is no free-text field, because a string
+  a handler builds could carry a secret. The controller's `__onError()` still sees the refusal, like any exception
+  a handler throws: the default one writes **one error record per refusal** (with the trace and the cause) to the
+  server log, expected outcomes such as `not_found` included. `onReject` gets a `BridgeRejection` with reason
+  `refused_by_command` and the `kind`, and no cause.
+- **Headers.** A refusal carries exactly the headers of a successful answer (`Content-Type`, `Content-Length`,
+  `Cache-Control`, `X-Content-Type-Options` and the dist's security headers), plus `Retry-After` on 503. The
+  `X-Error-Id` the default `__onError()` renderer adds is removed: it names the log record that holds the cause.
+  (`command_failed` keeps its `X-Error-Id`, as before: an operator needs it to find an unexpected failure, and the
+  record it names is the same server log.)
+- **After the signature.** A refusal is an answer to a verified call: its nonce is used, and a replay is 401.
+- Any other exception stays 500 `command_failed`, as before.
+
+### Retry-After
+
+Every 503 carries `Retry-After: <seconds>` (an integer, the endpoint's `retryAfterSeconds`, default 2). There are two
+causes, and both mean the same to a client: **retry later, and fail closed until then.**
+
+- `unavailable`: the nonce store could not answer; the call did not run.
+- `refused` with kind `unavailable`: the command's own dependency is down; the command says nothing was changed.
+
+A retry is a new request: sign it again with a new nonce (a nonce is single-use).
+
+### Response size
+
+An answer is at most `maxResponseBytes` (default 1 MiB, like the request; 1 KiB-16 MiB), measured on the whole
+encoded JSON body. A result over the cap is refused whole as 500 `result_too_large`, never cut: the command has run,
+so a client treats it as a server fault and does not repeat a write blindly. **A command that wrote before its
+answer went over the cap has already run:** a retry is a new request with a new nonce, and it is not idempotent.
+Every answer states its `Content-Length`, so a client can refuse an over-long answer before reading it.
+
+The cap is on by default for every mount. There is no "no cap" value; to widen it, mount with
+`maxResponseBytes: HttpEndpoint::MAX_RESPONSE_LIMIT` (16 MiB), and return larger data some other way.
+
+### Built-in ping
+
+A signed call that needs no module, for a client's boot and readiness checks:
+
+```json
+{"module": "razy", "command": "ping"}
+```
+
+(`args` absent, `[]` or `{}`; `"args": null` is `bad_body`.) `razy` has no slash, so no module can have that code. It is sent and signed like any
+call (path, the four headers, a new nonce) and answers
+
+```json
+{"ok": true, "data": {"protocol": "RAZY-BRIDGE-HTTP-1", "now": 1800000007}}
+```
+
+where `now` is the endpoint's clock in Unix seconds. A 200 means the key, the secret, the clock and the nonce store
+all work; compare `now` with your clock to see your drift. A 401 means the key, the secret or the clock is wrong
+(one answer, as for any call); a 503 means the nonce store is down.
+
+**Every valid key may ping, whatever its allow-list**, because a ping runs no module code, reaches no module gate
+and changes nothing but its own nonce. It tells a key holder only what any of its calls already tells it: that the
+key works, the protocol name and the server time. It is not a door to a module: any other `razy` body
+(`args`, another command, another spelling) is `bad_body`, as before. `RAZY_BRIDGE_SECRET` guards the in-process
+door of a module command, so a ping, which calls none, does not use it.
 
 **Nonce lifetime.** A nonce is kept until `timestamp + 2 * skew + 1`. One verifier accepts the timestamp until
 `timestamp + skew` by its own clock; a second verifier on the same store whose clock is up to `skew` behind accepts
@@ -269,7 +383,8 @@ answer = json.load(urllib.request.urlopen(req, timeout=5))
 **Test vectors** ([`vectors.json`](../tests/fixtures/bridge-http/vectors.json)), produced with the code above and
 checked byte for byte by `BridgeHttpVerifierTest`: `sign` gives, for each request, the body hash, the canonical
 text and the signature; `verify` gives requests with the clock (`now`) and the expected result of each in order
-(the key id, or the rejection reason). An implementation passes when it reproduces both lists.
+(the key id, or the rejection reason). An implementation passes when it reproduces both lists. The vector
+"built-in ping" signs the ping body of 2.
 
 ## 4. Threats
 
@@ -287,6 +402,10 @@ text and the signature; `verify` gives requests with the clock (`now`) and the e
 | Downgrade to unsigned | No unsigned mode: a verifier needs a key; a request without the headers is refused; the dist's `RAZY_BRIDGE_SECRET` check still runs | `testVerifierConfigurationIsChecked` (no key), `testRequestsThatAreNotWellFormedBridgeCalls` (no signature), `testDistSecretGateStillHoldsAndTheEndpointPassesIt`, `testBridgeCheckedSaysWhyThereIsNoValue` |
 | Confused deputy | The caller name is the key's `source`, never the body; a per-key allow-list is checked before the module; `__onBridgeCall()` still decides; unknown module and unknown command look the same | `testCommandOutsideTheKeyAllowListIsForbiddenBeforeTheModule`, `testSignedCallRunsThroughTheModuleGateWithTheKeySource`, `testSignedBodiesThatAreNotCallsAreRefused` (`source` in body), `testModuleGateDenialIsForbidden`, `testUnknownCommandAndUnknownModuleLookTheSame` |
 | Error leak | Handler output and the error page are dropped; an `__onError()` that throws is contained; the result is encoded inside the same buffer, so a `jsonSerialize()` that prints or throws gives the bridge's own JSON; failure is `command_failed` | `testFailingHandlerAnswersJsonWithoutItsMessageOrTrace`, `testControllerErrorHookThatThrowsStillAnswersJson`, `testAResultWhoseSerializerThrowsOrPrintsStillAnswersTheBridgeJson` |
+| Leak through a refusal | A typed refusal answers only its kind; its message is fixed, its cause and trace stay on the server; there is no free-text field | `testARefusalLeaksNeitherItsMessageNorItsCause`, `testARefusalCarriesExactlyTheHeadersOfAnAnswerAndNoErrorId`, `testAKindOutsideTheListAndAnOrdinaryExceptionStayCommandFailed`, `testARefusalWithoutAValidKindIsAnOrdinaryFailure` |
+| Ambiguous failures | The error codes are a closed, additive-only list with one status each (by `kind` for `refused`); every 503 means retry later and carries `Retry-After` | `testTheDocumentedTableIsExactlyWhatTheEndpointCanAnswer`, `testTheAnswerDoorTurnsACodeOutsideTheListIntoCommandFailed`, `testEveryErrorInTheEndpointIsALiteralFromTheClosedList`, `testEachRefusalKindAnswersItsStatusAndOnlyItsKind`, `testEvery503CarriesRetryAfterAndNoOtherAnswerDoes` |
+| Oversized answer | An answer over `maxResponseBytes` is refused whole (never cut); every answer has a `Content-Length` | `testAResultOverTheResponseCapIsRefusedWholeAfterTheCommandRan`, `testEveryAnswerStatesItsContentLength` |
+| Ping as a side door | The ping is authenticated like any call, uses a nonce, runs no module code and answers only the protocol and the clock; every other `razy` body stays `bad_body` | `testAPingIsAuthenticatedLikeAnyCall`, `testNothingElseUnderTheBuiltInNameIsACall`, `testThePingAnswersThroughAMountedDist` |
 | Session side effects | No PHP session on the bridge path: no cookie, no session file, no session lock; the mark belongs to the mounted path and moves with it | `testTheBridgePathStartsNoSessionAndOtherPathsDo` and `testAMovedEndpointTakesItsMarkAlong` (a child process with a real `session_start()`), `testASessionlessMarkBelongsToItsOwnerAndGoesWithItsResolver`, `testSessionlessPathsAreExactAndIgnoreOneTrailingSlash` |
 
 Not covered here: the **response** is not signed (use TLS, or a private network, between the hosts); one key shared

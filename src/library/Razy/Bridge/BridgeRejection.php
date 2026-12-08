@@ -23,6 +23,10 @@ use Razy\Exception\SecurityException;
  * error of the reason ({@see publicError()}): every authentication failure
  * answers the same `unauthorized`, so a caller cannot tell an unknown key from a
  * bad signature, a stale timestamp or a replay.
+ *
+ * Two reasons come after the command ran: `refused_by_command` (the handler threw a
+ * {@see BridgeRefusal}; its kind is in `$kind` and its status is the kind's) and
+ * `result_too_large` (the encoded answer is over the endpoint's response cap).
  */
 final class BridgeRejection extends SecurityException
 {
@@ -52,6 +56,12 @@ final class BridgeRejection extends SecurityException
 
     public const UNKNOWN_COMMAND = 'unknown_command';
 
+    /** R1b: the command threw a BridgeRefusal; `$kind` says which */
+    public const REFUSED = 'refused_by_command';
+
+    /** R1b: the command ran, but its encoded answer is over the response cap */
+    public const RESULT_TOO_LARGE = 'result_too_large';
+
     /** @var array<string, array{0: int, 1: string}> reason => [HTTP status, public error] */
     private const PUBLIC = [
         self::METHOD => [405, 'method_not_allowed'],
@@ -67,24 +77,46 @@ final class BridgeRejection extends SecurityException
         self::NOT_ALLOWED => [403, 'forbidden'],
         self::DENIED => [403, 'forbidden'],
         self::UNKNOWN_COMMAND => [404, 'unknown_command'],
+        self::REFUSED => [500, 'refused'],
+        self::RESULT_TOO_LARGE => [500, 'result_too_large'],
     ];
 
     /**
      * @param string $reason One of the class constants
      * @param string $keyId The key the request named, when it named a known one ('' otherwise)
+     * @param string $kind For `refused_by_command`: the BridgeRefusal kind ('' otherwise)
      */
-    public function __construct(public readonly string $reason, public readonly string $keyId = '')
+    public function __construct(public readonly string $reason, public readonly string $keyId = '', public readonly string $kind = '')
     {
         parent::__construct('Bridge request refused: ' . (isset(self::PUBLIC[$reason]) ? $reason : 'unknown reason') . '.');
     }
 
     public function httpStatus(): int
     {
+        if ($this->reason === self::REFUSED) {
+            return BridgeRefusal::STATUS[$this->kind] ?? 500;
+        }
+
         return self::PUBLIC[$this->reason][0] ?? 400;
     }
 
     public function publicError(): string
     {
         return self::PUBLIC[$this->reason][1] ?? 'malformed_request';
+    }
+
+    /**
+     * The JSON answer: `{"ok": false, "error": <code>}`, plus `"kind"` for a refusal.
+     *
+     * @return array<string, mixed>
+     */
+    public function publicPayload(): array
+    {
+        $payload = ['ok' => false, 'error' => $this->publicError()];
+        if ($this->reason === self::REFUSED && isset(BridgeRefusal::STATUS[$this->kind])) {
+            $payload['kind'] = $this->kind;
+        }
+
+        return $payload;
     }
 }
