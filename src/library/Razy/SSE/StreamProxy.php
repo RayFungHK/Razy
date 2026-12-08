@@ -12,8 +12,10 @@
 namespace Razy\SSE;
 
 use CurlHandle;
+use Razy\ArchiveSafety;
 use Razy\Error\ErrorReporter;
 use Razy\Http\LogTarget;
+use Razy\Http\RedirectPolicy;
 use Razy\SSE;
 use SensitiveParameter;
 use ValueError;
@@ -33,7 +35,9 @@ use ValueError;
  *
  * Upstream bytes are relayed verbatim (the upstream is trusted to speak SSE).
  * Only http(s) is allowed, redirects are capped, and the connect timeout is
- * bounded. `relay()` returns one of the RESULT_* constants.
+ * bounded. An https upstream may only redirect to https, unless
+ * RAZY_ALLOW_INSECURE_TRANSPORT is on. `relay()` returns one of the RESULT_*
+ * constants.
  *
  * @license MIT
  */
@@ -90,7 +94,8 @@ final class StreamProxy
 
         $previousIgnore = \ignore_user_abort(true); // detect the abort ourselves, then clean up
         try {
-            $ch = $this->handle($url, $this->withLastEventId($headers), $method, $body, $timeout);
+            $httpsOnly = RedirectPolicy::startsOnHttps($url) && !ArchiveSafety::insecureTransportOptIn();
+            $ch = $this->handle($url, $this->withLastEventId($headers), $method, $body, $timeout, $httpsOnly);
             $ok = \curl_exec($ch);
             $errno = \curl_errno($ch);
             // An error status with an empty body never reaches onChunk(): check it here too.
@@ -110,7 +115,11 @@ final class StreamProxy
         $upstreamError = $this->flag('upstreamError');
         if ($ok === false || $errno !== 0 || $upstreamError) {
             // curl_strerror(), not curl_error(): libcurl's detailed text can quote the URL.
-            $detail = $upstreamError ? 'HTTP ' . $this->status : "cURL error {$errno}: " . \curl_strerror($errno);
+            $detail = match (true) {
+                $upstreamError => 'HTTP ' . $this->status,
+                $httpsOnly && RedirectPolicy::refused($ch) => 'insecure redirect refused (HTTPS required)',
+                default => "cURL error {$errno}: " . \curl_strerror($errno),
+            };
             ErrorReporter::warn('SSE stream proxy: upstream ' . LogTarget::host($url, '(unknown host)') . ' failed: ' . $detail);
             $this->sse->send(self::ERROR_MESSAGE, 'error');
 
@@ -132,7 +141,7 @@ final class StreamProxy
     /**
      * @param list<string> $headers
      */
-    private function handle(#[SensitiveParameter] string $url, array $headers, string $method, ?string $body, ?int $timeout): CurlHandle
+    private function handle(#[SensitiveParameter] string $url, array $headers, string $method, ?string $body, ?int $timeout, bool $httpsOnly): CurlHandle
     {
         // curl_init() would throw the same error with the URL in its own stack frame.
         if (\str_contains($url, "\0")) {
@@ -144,7 +153,7 @@ final class StreamProxy
 
         \curl_setopt_array($ch, [
             CURLOPT_PROTOCOLS => CURLPROTO_HTTPS | CURLPROTO_HTTP,
-            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS | CURLPROTO_HTTP,
+            CURLOPT_REDIR_PROTOCOLS => $httpsOnly ? CURLPROTO_HTTPS : CURLPROTO_HTTPS | CURLPROTO_HTTP,
             CURLOPT_FOLLOWLOCATION => $this->maxRedirects > 0,
             CURLOPT_MAXREDIRS => $this->maxRedirects,
             CURLOPT_RETURNTRANSFER => false,

@@ -116,7 +116,7 @@
 <p>These options are ignored here: <code>CURLOPT_URL</code>, <code>CURLOPT_PROTOCOLS</code>, <code>CURLOPT_REDIR_PROTOCOLS</code>, <code>CURLOPT_SSL_VERIFYPEER</code>, <code>CURLOPT_SSL_VERIFYHOST</code>, <code>CURLOPT_FOLLOWLOCATION</code>, <code>CURLOPT_MAXREDIRS</code>, <code>CURLOPT_PROXY</code>, <code>CURLOPT_HTTPPROXYTUNNEL</code>, <code>CURLOPT_RESOLVE</code> and <code>CURLOPT_RETURNTRANSFER</code>. Any other option is applied, including related ones such as <code>CURLOPT_PRE_PROXY</code>, <code>CURLOPT_CONNECT_TO</code> and <code>CURLOPT_PROTOCOLS_STR</code>: never take an option or its value from untrusted input.</p>
 
 <h3 id="redirects">Redirects</h3>
-<p>Redirects are followed, at most 3. Turn that off when the request carries a secret, or when only the URL you configured may answer. A 3xx then comes back as the response and nothing is sent to its <code>Location</code>.</p>
+<p>Redirects are followed, at most 3, and only to HTTPS: one to plain HTTP throws <code>HttpTransportException</code> unless the client uses <code>allowInsecureTransport()</code> or <code>RAZY_ALLOW_INSECURE_TRANSPORT</code> is <code>1</code> or <code>true</code>. Turn following off when the request carries a secret, or when only the URL you configured may answer. A 3xx then comes back as the response and nothing is sent to its <code>Location</code>.</p>
 <pre><code><span class="hl-var">$response</span> = <span class="hl-cls">HttpClient</span>::<span class="hl-fn">create</span>()
     -&gt;<span class="hl-fn">withoutRedirects</span>()
     -&gt;<span class="hl-fn">asForm</span>()

@@ -38,6 +38,7 @@ use Razy\Exception\PackageIntegrityException;
 use Razy\Http\HttpClient;
 use Razy\Http\HttpTransportException;
 use Razy\Http\LogTarget;
+use Razy\Http\RedirectPolicy;
 use Razy\Util\PathUtil;
 
 return function (string $repository = '', string $targetPath = '', ...$options) use (&$parameters) {
@@ -51,7 +52,9 @@ return function (string $repository = '', string $targetPath = '', ...$options) 
             return false;
         }
         if (!\function_exists('curl_init')) {
-            return @\file_get_contents($url);
+            $context = RedirectPolicy::streamOptions($url, PackageVerifier::insecureTransportAllowed(), \stream_context_get_options(\stream_context_get_default()));
+
+            return @\file_get_contents($url, false, \stream_context_create($context));
         }
         try {
             $response = HttpClient::create()->timeout(15)->get($url);
