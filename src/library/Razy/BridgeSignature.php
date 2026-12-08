@@ -27,16 +27,15 @@ class BridgeSignature
 
     /**
      * The configured bridge secret (env RAZY_BRIDGE_SECRET), or '' when HMAC
-     * enforcement is disabled. Framework boot defines env(); falls back to the
-     * standard superglobals so the class is usable under unit tests too.
+     * enforcement is disabled. Read as written: a secret is never cast.
+     *
+     * $_ENV comes first, as it always has here: Env::get() prefers the value a .env
+     * file had at boot, so an empty placeholder there would switch enforcement off
+     * for an application that fills in $_ENV later.
      */
     public static function secretFromEnv(): string
     {
-        if (\function_exists('env')) {
-            return (string) \env('RAZY_BRIDGE_SECRET', '');
-        }
-
-        return (string) ($_ENV['RAZY_BRIDGE_SECRET'] ?? $_SERVER['RAZY_BRIDGE_SECRET'] ?? \getenv('RAZY_BRIDGE_SECRET') ?: '');
+        return (string) ($_ENV['RAZY_BRIDGE_SECRET'] ?? Env::string('RAZY_BRIDGE_SECRET', ''));
     }
 
     /** Whether the operator enabled bridge HMAC enforcement. */

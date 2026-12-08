@@ -565,8 +565,7 @@ class RepoInstaller
         $this->notify(self::TYPE_DOWNLOAD_START, [$url]);
 
         // Enforce HTTPS-only unless the operator opted into plain HTTP (§S2)
-        $allowInsecure = PackageManager::$allowInsecureTransport || (bool) \env('RAZY_ALLOW_INSECURE_TRANSPORT', false);
-        if (!ArchiveSafety::isSecureUrl($url, $allowInsecure)) {
+        if (!ArchiveSafety::isSecureUrl($url, PackageVerifier::insecureTransportAllowed())) {
             $this->notify(self::TYPE_ERROR, ['Insecure distribution URL rejected (HTTPS required; set RAZY_ALLOW_INSECURE_TRANSPORT=1 to override)', Http\LogTarget::host($url)]);
 
             return false;

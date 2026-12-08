@@ -174,12 +174,7 @@ final class PackageVerifier
      */
     public static function insecureTransportAllowed(): bool
     {
-        if (PackageManager::$allowInsecureTransport) {
-            return true;
-        }
-
-        // env() is a bootstrap helper; tests may run without it loaded.
-        return \function_exists('env') && (bool) \env('RAZY_ALLOW_INSECURE_TRANSPORT', false);
+        return PackageManager::$allowInsecureTransport || ArchiveSafety::insecureTransportOptIn();
     }
 
     /**

@@ -249,19 +249,12 @@ final class PackageSignature
     }
 
     /**
-     * Env read compatible with CLI and web contexts (bootstrap `env()` helper
-     * may be absent, e.g. under PHPUnit).
+     * The raw value, from the same sources as Razy\env(); never cast.
      */
     private static function envValue(string $name): ?string
     {
-        if (\function_exists('env')) {
-            $value = \env($name);
+        $value = Env::get($name, null, false);
 
-            return \is_string($value) ? $value : null;
-        }
-
-        $raw = \getenv($name);
-
-        return \is_string($raw) ? $raw : null;
+        return \is_string($value) ? $value : null;
     }
 }

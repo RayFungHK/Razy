@@ -22,8 +22,10 @@ use ZipArchive;
  *  3. rejectSymlinks()     — post-extraction scan (zip symlink entries would let
  *                            a later write hop out through an extracted link)
  *  4. isSecureUrl()        — plain-HTTP rejection with explicit opt-in
+ *  5. insecureTransportOptIn() — the one reader of the environment opt-in
  *
- * All methods are pure/static — unit-tested in tests/ArchiveSafetyTest.php.
+ * All methods are static; only insecureTransportOptIn() reads the environment.
+ * Unit-tested in tests/ArchiveSafetyTest.php and tests/EnvLookupTest.php.
  */
 class ArchiveSafety
 {
@@ -148,6 +150,16 @@ class ArchiveSafety
         }
 
         return $name;
+    }
+
+    /**
+     * The environment opt-in for plain HTTP, and the only reader of
+     * RAZY_ALLOW_INSECURE_TRANSPORT. Strict: "1" or "true" (any letter case,
+     * as Env::get() reads literals; not trimmed) allows; anything else refuses.
+     */
+    public static function insecureTransportOptIn(): bool
+    {
+        return \in_array(\strtolower(Env::string('RAZY_ALLOW_INSECURE_TRANSPORT', '')), ['1', 'true'], true);
     }
 
     /**

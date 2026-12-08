@@ -872,9 +872,7 @@ class HttpClient implements ClientInterface
      */
     protected function assertSecureTransport(#[SensitiveParameter] string $url): void
     {
-        // env() is a bootstrap helper; tests may run without it loaded.
-        $allow = $this->allowInsecureTransport
-            || (\function_exists('env') && (bool) \env('RAZY_ALLOW_INSECURE_TRANSPORT', false));
+        $allow = $this->allowInsecureTransport || ArchiveSafety::insecureTransportOptIn();
 
         if (!ArchiveSafety::isSecureUrl($url, $allow)) {
             throw new HttpTransportException(
