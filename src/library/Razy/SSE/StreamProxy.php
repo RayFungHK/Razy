@@ -34,10 +34,12 @@ use ValueError;
  *   `ErrorReporter`; the client only gets `event: error` / `data: upstream unavailable`.
  *
  * Upstream bytes are relayed verbatim (the upstream is trusted to speak SSE).
- * Only http(s) is allowed, redirects are capped, and the connect timeout is
- * bounded. Once a hop is on https, redirects must stay there, unless
- * RAZY_ALLOW_INSECURE_TRANSPORT is on. `relay()` returns one of the RESULT_*
- * constants.
+ * The upstream is HTTPS only, at the start and at every redirect: the caller's
+ * headers often carry a credential. A plain-HTTP or scheme-less URL is refused
+ * before anything is sent, unless this instance has allowInsecureTransport() or
+ * RAZY_ALLOW_INSECURE_TRANSPORT is on; then http(s) is allowed. Redirects are
+ * capped and the connect timeout is bounded. `relay()` returns one of the
+ * RESULT_* constants.
  *
  * @license MIT
  */
@@ -58,9 +60,7 @@ final class StreamProxy
 
     private bool $cancelled = false;
 
-    private bool $allowInsecure = false;
-
-    private bool $httpsOnly = false;
+    private bool $allowInsecureTransport = false;
 
     /**
      * @param SSE $sse The client stream
@@ -75,9 +75,23 @@ final class StreamProxy
     }
 
     /**
+     * Permit a plain-HTTP upstream for this instance, as the start URL and as a
+     * redirect target. The other escape hatch is the process-wide
+     * RAZY_ALLOW_INSECURE_TRANSPORT=1; PackageManager::$allowInsecureTransport is
+     * not read here. For a trusted local server only: the request headers travel
+     * in cleartext, so never widen this for a URL you did not choose yourself.
+     */
+    public function allowInsecureTransport(bool $allow = true): static
+    {
+        $this->allowInsecureTransport = $allow;
+
+        return $this;
+    }
+
+    /**
      * Relay $url to the client until the upstream ends, fails, or the client leaves.
      *
-     * @param string $url http(s) URL of the upstream stream
+     * @param string $url https URL of the upstream stream (http only with the insecure-transport opt-in)
      * @param list<string> $headers Request headers as `Name: value` lines
      * @param string $method HTTP method
      * @param string|null $body Request body
@@ -98,9 +112,8 @@ final class StreamProxy
 
         $previousIgnore = \ignore_user_abort(true); // detect the abort ourselves, then clean up
         try {
-            $this->allowInsecure = ArchiveSafety::insecureTransportOptIn();
-            $this->httpsOnly = !$this->allowInsecure && RedirectPolicy::isHttps($url);
-            $ch = $this->handle($url, $this->withLastEventId($headers), $method, $body, $timeout);
+            $insecure = $this->allowInsecureTransport || ArchiveSafety::insecureTransportOptIn();
+            $ch = $this->handle($url, $this->withLastEventId($headers), $method, $body, $timeout, $insecure);
             $ok = \curl_exec($ch);
             $errno = \curl_errno($ch);
             // An error status with an empty body never reaches onChunk(): check it here too.
@@ -122,7 +135,10 @@ final class StreamProxy
             // curl_strerror(), not curl_error(): libcurl's detailed text can quote the URL.
             $detail = match (true) {
                 $upstreamError => 'HTTP ' . $this->status,
-                $this->flag('httpsOnly') && RedirectPolicy::refused($ch) => 'insecure redirect refused (HTTPS required)',
+                !$insecure && RedirectPolicy::refused($ch) => 'insecure redirect refused (HTTPS required)',
+                // No status: cURL refused the start URL itself, before connecting.
+                !$insecure && $errno === CURLE_UNSUPPORTED_PROTOCOL && $code === 0 => 'insecure transport refused (HTTPS required)'
+                    . ' — allowInsecureTransport(true) / RAZY_ALLOW_INSECURE_TRANSPORT=1 only for a trusted local server',
                 default => "cURL error {$errno}: " . \curl_strerror($errno),
             };
             ErrorReporter::warn('SSE stream proxy: upstream ' . LogTarget::host($url, '(unknown host)') . ' failed: ' . $detail);
@@ -137,17 +153,13 @@ final class StreamProxy
     /** Read a flag the cURL callbacks may have set (opaque to static analysis on purpose). */
     private function flag(string $name): bool
     {
-        return match ($name) {
-            'cancelled' => $this->cancelled,
-            'httpsOnly' => $this->httpsOnly,
-            default => $this->upstreamError,
-        };
+        return $name === 'cancelled' ? $this->cancelled : $this->upstreamError;
     }
 
     /**
      * @param list<string> $headers
      */
-    private function handle(#[SensitiveParameter] string $url, array $headers, string $method, ?string $body, ?int $timeout): CurlHandle
+    private function handle(#[SensitiveParameter] string $url, array $headers, string $method, ?string $body, ?int $timeout, bool $insecure): CurlHandle
     {
         // curl_init() would throw the same error with the URL in its own stack frame.
         if (\str_contains($url, "\0")) {
@@ -156,10 +168,12 @@ final class StreamProxy
 
         $ch = \curl_init($url);
         $method = \strtoupper(\trim($method));
+        // cURL enforces it, so it judges the URL as it reads it: no scheme means plain HTTP.
+        $protocols = $insecure ? CURLPROTO_HTTPS | CURLPROTO_HTTP : CURLPROTO_HTTPS;
 
         \curl_setopt_array($ch, [
-            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS | CURLPROTO_HTTP,
-            CURLOPT_REDIR_PROTOCOLS => $this->httpsOnly ? CURLPROTO_HTTPS : CURLPROTO_HTTPS | CURLPROTO_HTTP,
+            CURLOPT_PROTOCOLS => $protocols,
+            CURLOPT_REDIR_PROTOCOLS => $protocols,
             CURLOPT_FOLLOWLOCATION => $this->maxRedirects > 0,
             CURLOPT_MAXREDIRS => $this->maxRedirects,
             CURLOPT_RETURNTRANSFER => false,
@@ -192,11 +206,6 @@ final class StreamProxy
     {
         if (\preg_match('#^HTTP/\S+\s+(\d{3})#', $line, $m) === 1) {
             $this->status = (int) $m[1]; // the last status line wins (redirects)
-
-            // A plain http upstream that moved to https: the next hop may not move back.
-            if (!$this->allowInsecure && !$this->httpsOnly && RedirectPolicy::isHttps((string) \curl_getinfo($ch, CURLINFO_EFFECTIVE_URL))) {
-                $this->httpsOnly = \curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
-            }
         }
 
         return \strlen($line);

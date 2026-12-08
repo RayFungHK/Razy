@@ -40,7 +40,8 @@
     <pre><code><span class="hl-var">$sse</span>-><span class="hl-fn">comment</span>(<span class="hl-str">'keepalive'</span>);</code></pre>
 
     <h3>proxy(string $url, array $headers = [], string $method = 'GET', ?string $body = null, ?int $timeout = null)</h3>
-    <p>Proxies an SSE-capable endpoint using cURL. The response chunks are forwarded to the client in real time via <code>CURLOPT_WRITEFUNCTION</code>. Supports custom headers, HTTP methods, request bodies, and timeouts.</p>
+    <p>Proxies an SSE-capable endpoint using cURL. The response chunks are forwarded to the client in real time via <code>CURLOPT_WRITEFUNCTION</code>. Supports custom headers, HTTP methods, request bodies, and timeouts. Deprecated: it delegates to <code>Razy\SSE\StreamProxy::relay()</code>.</p>
+    <p>The upstream must be HTTPS, at the start and at every redirect. A plain-HTTP or scheme-less URL fails before anything is sent: the client receives <code>event: error</code> and the log names the host only. For a trusted local server with no HTTPS only, write <code>http://</code> and use <code>(new StreamProxy($sse))-&gt;allowInsecureTransport()-&gt;relay($url, $headers)</code>, or set <code>RAZY_ALLOW_INSECURE_TRANSPORT</code> to <code>1</code> or <code>true</code> (process-wide). <code>proxy()</code> has no per-call opt-in.</p>
     <pre><code><span class="hl-var">$sse</span>-><span class="hl-fn">proxy</span>(
     <span class="hl-str">'https://api.example.com/stream'</span>,
     [<span class="hl-str">'Authorization: Bearer token123'</span>],

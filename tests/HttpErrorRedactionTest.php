@@ -179,7 +179,7 @@ final class HttpErrorRedactionTest extends TestCase
     {
         $log = new Logger(null, 'debug', 'Y-m-d', true);
         ErrorReporter::setLogger($log);
-        $url = 'http://' . \sprintf(self::TAIL, $this->closedPort());
+        $url = 'https://' . \sprintf(self::TAIL, $this->closedPort());
 
         $result = (new StreamProxy(new SSE(writer: static function (string $frame): void {
         })))->relay($url);

@@ -8,7 +8,7 @@ needs it.
 `HttpClient` and `PackageVerifier` asked for a global `env()` that does not exist, so they ignored the variable and
 refused plain HTTP. They now read it. It is process-wide: it covers every `HttpClient` request (OAuth token calls
 included, with their secrets), repository lookups, archive and dist downloads and the `install` / `search` /
-`pkg` / `sync` downloads.
+`pkg` / `sync` downloads, and since [RZ-SSE-HTTPS](RZ-SSE-HTTPS.md) the SSE stream proxy.
 
 Every reader now uses one strict rule, `ArchiveSafety::insecureTransportOptIn()`. It judges the value as loaded: the
 `.env` parser trims an unquoted value first, so `RAZY_ALLOW_INSECURE_TRANSPORT= 1` in a `.env` file allows.
