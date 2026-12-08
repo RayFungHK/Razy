@@ -413,5 +413,237 @@
         "nonce_reused"
       ]
     }
+  ],
+  "response": [
+    {
+      "name": "result",
+      "request": "positional args",
+      "key": "k-2026a",
+      "nonce": "0123456789abcdef0123456789abcdef",
+      "request_signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033",
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":{\"stored\":\"n-1\"}}",
+      "body_sha256": "f4d5a2605a43eb2cd578ad740a7b543327c667aed16110192ac3e61e5dd60981",
+      "canonical": "RAZY-BRIDGE-HTTP-1-RESPONSE\nk-2026a\n0123456789abcdef0123456789abcdef\n629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033\n200\nf4d5a2605a43eb2cd578ad740a7b543327c667aed16110192ac3e61e5dd60981",
+      "signature": "403cb4835dcda36c4abb3a758b9142618a3e6eae2869fa4dba3089e86e537675"
+    },
+    {
+      "name": "typed refusal to a non-ASCII request",
+      "request": "named args, non-ASCII text",
+      "key": "k-2026a",
+      "nonce": "nonce_named_args_0001",
+      "request_signature": "ccec08aae2fc42a1a66d746937c14fe6072a922aa61d7ca544e5016aa043338c",
+      "status": 409,
+      "body": "{\"ok\":false,\"error\":\"refused\",\"kind\":\"conflict\"}",
+      "body_sha256": "b514609d26bbe8108bcbee727ecb7ac1e5fd542479cec46f3052229107fde7ba",
+      "canonical": "RAZY-BRIDGE-HTTP-1-RESPONSE\nk-2026a\nnonce_named_args_0001\nccec08aae2fc42a1a66d746937c14fe6072a922aa61d7ca544e5016aa043338c\n409\nb514609d26bbe8108bcbee727ecb7ac1e5fd542479cec46f3052229107fde7ba",
+      "signature": "75d3d098b4cb74664fc587f87fe819d4b2a0982b68c33098e3b23e93d664e0de"
+    },
+    {
+      "name": "refusal kind unavailable (503), dist under a path",
+      "request": "dist mounted under a path",
+      "key": "k-2026a",
+      "nonce": "fedcba9876543210fedcba9876543210",
+      "request_signature": "2fd480b824b839fa72aae8e0bf7e32b943ef677fb139387c6d1535bc37ac9211",
+      "status": 503,
+      "body": "{\"ok\":false,\"error\":\"refused\",\"kind\":\"unavailable\"}",
+      "body_sha256": "4a73c4682c619e0c9cec28bb43ee5940f2430d7f71fd3ffa223f461e5df838dd",
+      "canonical": "RAZY-BRIDGE-HTTP-1-RESPONSE\nk-2026a\nfedcba9876543210fedcba9876543210\n2fd480b824b839fa72aae8e0bf7e32b943ef677fb139387c6d1535bc37ac9211\n503\n4a73c4682c619e0c9cec28bb43ee5940f2430d7f71fd3ffa223f461e5df838dd",
+      "signature": "26a74eb0cc6367179f9e4d07489fa6caeddc569580dacd6c696f352e5c9a9dd5"
+    },
+    {
+      "name": "second key during rotation, command_failed",
+      "request": "second key during rotation, no args",
+      "key": "k-2026b",
+      "nonce": "Zm9vYmFyYmF6cXV4LXJvdGF0ZQ",
+      "request_signature": "99e25b745aa7e7e37583e2786b88317b727a11883f54518d8ec4126cc71d3879",
+      "status": 500,
+      "body": "{\"ok\":false,\"error\":\"command_failed\"}",
+      "body_sha256": "10161091571b5b823117d4c6b32d6ce91313f4ff1ca9168588d44ce0575926ad",
+      "canonical": "RAZY-BRIDGE-HTTP-1-RESPONSE\nk-2026b\nZm9vYmFyYmF6cXV4LXJvdGF0ZQ\n99e25b745aa7e7e37583e2786b88317b727a11883f54518d8ec4126cc71d3879\n500\n10161091571b5b823117d4c6b32d6ce91313f4ff1ca9168588d44ce0575926ad",
+      "signature": "6506b8f211f2af8ef85ff98245740ff76f61fd72d125d94e98eb967a4d2ecc77"
+    },
+    {
+      "name": "built-in ping",
+      "request": "built-in ping",
+      "key": "k-2026a",
+      "nonce": "ping_vector_nonce_0001",
+      "request_signature": "a23769f1b0d06fbf573eafc2920b556cf7be50c6f4c9c4efccfc09728262fc21",
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":{\"protocol\":\"RAZY-BRIDGE-HTTP-1\",\"now\":1800000010}}",
+      "body_sha256": "09414c46cd572c528926529866dda3f5e56c901f5528fc3f9cf6ecf39b722804",
+      "canonical": "RAZY-BRIDGE-HTTP-1-RESPONSE\nk-2026a\nping_vector_nonce_0001\na23769f1b0d06fbf573eafc2920b556cf7be50c6f4c9c4efccfc09728262fc21\n200\n09414c46cd572c528926529866dda3f5e56c901f5528fc3f9cf6ecf39b722804",
+      "signature": "d359d421420ac9f47f94e1f3cae8465808fa127b0d139c1a975a59544087ef8b"
+    },
+    {
+      "name": "non-ASCII result",
+      "request": "positional args",
+      "key": "k-2026a",
+      "nonce": "0123456789abcdef0123456789abcdef",
+      "request_signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033",
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":\"Grüße 你好\"}",
+      "body_sha256": "0a388bfc3f016258631fe7ce6de1d9c78bc29a1d717250156540c0eaf623d73b",
+      "canonical": "RAZY-BRIDGE-HTTP-1-RESPONSE\nk-2026a\n0123456789abcdef0123456789abcdef\n629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033\n200\n0a388bfc3f016258631fe7ce6de1d9c78bc29a1d717250156540c0eaf623d73b",
+      "signature": "b1a36e7c4cf480ad50df3c27303750f845fefe8eae1641b18d5f7de9724f5fce"
+    },
+    {
+      "name": "empty body (format only; the endpoint never sends one)",
+      "request": "positional args",
+      "key": "k-2026a",
+      "nonce": "0123456789abcdef0123456789abcdef",
+      "request_signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033",
+      "status": 200,
+      "body": "",
+      "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "RAZY-BRIDGE-HTTP-1-RESPONSE\nk-2026a\n0123456789abcdef0123456789abcdef\n629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033\n200\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "ac48447a11519c76a8f314f6b51278e567d636867872d2e47ef563ef7e047dc7"
+    }
+  ],
+  "response_verify": [
+    {
+      "name": "signed answer",
+      "request_headers": {
+        "X-Razy-Bridge-Key": "k-2026a",
+        "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+        "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+      },
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":{\"stored\":\"n-1\"}}",
+      "signature": "403cb4835dcda36c4abb3a758b9142618a3e6eae2869fa4dba3089e86e537675",
+      "expect": true
+    },
+    {
+      "name": "rotation: answer to the second key",
+      "request_headers": {
+        "X-Razy-Bridge-Key": "k-2026b",
+        "X-Razy-Bridge-Nonce": "Zm9vYmFyYmF6cXV4LXJvdGF0ZQ",
+        "X-Razy-Bridge-Signature": "99e25b745aa7e7e37583e2786b88317b727a11883f54518d8ec4126cc71d3879"
+      },
+      "status": 500,
+      "body": "{\"ok\":false,\"error\":\"command_failed\"}",
+      "signature": "6506b8f211f2af8ef85ff98245740ff76f61fd72d125d94e98eb967a4d2ecc77",
+      "expect": true
+    },
+    {
+      "name": "status changed",
+      "request_headers": {
+        "X-Razy-Bridge-Key": "k-2026a",
+        "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+        "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+      },
+      "status": 500,
+      "body": "{\"ok\":true,\"data\":{\"stored\":\"n-1\"}}",
+      "signature": "403cb4835dcda36c4abb3a758b9142618a3e6eae2869fa4dba3089e86e537675",
+      "expect": false
+    },
+    {
+      "name": "body changed by one byte",
+      "request_headers": {
+        "X-Razy-Bridge-Key": "k-2026a",
+        "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+        "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+      },
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":{\"stored\":\"n-2\"}}",
+      "signature": "403cb4835dcda36c4abb3a758b9142618a3e6eae2869fa4dba3089e86e537675",
+      "expect": false
+    },
+    {
+      "name": "other nonce",
+      "request_headers": {
+        "X-Razy-Bridge-Key": "k-2026a",
+        "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdee",
+        "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+      },
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":{\"stored\":\"n-1\"}}",
+      "signature": "403cb4835dcda36c4abb3a758b9142618a3e6eae2869fa4dba3089e86e537675",
+      "expect": false
+    },
+    {
+      "name": "answer of another request",
+      "request_headers": {
+        "X-Razy-Bridge-Key": "k-2026a",
+        "X-Razy-Bridge-Nonce": "fedcba9876543210fedcba9876543210",
+        "X-Razy-Bridge-Signature": "2fd480b824b839fa72aae8e0bf7e32b943ef677fb139387c6d1535bc37ac9211"
+      },
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":{\"stored\":\"n-1\"}}",
+      "signature": "403cb4835dcda36c4abb3a758b9142618a3e6eae2869fa4dba3089e86e537675",
+      "expect": false
+    },
+    {
+      "name": "signed with the other key's secret",
+      "request_headers": {
+        "X-Razy-Bridge-Key": "k-2026a",
+        "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+        "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+      },
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":{\"stored\":\"n-1\"}}",
+      "signature": "631400e3b8c38055652d211f06e76abb34e32903c3547823b4623d2f5dda548d",
+      "expect": false
+    },
+    {
+      "name": "request signature as the answer signature",
+      "request_headers": {
+        "X-Razy-Bridge-Key": "k-2026a",
+        "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+        "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+      },
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":{\"stored\":\"n-1\"}}",
+      "signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033",
+      "expect": false
+    },
+    {
+      "name": "request label",
+      "request_headers": {
+        "X-Razy-Bridge-Key": "k-2026a",
+        "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+        "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+      },
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":{\"stored\":\"n-1\"}}",
+      "signature": "e999a4d655488a40c17df8f163996bb86e3d98e8c92b987b5cca690a80889b10",
+      "expect": false
+    },
+    {
+      "name": "missing signature",
+      "request_headers": {
+        "X-Razy-Bridge-Key": "k-2026a",
+        "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+        "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+      },
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":{\"stored\":\"n-1\"}}",
+      "signature": null,
+      "expect": false
+    },
+    {
+      "name": "upper-case signature hex",
+      "request_headers": {
+        "X-Razy-Bridge-Key": "k-2026a",
+        "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+        "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+      },
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":{\"stored\":\"n-1\"}}",
+      "signature": "403CB4835DCDA36C4ABB3A758B9142618A3E6EAE2869FA4DBA3089E86E537675",
+      "expect": false
+    },
+    {
+      "name": "signature with a trailing newline",
+      "request_headers": {
+        "X-Razy-Bridge-Key": "k-2026a",
+        "X-Razy-Bridge-Nonce": "0123456789abcdef0123456789abcdef",
+        "X-Razy-Bridge-Signature": "629b38e7884e1be4c3473c6018bb9dd110b69c2e66262cc72f7d95b80f359033"
+      },
+      "status": 200,
+      "body": "{\"ok\":true,\"data\":{\"stored\":\"n-1\"}}",
+      "signature": "403cb4835dcda36c4abb3a758b9142618a3e6eae2869fa4dba3089e86e537675\n",
+      "expect": false
+    }
   ]
 }

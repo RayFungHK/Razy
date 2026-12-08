@@ -4,10 +4,12 @@ Bridge commands (`$agent->addBridgeCommand()`) are a module's machine door: anot
 process in another language calls them, and the module's `__onBridgeCall($source, $command)` decides who may.
 The CLI (`php Razy.phar bridge`) and MCP (`php Razy.phar mcp`) transports are local. This page describes the HTTP
 transport, `Razy\Bridge\HttpEndpoint`, for callers on the network: every request is signed, bound to its method,
-path and body bytes, and accepted once.
+path and body bytes, and accepted once; every answer to an accepted request is signed too, bound to that request
+(see "Response signature").
 
-Code: `src/library/Razy/Bridge/` (the verifier is one file, `HttpVerifier.php`). Tests: `tests/Bridge*Test.php`
-(verifier, clock, key, endpoint, session, nonce stores, file-store lock) with the dist in `tests/BridgeHttpFixture.php`.
+Code: `src/library/Razy/Bridge/` (the verifier is one file, `HttpVerifier.php`; the answer signature is
+`ResponseSignature.php`). Tests: `tests/Bridge*Test.php` (verifier, clock, key, endpoint, answer signature, session,
+nonce stores, file-store lock) with the dist in `tests/BridgeHttpFixture.php`.
 Test vectors:
 [`tests/fixtures/bridge-http/vectors.json`](../tests/fixtures/bridge-http/vectors.json).
 
@@ -175,7 +177,9 @@ against its whole pattern first, so none can add a line.
 
 The built-in `ping` leaves this order after the body check: it skips the allow-list, the module lookup and the gate.
 
-Every answer is JSON, `Cache-Control: no-store`, with a `Content-Length`. A refusal is
+Every answer is JSON, `Cache-Control: no-store`, with a `Content-Length`. Every answer from `bad_body` down this
+table (the request was accepted) also carries `X-Razy-Bridge-Response-Signature`; the answers above it do not (see
+"Response signature"). A refusal is
 `{"ok": false, "error": "<code>"}` (a typed refusal adds `"kind"`). The four authentication failures share one
 answer, so a caller cannot tell which check failed; `onReject` gets the reason. Handler output is dropped (see 1).
 
@@ -303,9 +307,97 @@ with a bad signature and gets the same answer. What still differs: the key-table
 nanoseconds), and a valid signature then waits on the nonce store, which an attacker without a key cannot reach.
 The HMAC itself costs the same for any key, scaling only with the body size the caller chose.
 
+### Response signature
+
+An answer to an accepted request carries one more header:
+
+| Header | Value |
+|---|---|
+| `X-Razy-Bridge-Response-Signature` | lowercase hex HMAC-SHA256, `[0-9a-f]{64}` |
+
+**Signature:** HMAC-SHA256, under the secret of **the key that signed the request**, of these six lines joined by
+`\n` (no trailing newline):
+
+```text
+RAZY-BRIDGE-HTTP-1-RESPONSE
+<key id of the request>
+<nonce of the request, as sent>
+<X-Razy-Bridge-Signature of the request, as sent>
+<HTTP status, e.g. 200>
+<lowercase hex SHA-256 of the exact answer body bytes>
+```
+
+- **Own label.** The first line is not the request's `RAZY-BRIDGE-HTTP-1` (and the text has six lines, not seven), so
+  a request signature never verifies as an answer signature, and an answer signature never verifies as a request.
+- **Bound to the request.** The request's signature covers its method, path, key, timestamp, nonce and body hash, so
+  the answer is bound to that exact request, not only to its nonce: an answer cannot be passed off as the answer to
+  another request, even one that reused the nonce.
+- **Rotation.** With several active keys, the answer is signed with the key the request named and the verifier
+  accepted. After that key is removed, its requests are refused (401, unsigned).
+
+**Which answers are signed:** every answer given **after the verifier accepted the request** (its signature is
+valid, its nonce was used by this request, its timestamp is still in the window), and no other:
+
+| Answer | Signed | Why |
+|---|---|---|
+| 200 (a result, the ping), 400 `bad_body`, 403 `forbidden`, 404 `unknown_command`, `refused` (every kind, its 503 too), 500 `command_failed` / `unencodable_result` / `result_too_large` | yes | the request was accepted; this is its one answer |
+| 405, 400 `malformed_request`, 415, 413 | no | refused before any key is looked at |
+| 401 `unauthorized` (every cause) | no | unknown key, bad signature or clock: no key is proved. A replay, or a verifier that stalled past the window: the key is known, but this request was not accepted, and a replay's nonce already has its signed answer |
+| 503 `unavailable` (nonce store down) | no | the nonce was not recorded, so the same bytes can still be accepted later and get the signed answer; one nonce gets at most one signed answer |
+
+So an answer for a key that cannot be proved cannot be signed, and an unauthenticated answer carries no signature at
+all, rather than a signature a client might half-trust.
+
+**What a client does** (the reference `verify_response` is in 3; compare in constant time, `hmac.compare_digest`):
+
+1. Read the status and the body bytes (after the HTTP library has removed chunking and any `Content-Encoding`).
+2. Recompute the text above with the key id, nonce and signature **it sent**, and compare with the header.
+3. **Valid:** the status and the body are what the endpoint answered to this request.
+4. **Missing or not valid:** the answer is untrusted. Treat it like a lost answer: the outcome is **unknown** (the
+   command may have run). Do not act on its body, and do not take an unsigned 4xx or 503 as proof that nothing ran.
+   A retry is a new request with a new nonce, and a write is not idempotent unless the command makes it so. Over a
+   network nobody can tamper with, an unsigned 401 / 400 / 503 is the endpoint's own answer and still means what the
+   error table says; over one that can be tampered with, the client cannot tell it from a forged one.
+
+**What a signed answer gives:** integrity of the status and the body bytes, an origin (a holder of the key's secret),
+and the binding to the one request it answers.
+
+**What it does not give:**
+
+- **Confidentiality.** The body is readable on the wire, and so is the request. Use TLS (or a private network) when
+  arguments or results must stay secret; the signature does not replace it.
+- **The headers.** `Retry-After`, `Content-Type`, `Content-Length`, `Cache-Control`, `X-Content-Type-Options`,
+  `X-Error-Id` and the dist's security headers are not signed. A client lets none of them change what the signed body
+  says: it bounds `Retry-After` itself, parses the signed bytes as JSON whatever `Content-Type` says, and reads only
+  the signed bytes (a body longer or shorter than the one signed fails the check).
+- **Delivery.** A man in the middle can still drop or delay an answer, or send an unsigned one; the client then has
+  no trusted answer (outcome unknown, as above).
+- **Freshness of the answer beyond the binding.** The answer is tied to the request's nonce and signature, nothing
+  more: a client that sends the same request bytes twice can be given either answer. Draw a new nonce for every request.
+- **A proof to anyone else.** The key is shared: the caller holding it could make such a signature itself. And one
+  key used by two endpoints with the same path lets a captured request run, and be answered with a signature, once
+  on each (use one key per endpoint).
+
+**Edge cases:**
+
+- **Response cap.** The answer signed is the one that leaves: for an over-cap result, the 500 `result_too_large`.
+  The 200 that was refused is never signed.
+- **Signed last.** `HttpEndpoint::handle()` signs after every other decision (the answer door, the cap, the
+  refusal headers), on a `Response` that cannot be changed afterwards; what a handler or its `__onError()` printed
+  was dropped before. Bytes added after that (a proxy rewriting the JSON, a shutdown function printing) make the
+  check fail: the client fails closed.
+- **`HEAD` and other methods** are 405, unsigned. **An empty body** never comes from the endpoint; the text is still
+  defined for it (the SHA-256 of no bytes), and a vector covers it.
+- **Content-Length and chunking.** The hash is over the body bytes, not over a framing: a chunked or compressed
+  transfer verifies once decoded.
+
+PHP clients: `ResponseSignature::verify($key, $requestHeaders, $status, $body, $signatureHeader)` (constant time;
+false for a missing or malformed signature).
+
 ## 3. Reference signer and verifier (Python, standard library only)
 
-This is how a Python caller signs; the verifier half is there to check an implementation against the vectors.
+This is how a Python caller signs a request and checks an answer; the request verifier and `sign_response` are
+there to check an implementation against the vectors.
 
 ```python
 """Reference signer/verifier for RAZY-BRIDGE-HTTP-1 (docs/bridge-http.md). Standard library only."""
@@ -368,6 +460,29 @@ def verify(keys: dict[str, bytes], seen: dict[str, int], method: str, path: str,
     # clocks may differ by up to skew: keep the nonce until ts + 2 * skew + 1
     seen[slot] = ts + 2 * skew + 1
     return key_id
+
+
+RESPONSE_VERSION = "RAZY-BRIDGE-HTTP-1-RESPONSE"
+H_RESPONSE_SIG = "X-Razy-Bridge-Response-Signature"
+
+
+def response_canonical(key_id: str, nonce: str, request_sig: str, status: int, body: bytes) -> bytes:
+    parts = [RESPONSE_VERSION, key_id, nonce, request_sig, str(status), hashlib.sha256(body).hexdigest()]
+    return "\n".join(parts).encode("ascii")
+
+
+def sign_response(secret: bytes, request_headers: dict[str, str], status: int, body: bytes) -> str:
+    """What the endpoint puts in X-Razy-Bridge-Response-Signature (for the vectors)."""
+    text = response_canonical(request_headers[H_KEY], request_headers[H_NONCE], request_headers[H_SIG], status, body)
+    return hmac.new(secret, text, hashlib.sha256).hexdigest()
+
+
+def verify_response(secret: bytes, request_headers: dict[str, str], status: int, body: bytes,
+                    signature: str | None) -> bool:
+    """True only when the answer was signed for the request sent with request_headers; False = untrusted."""
+    if signature is None or not PATTERNS[H_SIG].fullmatch(signature):
+        return False
+    return hmac.compare_digest(sign_response(secret, request_headers, status, body), signature)
 ```
 
 Calling the endpoint:
@@ -377,14 +492,19 @@ import json, urllib.request
 body = json.dumps({"module": "vendor/notes", "command": "put", "args": ["n-1", "Hello"]}).encode()
 headers = sign("k-2026a", secret, "POST", "/_razy/bridge", body)
 req = urllib.request.Request("https://php-host.internal/_razy/bridge", data=body, headers=headers, method="POST")
-answer = json.load(urllib.request.urlopen(req, timeout=5))
+with urllib.request.urlopen(req, timeout=5) as res:   # an HTTPError (4xx / 5xx) has .code, .headers, .read() too
+    status, raw = res.status, res.read()
+    trusted = verify_response(secret, headers, status, raw, res.headers.get(H_RESPONSE_SIG))
+answer = json.loads(raw) if trusted else None            # untrusted: outcome unknown
 ```
 
 **Test vectors** ([`vectors.json`](../tests/fixtures/bridge-http/vectors.json)), produced with the code above and
 checked byte for byte by `BridgeHttpVerifierTest`: `sign` gives, for each request, the body hash, the canonical
 text and the signature; `verify` gives requests with the clock (`now`) and the expected result of each in order
 (the key id, or the rejection reason). An implementation passes when it reproduces both lists. The vector
-"built-in ping" signs the ping body of 2.
+"built-in ping" signs the ping body of 2. `response` gives, for answers to requests of `sign`, the canonical text and
+the signature (`sign_response`, checked by `BridgeHttpResponseSignatureTest`, and the ping answer is the endpoint's
+own); `response_verify` gives answers that `verify_response` must accept (`true`) or refuse (`false`).
 
 ## 4. Threats
 
@@ -406,7 +526,14 @@ text and the signature; `verify` gives requests with the clock (`now`) and the e
 | Ambiguous failures | The error codes are a closed, additive-only list with one status each (by `kind` for `refused`); every 503 means retry later and carries `Retry-After` | `testTheDocumentedTableIsExactlyWhatTheEndpointCanAnswer`, `testTheAnswerDoorTurnsACodeOutsideTheListIntoCommandFailed`, `testEveryErrorInTheEndpointIsALiteralFromTheClosedList`, `testEachRefusalKindAnswersItsStatusAndOnlyItsKind`, `testEvery503CarriesRetryAfterAndNoOtherAnswerDoes` |
 | Oversized answer | An answer over `maxResponseBytes` is refused whole (never cut); every answer has a `Content-Length` | `testAResultOverTheResponseCapIsRefusedWholeAfterTheCommandRan`, `testEveryAnswerStatesItsContentLength` |
 | Ping as a side door | The ping is authenticated like any call, uses a nonce, runs no module code and answers only the protocol and the clock; every other `razy` body stays `bad_body` | `testAPingIsAuthenticatedLikeAnyCall`, `testNothingElseUnderTheBuiltInNameIsACall`, `testThePingAnswersThroughAMountedDist` |
+| Forged or altered answer | Every answer to an accepted request is signed under the request's key over the request's nonce and signature, the status and the body hash; an unsigned answer is untrusted (outcome unknown) | `testEveryAnswerAfterTheRequestWasAcceptedIsSigned`, `testTheSignatureBindsTheStatusTheBodyAndTheRequest`, `testTheOverCapAnswerIsSignedAsTheAnswerThatLeft`, response vectors "status changed", "body changed by one byte" |
+| Answer swapped between requests | The request's nonce and signature are signed into the answer | `testTheSignatureBindsTheStatusTheBodyAndTheRequest` (another request, same nonce), response vectors "answer of another request", "other nonce" |
+| Request signature passed off as an answer signature (or the reverse) | Own first line `RAZY-BRIDGE-HTTP-1-RESPONSE` and six lines, so the two texts never match | `testARequestSignatureNeverVerifiesAsAnAnswer`, response vector "request label" |
+| Signed refusal of an unauthenticated or replayed request | Only an accepted request gets a signed answer, so one nonce has at most one; 401, the store's 503 and every check before the key carry no signature | `testAnswersBeforeTheRequestWasAcceptedCarryNoSignature` |
+| Rotation confusion | Signed with the key the request named | `testRotationSignsWithTheKeyThatVerifiedTheRequest` |
 | Session side effects | No PHP session on the bridge path: no cookie, no session file, no session lock; the mark belongs to the mounted path and moves with it | `testTheBridgePathStartsNoSessionAndOtherPathsDo` and `testAMovedEndpointTakesItsMarkAlong` (a child process with a real `session_start()`), `testASessionlessMarkBelongsToItsOwnerAndGoesWithItsResolver`, `testSessionlessPathsAreExactAndIgnoreOneTrailingSlash` |
 
-Not covered here: the **response** is not signed (use TLS, or a private network, between the hosts); one key shared
-by two endpoints with the same path lets a captured request run once on each (use one key per endpoint).
+Not covered here: the request and the answer are signed, not encrypted, and the answer's headers are not signed (use
+TLS, or a private network, between the hosts); an answer can still be dropped, and an unsigned one is untrusted (see
+"Response signature"); one key shared by two endpoints with the same path lets a captured request run once on each,
+and each signs its answer (use one key per endpoint).

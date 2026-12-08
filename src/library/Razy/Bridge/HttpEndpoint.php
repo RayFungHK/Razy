@@ -48,7 +48,7 @@ use Throwable;
  * `result_too_large`, never cut; every answer has a `Content-Length`. The
  * built-in `{"module": "razy", "command": "ping"}` answers the protocol and the
  * server clock to any valid key. The error codes are the closed list
- * {@see ERROR_CODES}.
+ * {@see ERROR_CODES}. R1c: answers to accepted requests are signed ({@see ResponseSignature}).
  */
 final class HttpEndpoint
 {
@@ -242,6 +242,9 @@ final class HttpEndpoint
     /**
      * Answer one bridge request.
      *
+     * R1c: once the verifier accepted the request, its answer is signed here, last, under the key it named: the one
+     * exit, after the cap and every other decision (a Response is immutable). An answer before that is not signed.
+     *
      * @param string $method Upper-case request method
      * @param string $target Request target as sent (path and query string)
      * @param array<string, string> $headers Content-Type and the four bridge headers, by canonical name
@@ -250,9 +253,24 @@ final class HttpEndpoint
      */
     public function handle(string $method, string $target, array $headers, string $body, Closure $findModule): Response
     {
+        $accepted = null;
+        $response = $this->respond($method, $target, $headers, $body, $findModule, $accepted);
+
+        return $accepted === null ? $response : ResponseSignature::sign($response, $accepted, $headers);
+    }
+
+    /**
+     * The answer, unsigned; $accepted becomes the request's key once the verifier accepted it (valid, nonce used).
+     *
+     * @param array<string, string> $headers
+     * @param Closure(string): ?Module $findModule
+     */
+    private function respond(string $method, string $target, array $headers, string $body, Closure $findModule, ?BridgeKey &$accepted): Response
+    {
         try {
             $this->checkEnvelope($method, $target, $headers, $body);
             $key = $this->verifier->verify($method, $target, $headers, $body);
+            $accepted = $key;
             [$module, $command, $args] = self::parseBody($body, $key->id);
             if ($module === self::BUILTIN_MODULE && $command === self::PING_COMMAND) {
                 // every valid key may ping: it runs no module code and tells a key holder only the protocol and the clock

@@ -28,7 +28,7 @@ final class BridgeHttpFixture
         return new class(null) extends Controller {
             public function __onInit($agent): bool
             {
-                $agent->addBridgeCommand(['put' => 'put', 'boom' => 'boom', 'locked' => 'put', 'wipe' => 'put', 'hookboom' => 'boom', 'jsthrow' => 'jsthrow', 'jsprint' => 'jsprint', 'refuse' => 'refuse', 'big' => 'big', 'gaterefuse' => 'put', 'refusebare' => 'refusebare']);
+                $agent->addBridgeCommand(['put' => 'put', 'boom' => 'boom', 'locked' => 'put', 'wipe' => 'put', 'hookboom' => 'boom', 'jsthrow' => 'jsthrow', 'jsprint' => 'jsprint', 'refuse' => 'refuse', 'big' => 'big', 'gaterefuse' => 'put', 'refusebare' => 'refusebare', 'nan' => 'nan']);
                 $agent->addLazyRoute(['hello' => 'hello']);
                 if (!empty($GLOBALS['r1_mount_in_init'])) {
                     try {
@@ -83,6 +83,7 @@ final class BridgeHttpFixture
             'refuse' => "function (string \$kind) {\n\$GLOBALS['r1_ran'][] = 'refuse';\nthrow new \\Razy\\Bridge\\BridgeRefusal(\$kind, new \\RuntimeException('refusal cause /srv/secret.sql'));\n}",
             'refusebare' => "function () {\n\$GLOBALS['r1_ran'][] = 'refusebare';\nthrow (new \\ReflectionClass(\\Razy\\Bridge\\BridgeRefusal::class))->newInstanceWithoutConstructor();\n}",
             'big' => "function (int \$bytes) {\n\$GLOBALS['r1_ran'][] = 'big';\nreturn \\str_repeat('x', \$bytes);\n}",
+            'nan' => "function () {\nreturn \\NAN;\n}",
             'jsprint' => "function () {\nreturn new class() implements \\JsonSerializable { public function jsonSerialize(): mixed { echo 'PRINTED-BY-SERIALIZER'; return 1; } };\n}",
         ];
         foreach ($handlers as $name => $code) {
