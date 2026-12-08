@@ -8,14 +8,14 @@ cleartext. Fix the server or the URL. For a trusted local mirror only, opt in as
 | Path | Without the opt-in | Opt-in | What the caller sees |
 |---|---|---|---|
 | `HttpClient` (and what uses it: `OAuth2`, `Office365SSO`, `Security\OAuth\*` and the `oauth` module, `RepoInstaller`, `RepositoryManager`, `PackageManager\HttpTransport`, `install` / `search` / `pkg` / `sync` / `publish`) | every redirect must go to HTTPS, at every hop | `allowInsecureTransport(true)` or `RAZY_ALLOW_INSECURE_TRANSPORT` | `HttpTransportException`: `Insecure redirect refused (HTTPS required) for <METHOD> <host> — …` (errno `CURLE_UNSUPPORTED_PROTOCOL`), not retried |
-| `SSE\StreamProxy` (`SSE::proxy()`) | once a hop is on `https`, redirects may only go to HTTPS | `RAZY_ALLOW_INSECURE_TRANSPORT` | `RESULT_FAILED`; the warning reads `upstream <host> failed: insecure redirect refused (HTTPS required)` |
+| `SSE\StreamProxy` (`SSE::proxy()`) | every redirect must go to HTTPS, at every hop (since [RZ-SSE-HTTPS](RZ-SSE-HTTPS.md), as must the start URL) | `StreamProxy::allowInsecureTransport(true)` or `RAZY_ALLOW_INSECURE_TRANSPORT` | `RESULT_FAILED`; the warning reads `upstream <host> failed: insecure redirect refused (HTTPS required)` |
 | `PackageRunner` dependency healthcheck | no redirect is followed | `RAZY_ALLOW_INSECURE_TRANSPORT` | unchanged: a 3xx never counted as healthy |
 | `install` disclaimer / terms fetch on a PHP without curl | no redirect is followed | `RAZY_ALLOW_INSECURE_TRANSPORT` or `PackageManager::$allowInsecureTransport` | the file reads as missing |
 
 - The message names the host of the URL the request started with, not the redirect target.
 - PHP's stream wrapper cannot limit a redirect's protocol, so the last two follow no redirect at all, to HTTPS included.
-- `StreamProxy` and the healthcheck accept a plain `http://` start URL without an opt-in, as before. `StreamProxy` still
-  follows its redirects from HTTP to HTTP or HTTPS, but not from HTTPS back to HTTP.
+- The healthcheck accepts a plain `http://` start URL without an opt-in, as before. `StreamProxy` needs the opt-in for
+  one since [RZ-SSE-HTTPS](RZ-SSE-HTTPS.md).
 - For `HttpClient`, `withCurlOption()` and `beforeSending()` cannot widen the redirect protocols without the opt-in
   (nor those of the start URL, since [RZ-HTTPS-START](RZ-HTTPS-START.md)).
   A caller's cURL callback that calls `curl_setopt()` during the transfer still can.

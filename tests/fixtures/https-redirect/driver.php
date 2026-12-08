@@ -24,13 +24,18 @@ unset($_ENV['RAZY_ALLOW_INSECURE_TRANSPORT'], $_SERVER['RAZY_ALLOW_INSECURE_TRAN
 $result = [];
 switch ($path) {
     case 'stream-proxy':
+    case 'stream-proxy-instance-opt-in':
         $log = new Logger(null, 'debug', 'Y-m-d', true);
         ErrorReporter::setLogger($log);
         $out = '';
         $sse = new SSE(3000, static function (string $frame) use (&$out): void {
             $out .= $frame;
         }, static fn (): bool => false);
-        $result['result'] = (new StreamProxy($sse))->relay($url, timeout: 10);
+        $proxy = new StreamProxy($sse);
+        if ($path === 'stream-proxy-instance-opt-in') {
+            $proxy->allowInsecureTransport();
+        }
+        $result['result'] = $proxy->relay($url, timeout: 10);
         $result['out'] = $out;
         $result['log'] = implode("\n", array_column($log->getBuffer(), 'message'));
 

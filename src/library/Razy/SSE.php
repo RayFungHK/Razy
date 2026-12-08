@@ -279,6 +279,10 @@ class SSE
      *             Last-Event-ID, no upstream error text sent to the client).
      *             This method now delegates to it.
      *
+     *             The upstream must be HTTPS. This method has no per-call opt-in:
+     *             for a trusted local plain-HTTP server use
+     *             `StreamProxy::allowInsecureTransport()`.
+     *
      * @param string $url
      * @param array $headers
      * @param string $method

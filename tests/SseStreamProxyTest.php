@@ -172,7 +172,7 @@ final class SseStreamProxyTest extends TestCase
     public function testProxyRelaysUpstreamEvents(): void
     {
         $base = $this->upstream();
-        $result = (new StreamProxy($this->sse()))->relay($base . '?mode=events');
+        $result = $this->proxy($this->sse())->relay($base . '?mode=events');
 
         $this->assertSame(StreamProxy::RESULT_COMPLETED, $result);
         $this->assertStringStartsWith("retry: 3000\n\n", $this->out);
@@ -183,11 +183,11 @@ final class SseStreamProxyTest extends TestCase
     {
         $base = $this->upstream();
         $_SERVER['HTTP_LAST_EVENT_ID'] = 'resume-7';
-        (new StreamProxy($this->sse()))->relay($base . '?mode=echo');
+        $this->proxy($this->sse())->relay($base . '?mode=echo');
         $this->assertStringContainsString("data: resume-7\n", $this->out);
 
         $this->out = '';
-        (new StreamProxy($this->sse()))->relay($base . '?mode=echo', ['Last-Event-ID: caller']);
+        $this->proxy($this->sse())->relay($base . '?mode=echo', ['Last-Event-ID: caller']);
         $this->assertStringContainsString("data: caller\n", $this->out, 'a caller-set header wins');
     }
 
@@ -197,7 +197,7 @@ final class SseStreamProxyTest extends TestCase
         $sse = new SSE(3000, fn (string $f) => $this->out .= $f, fn () => \str_contains($this->out, 'tick 1'));
 
         $started = \microtime(true);
-        $result = (new StreamProxy($sse))->relay($base . '?mode=slow');
+        $result = $this->proxy($sse)->relay($base . '?mode=slow');
 
         $this->assertSame(StreamProxy::RESULT_ABORTED, $result);
         $this->assertLessThan(3.0, \microtime(true) - $started, 'the 5 s upstream must be cut short');
@@ -210,7 +210,7 @@ final class SseStreamProxyTest extends TestCase
         $base = $this->upstream();
         $sse = new SSE(3000, fn (string $f) => $this->out .= $f, fn () => false, 1);
 
-        $result = (new StreamProxy($sse))->relay($base . '?mode=idle');
+        $result = $this->proxy($sse)->relay($base . '?mode=idle');
 
         $this->assertSame(StreamProxy::RESULT_COMPLETED, $result);
         $this->assertStringContainsString(": ping\n\n", $this->out);
@@ -220,7 +220,7 @@ final class SseStreamProxyTest extends TestCase
     public function testUpstreamErrorStatusIsNotRelayed(): void
     {
         $base = $this->upstream();
-        $result = (new StreamProxy($this->sse()))->relay($base . '?mode=error&token=s3cret');
+        $result = $this->proxy($this->sse())->relay($base . '?mode=error&token=s3cret');
 
         $this->assertSame(StreamProxy::RESULT_FAILED, $result);
         $this->assertStringNotContainsString('secret stack', $this->out);
@@ -233,7 +233,7 @@ final class SseStreamProxyTest extends TestCase
     public function testUpstreamErrorWithEmptyBodyStillFails(): void
     {
         $base = $this->upstream();
-        $result = (new StreamProxy($this->sse()))->relay($base . '?mode=empty-error');
+        $result = $this->proxy($this->sse())->relay($base . '?mode=empty-error');
 
         $this->assertSame(StreamProxy::RESULT_FAILED, $result);
         $this->assertStringEndsWith("event: error\ndata: upstream unavailable\n\n", $this->out);
@@ -247,7 +247,7 @@ final class SseStreamProxyTest extends TestCase
         $closedPort = \substr((string) \strrchr((string) \stream_socket_get_name($probe, false), ':'), 1);
         \fclose($probe);
 
-        $result = (new StreamProxy($this->sse(), 2))->relay('http://127.0.0.1:' . $closedPort . '/stream');
+        $result = (new StreamProxy($this->sse(), 2))->relay('https://127.0.0.1:' . $closedPort . '/stream');
 
         $this->assertSame(StreamProxy::RESULT_FAILED, $result);
         $this->assertSame("retry: 3000\n\nevent: error\ndata: upstream unavailable\n\n", $this->out);
@@ -261,7 +261,7 @@ final class SseStreamProxyTest extends TestCase
         $closedPort = \substr((string) \strrchr((string) \stream_socket_get_name($probe, false), ':'), 1);
         \fclose($probe);
 
-        $this->sse()->proxy('http://127.0.0.1:' . $closedPort . '/stream');
+        $this->sse()->proxy('https://127.0.0.1:' . $closedPort . '/stream');
 
         $this->assertStringNotContainsString('Proxy error', $this->out);
         $this->assertStringContainsString("event: error\ndata: upstream unavailable\n\n", $this->out);
@@ -278,6 +278,12 @@ final class SseStreamProxyTest extends TestCase
     private function sse(): SSE
     {
         return new SSE(3000, fn (string $f) => $this->out .= $f, fn () => false);
+    }
+
+    /** The php -S upstream is plain HTTP. */
+    private function proxy(SSE $sse): StreamProxy
+    {
+        return (new StreamProxy($sse))->allowInsecureTransport();
     }
 
     private function upstream(): string

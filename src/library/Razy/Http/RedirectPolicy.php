@@ -17,7 +17,6 @@ declare(strict_types=1);
 namespace Razy\Http;
 
 use CurlHandle;
-use SensitiveParameter;
 
 /**
  * Keeps a redirect from taking a request off HTTPS. Callers decide the opt-in;
@@ -30,15 +29,6 @@ use SensitiveParameter;
  */
 final class RedirectPolicy
 {
-    /**
-     * Whether a hop is on HTTPS. For callers that also accept a plain HTTP start
-     * URL: the restriction begins with the first hop this is true for.
-     */
-    public static function isHttps(#[SensitiveParameter] string $url): bool
-    {
-        return \preg_match('~^https:~i', $url) === 1;
-    }
-
     /**
      * After curl_exec(): the transfer stopped at a redirect whose protocol
      * CURLOPT_REDIR_PROTOCOLS does not list. A start URL with such a protocol

@@ -4,19 +4,23 @@ declare(strict_types=1);
 
 namespace Razy\Tests;
 
+use Closure;
 use CurlHandle;
 use OpenSSLCertificateSigningRequest;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Razy\Env;
+use Razy\Error\ErrorReporter;
 use Razy\Http\HttpClient;
 use Razy\Http\HttpTransportException;
 use Razy\Http\RedirectPolicy;
+use Razy\Logger;
 use Razy\Package\PackageRunner;
 use Razy\PackageManager;
 use Razy\PackageManager\HttpTransport;
 use Razy\RepoInstaller;
+use Razy\SSE;
 use Razy\SSE\StreamProxy;
 
 /**
@@ -131,6 +135,16 @@ final class HttpsRedirectTest extends TestCase
         foreach (['GET', 'HEAD', 'POST'] as $method) {
             yield $method => [$method];
         }
+    }
+
+    /** @return iterable<string, array{string, string}> The URL around `host:port`, and the host the log names */
+    public static function plainUpstreams(): iterable
+    {
+        yield 'http' => ['http://%s/hook-t0k3n?sig=s3cret', '127.0.0.1'];
+        yield 'upper case' => ['HTTP://%s/hook-t0k3n', '127.0.0.1'];
+        yield 'no scheme' => ['%s/hook-t0k3n?sig=s3cret', '(unknown host)'];
+        yield 'no scheme, userinfo' => ['user:s3cret@%s/', '(unknown host)'];
+        yield 'three slashes' => ['http:///%s/hook-t0k3n', '(unknown host)'];
     }
 
     // ── Helpers ────────────────────────────────────────────────────
@@ -397,29 +411,91 @@ final class HttpsRedirectTest extends TestCase
         $this->assertSame([], $this->hits('http'));
     }
 
-    public function testTheStreamProxyFollowsWithTheOptInOrFromAPlainUpstream(): void
+    public function testTheStreamProxyFollowsARedirectToPlainHttpWithEitherOptIn(): void
     {
-        $optedIn = $this->drive('stream-proxy', $this->redirect($this->cleartext()), '1');
-        $this->assertSame(StreamProxy::RESULT_COMPLETED, $optedIn['result']);
-        $this->assertStringContainsString('landed', $optedIn['out']);
+        foreach ([['stream-proxy', '1'], ['stream-proxy-instance-opt-in', '']] as [$path, $optIn]) {
+            $run = $this->drive($path, $this->redirect($this->cleartext()), $optIn);
 
-        $plain = $this->drive('stream-proxy', self::$bases['http'] . '/?to=' . \rawurlencode($this->cleartext()));
-        $this->assertSame(StreamProxy::RESULT_COMPLETED, $plain['result']);
-        $this->assertStringContainsString('landed', $plain['out']);
+            $this->assertSame(StreamProxy::RESULT_COMPLETED, $run['result'], $path);
+            $this->assertStringContainsString('landed', $run['out'], $path);
+        }
+        $this->assertCount(2, $this->hits('http'));
     }
 
-    public function testTheStreamProxyDoesNotLeaveHttpsAfterAPlainStart(): void
+    public function testTheStreamProxyRelaysAnHttpsUpstreamWithoutTheOptIn(): void
     {
-        $viaHttps = self::$bases['http'] . '/?to=' . \rawurlencode($this->redirect($this->cleartext()));
+        $run = $this->drive('stream-proxy', $this->redirect(self::$bases['https'] . '/landed'));
 
-        $run = $this->drive('stream-proxy', $viaHttps);
-        $this->assertSame(StreamProxy::RESULT_FAILED, $run['result']);
-        $this->assertStringContainsString('insecure redirect refused (HTTPS required)', $run['log']);
-        $this->assertStringNotContainsString('landed', $run['out']);
-        $this->assertCount(1, $this->hits('https'));
-        $this->assertCount(1, $this->hits('http'), 'Only the plain start URL.');
+        $this->assertSame(StreamProxy::RESULT_COMPLETED, $run['result'], $run['log']);
+        $this->assertStringContainsString('landed', $run['out']);
+        $this->assertCount(2, $this->hits('https'));
+    }
 
-        $this->assertSame(StreamProxy::RESULT_COMPLETED, $this->drive('stream-proxy', $viaHttps, '1')['result']);
+    #[DataProvider('plainUpstreams')]
+    public function testTheStreamProxySendsNothingToAPlainUpstream(string $form, string $named): void
+    {
+        foreach (['relay', 'proxy'] as $call) {
+            $listener = \stream_socket_server('tcp://127.0.0.1:0');
+            $this->assertNotFalse($listener);
+            $url = \sprintf($form, \stream_socket_get_name($listener, false));
+            $headers = ['Authorization: Bearer s3cret'];
+
+            // The time limit ends the call if a request does go out: nothing answers it.
+            [$out, $logged] = $this->streamed(static function (SSE $sse) use ($call, $url, $headers): void {
+                $call === 'proxy'
+                    ? $sse->proxy($url, $headers, 'POST', 'body-s3cret', 2)
+                    : (new StreamProxy($sse))->relay($url, $headers, 'POST', 'body-s3cret', 2);
+            });
+
+            $this->assertFalse(@\stream_socket_accept($listener, 0.2), $call . ': a connection was opened');
+            \fclose($listener);
+            $this->assertSame("retry: 3000\n\nevent: error\ndata: upstream unavailable\n\n", $out, $call);
+            $this->assertStringContainsString(
+                'upstream ' . $named . ' failed: insecure transport refused (HTTPS required)'
+                . ' — allowInsecureTransport(true) / RAZY_ALLOW_INSECURE_TRANSPORT=1 only for a trusted local server',
+                $logged,
+                $call,
+            );
+            $this->assertStringNotContainsString('s3cret', $logged, $call);
+            $this->assertStringNotContainsString('t0k3n', $logged, $call);
+        }
+    }
+
+    public function testTheStreamProxyInstanceOptInAllowsAPlainUpstreamForThatInstanceOnly(): void
+    {
+        $results = [];
+        $this->streamed(function (SSE $sse) use (&$results): void {
+            $opted = (new StreamProxy($sse))->allowInsecureTransport();
+            $results['opted in'] = $opted->relay($this->cleartext(), timeout: 10);
+            $results['again'] = $opted->relay($this->plainAuthority() . '/landed', timeout: 10);
+            $results['another instance'] = (new StreamProxy($sse))->relay($this->cleartext(), timeout: 10);
+            $results['withdrawn'] = $opted->allowInsecureTransport(false)->relay($this->cleartext(), timeout: 10);
+        });
+
+        $this->assertSame([
+            'opted in' => StreamProxy::RESULT_COMPLETED,
+            'again' => StreamProxy::RESULT_COMPLETED,
+            'another instance' => StreamProxy::RESULT_FAILED,
+            'withdrawn' => StreamProxy::RESULT_FAILED,
+        ], $results);
+        $this->assertCount(2, $this->hits('http'));
+    }
+
+    public function testTheStreamProxyReadsTheEnvironmentOptInButNotThePackageManagerFlag(): void
+    {
+        PackageManager::$allowInsecureTransport = true;
+        $results = [];
+        $this->streamed(function (SSE $sse) use (&$results): void {
+            $proxy = new StreamProxy($sse);
+            // Read for every call: "1" must not stay with the instance.
+            foreach (['0', '1', '0'] as $value) {
+                $this->optIn($value);
+                $results[] = $proxy->relay($this->cleartext(), timeout: 10);
+            }
+        });
+
+        $this->assertSame([StreamProxy::RESULT_FAILED, StreamProxy::RESULT_COMPLETED, StreamProxy::RESULT_FAILED], $results);
+        $this->assertCount(1, $this->hits('http'));
     }
 
     public function testAPlainHealthcheckFollowsNoRedirectEither(): void
@@ -466,6 +542,28 @@ final class HttpsRedirectTest extends TestCase
             ['max_redirects' => 1, 'ignore_errors' => false, 'timeout' => 5],
             RedirectPolicy::streamOptions(false, $options)['http'],
         );
+    }
+
+    /**
+     * @param Closure(SSE): void $run
+     *
+     * @return array{string, string} What the client received, and what was logged
+     */
+    private function streamed(Closure $run): array
+    {
+        $out = '';
+        $log = new Logger(null, 'debug', 'Y-m-d', true);
+        ErrorReporter::setLogger($log);
+
+        try {
+            $run(new SSE(3000, static function (string $frame) use (&$out): void {
+                $out .= $frame;
+            }, static fn (): bool => false));
+        } finally {
+            ErrorReporter::setLogger(null);
+        }
+
+        return [$out, \implode("\n", \array_column($log->getBuffer(), 'message'))];
     }
 
     private function optIn(?string $value): void
