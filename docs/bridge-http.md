@@ -184,7 +184,10 @@ answer, so a caller cannot tell which check failed; `onReject` gets the reason. 
 The `error` of a refusal is one of these, and nothing else. The list is closed and only grows: a new code is added
 here, in `HttpEndpoint::ERROR_CODES`, and in the CHANGELOG, and an existing code never changes its meaning or its
 status. A client maps a code it does not know to its own "bad answer" (and fails closed); it never guesses.
-`BridgeHttpErrorCodesTest` fails when the endpoint can answer a code that is not in this table, or the other way round.
+Every answer leaves through one method, `HttpEndpoint::answer()`, which turns an `error` outside
+`HttpEndpoint::ERROR_CODES` into 500 `command_failed`, so an unlisted code cannot reach a client. Beside it,
+`BridgeHttpErrorCodesTest` fails when the endpoint can answer a code that is not in this table (or the other way
+round), and when an `error` in the endpoint is not written as a literal from the list.
 
 | Error | Status | Meaning | Client action |
 |---|---|---|---|
@@ -223,12 +226,19 @@ The answer is exactly `{"ok": false, "error": "refused", "kind": "<kind>"}` with
 | `unavailable` | 503 | a dependency of the command (a database) is down; nothing was changed | "try again later"; it carries `Retry-After` |
 
 - **Closed.** A kind outside the list makes the constructor throw a `LogicException`, which is an ordinary failure:
-  500 `command_failed`.
+  500 `command_failed`. A refusal cannot be unserialized (`LogicException`), and one built without its constructor
+  (reflection), which has no kind, is also 500 `command_failed`.
 - **Not leaky.** The message is fixed by the kind (`Bridge call refused: <kind>.`), and only the kind leaves the
   server: not the message, not the cause (`$previous`), not a trace. There is no free-text field, because a string
   a handler builds could carry a secret. The controller's `__onError()` still sees the refusal, like any exception
-  a handler throws, and logs it on the server; `onReject` gets a `BridgeRejection` with reason
+  a handler throws: the default one writes **one error record per refusal** (with the trace and the cause) to the
+  server log, expected outcomes such as `not_found` included. `onReject` gets a `BridgeRejection` with reason
   `refused_by_command` and the `kind`, and no cause.
+- **Headers.** A refusal carries exactly the headers of a successful answer (`Content-Type`, `Content-Length`,
+  `Cache-Control`, `X-Content-Type-Options` and the dist's security headers), plus `Retry-After` on 503. The
+  `X-Error-Id` the default `__onError()` renderer adds is removed: it names the log record that holds the cause.
+  (`command_failed` keeps its `X-Error-Id`, as before: an operator needs it to find an unexpected failure, and the
+  record it names is the same server log.)
 - **After the signature.** A refusal is an answer to a verified call: its nonce is used, and a replay is 401.
 - Any other exception stays 500 `command_failed`, as before.
 
@@ -246,8 +256,12 @@ A retry is a new request: sign it again with a new nonce (a nonce is single-use)
 
 An answer is at most `maxResponseBytes` (default 1 MiB, like the request; 1 KiB-16 MiB), measured on the whole
 encoded JSON body. A result over the cap is refused whole as 500 `result_too_large`, never cut: the command has run,
-so a client treats it as a server fault and does not repeat a write blindly. Every answer states its
-`Content-Length`, so a client can refuse an over-long answer before reading it.
+so a client treats it as a server fault and does not repeat a write blindly. **A command that wrote before its
+answer went over the cap has already run:** a retry is a new request with a new nonce, and it is not idempotent.
+Every answer states its `Content-Length`, so a client can refuse an over-long answer before reading it.
+
+The cap is on by default for every mount. There is no "no cap" value; to widen it, mount with
+`maxResponseBytes: HttpEndpoint::MAX_RESPONSE_LIMIT` (16 MiB), and return larger data some other way.
 
 ### Built-in ping
 
@@ -257,7 +271,7 @@ A signed call that needs no module, for a client's boot and readiness checks:
 {"module": "razy", "command": "ping"}
 ```
 
-(`args` absent, `[]` or `{}`.) `razy` has no slash, so no module can have that code. It is sent and signed like any
+(`args` absent, `[]` or `{}`; `"args": null` is `bad_body`.) `razy` has no slash, so no module can have that code. It is sent and signed like any
 call (path, the four headers, a new nonce) and answers
 
 ```json
@@ -388,8 +402,8 @@ text and the signature; `verify` gives requests with the clock (`now`) and the e
 | Downgrade to unsigned | No unsigned mode: a verifier needs a key; a request without the headers is refused; the dist's `RAZY_BRIDGE_SECRET` check still runs | `testVerifierConfigurationIsChecked` (no key), `testRequestsThatAreNotWellFormedBridgeCalls` (no signature), `testDistSecretGateStillHoldsAndTheEndpointPassesIt`, `testBridgeCheckedSaysWhyThereIsNoValue` |
 | Confused deputy | The caller name is the key's `source`, never the body; a per-key allow-list is checked before the module; `__onBridgeCall()` still decides; unknown module and unknown command look the same | `testCommandOutsideTheKeyAllowListIsForbiddenBeforeTheModule`, `testSignedCallRunsThroughTheModuleGateWithTheKeySource`, `testSignedBodiesThatAreNotCallsAreRefused` (`source` in body), `testModuleGateDenialIsForbidden`, `testUnknownCommandAndUnknownModuleLookTheSame` |
 | Error leak | Handler output and the error page are dropped; an `__onError()` that throws is contained; the result is encoded inside the same buffer, so a `jsonSerialize()` that prints or throws gives the bridge's own JSON; failure is `command_failed` | `testFailingHandlerAnswersJsonWithoutItsMessageOrTrace`, `testControllerErrorHookThatThrowsStillAnswersJson`, `testAResultWhoseSerializerThrowsOrPrintsStillAnswersTheBridgeJson` |
-| Leak through a refusal | A typed refusal answers only its kind; its message is fixed, its cause and trace stay on the server; there is no free-text field | `testARefusalLeaksNeitherItsMessageNorItsCause`, `testAKindOutsideTheListAndAnOrdinaryExceptionStayCommandFailed` |
-| Ambiguous failures | The error codes are a closed, additive-only list with one status each (by `kind` for `refused`); every 503 means retry later and carries `Retry-After` | `testTheDocumentedTableIsExactlyWhatTheEndpointCanAnswer`, `testEachRefusalKindAnswersItsStatusAndOnlyItsKind`, `testEvery503CarriesRetryAfterAndNoOtherAnswerDoes` |
+| Leak through a refusal | A typed refusal answers only its kind; its message is fixed, its cause and trace stay on the server; there is no free-text field | `testARefusalLeaksNeitherItsMessageNorItsCause`, `testARefusalCarriesExactlyTheHeadersOfAnAnswerAndNoErrorId`, `testAKindOutsideTheListAndAnOrdinaryExceptionStayCommandFailed`, `testARefusalWithoutAValidKindIsAnOrdinaryFailure` |
+| Ambiguous failures | The error codes are a closed, additive-only list with one status each (by `kind` for `refused`); every 503 means retry later and carries `Retry-After` | `testTheDocumentedTableIsExactlyWhatTheEndpointCanAnswer`, `testTheAnswerDoorTurnsACodeOutsideTheListIntoCommandFailed`, `testEveryErrorInTheEndpointIsALiteralFromTheClosedList`, `testEachRefusalKindAnswersItsStatusAndOnlyItsKind`, `testEvery503CarriesRetryAfterAndNoOtherAnswerDoes` |
 | Oversized answer | An answer over `maxResponseBytes` is refused whole (never cut); every answer has a `Content-Length` | `testAResultOverTheResponseCapIsRefusedWholeAfterTheCommandRan`, `testEveryAnswerStatesItsContentLength` |
 | Ping as a side door | The ping is authenticated like any call, uses a nonce, runs no module code and answers only the protocol and the clock; every other `razy` body stays `bad_body` | `testAPingIsAuthenticatedLikeAnyCall`, `testNothingElseUnderTheBuiltInNameIsACall`, `testThePingAnswersThroughAMountedDist` |
 | Session side effects | No PHP session on the bridge path: no cookie, no session file, no session lock; the mark belongs to the mounted path and moves with it | `testTheBridgePathStartsNoSessionAndOtherPathsDo` and `testAMovedEndpointTakesItsMarkAlong` (a child process with a real `session_start()`), `testASessionlessMarkBelongsToItsOwnerAndGoesWithItsResolver`, `testSessionlessPathsAreExactAndIgnoreOneTrailingSlash` |

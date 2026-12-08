@@ -101,6 +101,8 @@ final class BridgeHttpPingTest extends TestCase
     {
         foreach ([
             'args' => '{"module":"razy","command":"ping","args":[1]}',
+            'null args' => '{"module":"razy","command":"ping","args":null}',
+            'scalar args' => '{"module":"razy","command":"ping","args":0}',
             'other command' => '{"module":"razy","command":"status"}',
             'command case' => '{"module":"razy","command":"Ping"}',
             'module case' => '{"module":"Razy","command":"ping"}',

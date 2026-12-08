@@ -116,6 +116,38 @@ final class BridgeHttpRefusalTest extends TestCase
         }
     }
 
+    public function testARefusalCarriesExactlyTheHeadersOfAnAnswerAndNoErrorId(): void
+    {
+        $names = static fn (TestResponse $r): array => \array_keys($r->headers());
+        $answer = $names($this->call('put', ['n', 't']));
+        $this->assertSame(['content-type', 'content-length', 'cache-control', 'x-content-type-options'], \array_values(\array_intersect($answer, ['content-type', 'content-length', 'cache-control', 'x-content-type-options', 'retry-after', 'x-error-id'])), 'the bridge headers of an answer');
+
+        foreach (['conflict' => $answer, 'unavailable' => [...$answer, 'retry-after']] as $kind => $expected) {
+            $refused = $this->call('refuse', [$kind]);
+            $this->assertEqualsCanonicalizing($expected, $names($refused), $kind);
+            $this->assertNull($refused->header('X-Error-Id'), 'the id of the log record that holds the cause does not leave');
+        }
+        $gate = $this->call('gaterefuse', []);
+        $this->assertEqualsCanonicalizing($answer, $names($gate), 'a refusal from the gate too');
+
+        // unchanged from before: an ordinary failure keeps the renderer's error id
+        $this->assertMatchesRegularExpression('/^[0-9a-f]{16}$/', (string) $this->call('boom', [])->header('X-Error-Id'));
+    }
+
+    public function testARefusalWithoutAValidKindIsAnOrdinaryFailure(): void
+    {
+        $response = $this->call('refusebare', []);
+
+        $this->assertSame([500, '{"ok":false,"error":"command_failed"}'], [$response->status(), $response->body()]);
+        $this->assertSame(['refusebare'], $GLOBALS['r1_ran']);
+        try {
+            \unserialize('O:' . \strlen(BridgeRefusal::class) . ':"' . BridgeRefusal::class . '":1:{s:4:"kind";s:6:"teapot";}');
+            $this->fail('a refusal must not be unserialized');
+        } catch (LogicException) {
+            $this->addToAssertionCount(1);
+        }
+    }
+
     public function testTheModuleGateMayRefuseWithAKindToo(): void
     {
         $response = $this->call('gaterefuse', []);

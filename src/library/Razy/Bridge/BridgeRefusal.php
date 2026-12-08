@@ -74,6 +74,16 @@ final class BridgeRefusal extends ModuleException
         parent::__construct('Bridge call refused: ' . $kind . '.', 0, $previous);
     }
 
+    /**
+     * @param array<mixed> $data
+     *
+     * @throws LogicException Always: a refusal is built only by its constructor, which checks the kind
+     */
+    public function __unserialize(array $data): void
+    {
+        throw new LogicException('A bridge refusal cannot be unserialized.');
+    }
+
     public function httpStatus(): int
     {
         return self::STATUS[$this->kind];

@@ -18,6 +18,7 @@ use JsonException;
 use Razy\BridgeSignature;
 use Razy\Distributor\ModuleRegistry;
 use Razy\Exception\ConfigurationException;
+use Razy\Http\Headers;
 use Razy\Http\RequestBody;
 use Razy\Http\RequestContext;
 use Razy\Http\Response;
@@ -92,6 +93,9 @@ final class HttpEndpoint
 
     private const JSON_DEPTH = 64;
 
+    /** R1b: the header the default __onError() renderer adds (ErrorRenderer::showException()); a refusal never carries it */
+    private const ERROR_ID_HEADER = 'X-Error-Id';
+
     /**
      * @param HttpVerifier $verifier Keys, nonce store and clock skew
      * @param string $path Dist-relative path the endpoint answers
@@ -162,7 +166,9 @@ final class HttpEndpoint
      */
     private static function isPing(array $data): bool
     {
-        return $data['module'] === self::BUILTIN_MODULE && $data['command'] === self::PING_COMMAND && ($data['args'] ?? []) === [];
+        // `args` absent, [] or {}: an explicit null is not a ping
+        return $data['module'] === self::BUILTIN_MODULE && $data['command'] === self::PING_COMMAND
+            && (!\array_key_exists('args', $data) || $data['args'] === []);
     }
 
     /**
@@ -248,7 +254,7 @@ final class HttpEndpoint
             $this->checkEnvelope($method, $target, $headers, $body);
             $key = $this->verifier->verify($method, $target, $headers, $body);
             [$module, $command, $args] = self::parseBody($body, $key->id);
-            if ($module === self::BUILTIN_MODULE) {
+            if ($module === self::BUILTIN_MODULE && $command === self::PING_COMMAND) {
                 // every valid key may ping: it runs no module code and tells a key holder only the protocol and the clock
                 return $this->success(['protocol' => HttpVerifier::VERSION, 'now' => $this->verifier->now()], $key->id);
             }
@@ -271,6 +277,10 @@ final class HttpEndpoint
      */
     private function answer(int $status, array $payload): Response
     {
+        if (\array_key_exists('error', $payload) && !\in_array($payload['error'], self::ERROR_CODES, true)) {
+            // the one door every answer passes: a code outside the closed list never leaves
+            [$status, $payload] = [500, ['ok' => false, 'error' => 'command_failed']];
+        }
         try {
             $body = \json_encode($payload, \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE | \JSON_THROW_ON_ERROR);
         } catch (Throwable $e) {
@@ -346,9 +356,13 @@ final class HttpEndpoint
         \ob_start();
         try {
             $outcome = $target->executeBridgeChecked($key->source, $command, $args, self::innerMeta($key->source, $module, $command, $args), true);
-            if ($outcome['status'] === 'failed' && $outcome['error'] instanceof BridgeRefusal) {
-                // only the kind leaves: the refusal's message and cause stay on the server
-                throw new BridgeRejection(BridgeRejection::REFUSED, $key->id, $outcome['error']->kind);
+            $refusal = $outcome['status'] === 'failed' && $outcome['error'] instanceof BridgeRefusal ? $outcome['error'] : null;
+            // a refusal built without its constructor has no kind, or one outside the list: an ordinary failure
+            if ($refusal !== null && isset($refusal->kind, BridgeRefusal::STATUS[$refusal->kind])) {
+                // only the kind leaves: not the message, not the cause, not the id of the log record __onError() wrote
+                Headers::remove(self::ERROR_ID_HEADER);
+
+                throw new BridgeRejection(BridgeRejection::REFUSED, $key->id, $refusal->kind);
             }
 
             // encoded inside the buffer: what a result's jsonSerialize() prints is dropped too

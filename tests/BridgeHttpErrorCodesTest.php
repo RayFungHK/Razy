@@ -16,10 +16,15 @@ namespace Razy\Tests;
 
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
+use Razy\Bridge\BridgeKey;
 use Razy\Bridge\BridgeRefusal;
 use Razy\Bridge\BridgeRejection;
 use Razy\Bridge\HttpEndpoint;
+use Razy\Bridge\HttpVerifier;
+use Razy\Bridge\NonceStore\ArrayNonceStore;
+use Razy\Http\Response;
 use ReflectionClass;
+use ReflectionMethod;
 
 #[CoversClass(HttpEndpoint::class)]
 #[CoversClass(BridgeRejection::class)]
@@ -90,6 +95,34 @@ final class BridgeHttpErrorCodesTest extends TestCase
         $this->assertEqualsCanonicalizing($listed, \array_keys($documented), 'the doc table lists exactly HttpEndpoint::ERROR_CODES');
         $this->assertContains('unencodable_result', $listed);
         $this->assertContains('result_too_large', $listed);
+    }
+
+    public function testEveryErrorInTheEndpointIsALiteralFromTheClosedList(): void
+    {
+        // a code reached through a constant or a variable would escape the table test above
+        \preg_match_all("/'error' =>\\s*(.{0,40})/", (string) \file_get_contents(self::ENDPOINT), $uses);
+        $this->assertNotEmpty($uses[1]);
+        foreach ($uses[1] as $use) {
+            $this->assertMatchesRegularExpression("/^'([a-z_]+)'/", $use, 'an error code is written as a literal');
+            \preg_match("/^'([a-z_]+)'/", $use, $code);
+            $this->assertContains($code[1], HttpEndpoint::ERROR_CODES);
+        }
+    }
+
+    public function testTheAnswerDoorTurnsACodeOutsideTheListIntoCommandFailed(): void
+    {
+        $endpoint = new HttpEndpoint(new HttpVerifier([new BridgeKey('k', \str_repeat('s', 32), 'w', [])], new ArrayNonceStore()));
+        $answer = new ReflectionMethod(HttpEndpoint::class, 'answer');
+
+        $teapot = $answer->invoke($endpoint, 418, ['ok' => false, 'error' => 'teapot']);
+        $listed = $answer->invoke($endpoint, 409, ['ok' => false, 'error' => 'refused', 'kind' => 'conflict']);
+        $data = $answer->invoke($endpoint, 200, ['ok' => true, 'data' => ['error' => 'teapot']]);
+
+        $this->assertInstanceOf(Response::class, $teapot);
+        $this->assertSame([500, '{"ok":false,"error":"command_failed"}'], [$teapot->getStatus(), $teapot->getBody()]);
+        $this->assertSame((string) \strlen($teapot->getBody()), $teapot->getHeaders()['Content-Length'] ?? null);
+        $this->assertSame([409, '{"ok":false,"error":"refused","kind":"conflict"}'], [$listed->getStatus(), $listed->getBody()]);
+        $this->assertSame(200, $data->getStatus(), 'a result may hold any field named error');
     }
 
     public function testTheDocumentedStatusIsTheOneAnswered(): void
