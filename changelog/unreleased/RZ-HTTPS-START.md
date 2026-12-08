@@ -28,7 +28,8 @@ A URL that `parse_url()` cannot parse is no longer taken for a local path: the s
 `smb` or `file` is refused, `phar:///…` included (`phar://…` already was). This reaches the URL checks of
 `RepoInstaller`, `RepositoryManager`, `PackageManager` and the `install` / `pkg` / `sync` commands.
 
-A value without a scheme still passes, because those callers also take local paths. **If you call `isSecureUrl()` or
+A value without a scheme still passes, because those callers also take local paths (a Windows drive path such as
+`C:\...` is read as scheme `c` and refused, as before). **If you call `isSecureUrl()` or
 `PackageVerifier::assertSecureUrl()` before sending a request with your own client, limit that client to HTTPS:** a
 pass does not mean the value will be sent over TLS.
 
