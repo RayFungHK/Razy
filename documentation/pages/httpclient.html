@@ -136,7 +136,7 @@
 } <span class="hl-kw">catch</span> (<span class="hl-cls">\Razy\Http\HttpResponseTooLargeException</span> <span class="hl-var">$e</span>) {
     <span class="hl-var">$e</span>-&gt;<span class="hl-fn">getLimit</span>(); <span class="hl-cmt">// 262144</span>
 }</code></pre>
-<p>The limit counts body bytes after content decoding. It does not count response headers, or the bodies of redirects that are followed. With a <code>sink</code>, at most the limit is written, and the partial file is yours to discard.</p>
+<p>The limit counts body bytes after content decoding. It does not count response headers, or the bodies of redirects that are followed. With a <code>sink</code>, one attempt writes at most the limit, and the partial file is yours to discard. With <code>retry()</code> and a stream resource as the sink, each attempt writes after the one before, so the stream can end up holding more than the limit.</p>
 
 <hr>
 

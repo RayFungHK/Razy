@@ -28,7 +28,7 @@ if (!$response->successful()) {
 - The limit counts the body bytes delivered to the client, after content decoding. It does not count response
   headers (unless `CURLOPT_HEADER` puts them in the body), or bodies cURL discards: a followed redirect (pair it
   with `withoutRedirects()`) or an answered authentication challenge.
-- With a `sink`, at most the limit reaches it; a partial file is left for the caller to discard.
+- With a `sink`, one attempt writes at most the limit to it; a partial file is left for the caller to discard. With `retry()` and a stream resource as the sink, each attempt writes after the one before, so the stream can end up holding more than the limit.
 - While a limit is set, a caller's `CURLOPT_FILE` / `CURLOPT_WRITEFUNCTION` is replaced.
 - An oversize response is not retried, and `afterResponse()` does not run for it.
 

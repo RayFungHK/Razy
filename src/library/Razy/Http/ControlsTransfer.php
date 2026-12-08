@@ -65,7 +65,8 @@ trait ControlsTransfer
      * The count is of the bytes delivered to the client, after any content
      * decoding. Response headers are not counted (unless CURLOPT_HEADER puts them
      * in the body), nor are bodies cURL discards: a followed redirect, an answered
-     * authentication challenge. With a sink, at most $bytes reach it.
+     * authentication challenge. With a sink, one attempt writes at most $bytes to it;
+     * retries reuse a caller's stream resource, which can then hold more.
      *
      * While a limit is set it owns the write path: a CURLOPT_FILE or
      * CURLOPT_WRITEFUNCTION set by the caller is replaced.
