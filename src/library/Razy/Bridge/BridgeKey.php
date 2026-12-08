@@ -138,7 +138,7 @@ final class BridgeKey
     /**
      * HMAC-SHA256 of $canonical under this key, lowercase hex.
      *
-     * @internal HttpVerifier and HttpSigner only
+     * @internal HttpVerifier, HttpSigner and ResponseSignature only
      */
     public function mac(string $canonical): string
     {
