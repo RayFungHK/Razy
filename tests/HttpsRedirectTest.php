@@ -485,14 +485,16 @@ final class HttpsRedirectTest extends TestCase
     {
         PackageManager::$allowInsecureTransport = true;
         $results = [];
-        foreach (['0', '1'] as $value) {
-            $this->optIn($value);
-            $this->streamed(function (SSE $sse) use (&$results): void {
-                $results[] = (new StreamProxy($sse))->relay($this->cleartext(), timeout: 10);
-            });
-        }
+        $this->streamed(function (SSE $sse) use (&$results): void {
+            $proxy = new StreamProxy($sse);
+            // Read for every call: "1" must not stay with the instance.
+            foreach (['0', '1', '0'] as $value) {
+                $this->optIn($value);
+                $results[] = $proxy->relay($this->cleartext(), timeout: 10);
+            }
+        });
 
-        $this->assertSame([StreamProxy::RESULT_FAILED, StreamProxy::RESULT_COMPLETED], $results);
+        $this->assertSame([StreamProxy::RESULT_FAILED, StreamProxy::RESULT_COMPLETED, StreamProxy::RESULT_FAILED], $results);
         $this->assertCount(1, $this->hits('http'));
     }
 

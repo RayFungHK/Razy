@@ -23,12 +23,15 @@ Search your code for `->relay(` and `->proxy(` before you upgrade.
 
 ## What the caller sees
 `relay()` returns `RESULT_FAILED` (`SSE::proxy()` returns nothing) and the client gets `event: error` /
-`data: upstream unavailable`. No connection is opened to the upstream. The warning log reads:
+`data: upstream unavailable`. When the start URL is refused, no connection is opened. The warning log reads:
 
 `SSE stream proxy: upstream <host> failed: insecure transport refused (HTTPS required) — allowInsecureTransport(true) / RAZY_ALLOW_INSECURE_TRANSPORT=1 only for a trusted local server`
 
 It names the host only, or `(unknown host)` when the URL has none that is safe to print, as with a URL without a scheme.
 A malformed value such as `//host/…` fails with cURL's malformed-URL error instead; nothing is sent either way.
+
+When a redirect to plain HTTP is refused, the HTTPS upstream has already received the request; nothing is sent to the
+redirect target. That warning reads `upstream <host> failed: insecure redirect refused (HTTPS required)`.
 
 ## Added
 - `Razy\SSE\StreamProxy::allowInsecureTransport(bool $allow = true): static`: permits plain HTTP for that instance, as
@@ -40,6 +43,6 @@ A malformed value such as `//host/…` fails with cURL's malformed-URL error ins
 
 ## Not covered
 - The `PackageRunner` dependency healthcheck still accepts a plain start URL without the opt-in. It sends no
-  credentials and no body.
+  body and no headers of the application, but a `user:password@` in its URL goes out as Basic authentication.
 - A proxy is reached as it is configured: with a plain-HTTP proxy, the target host and any proxy credentials are sent
   to it in cleartext before the TLS connection is set up.
