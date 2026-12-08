@@ -488,14 +488,18 @@ def verify_response(secret: bytes, request_headers: dict[str, str], status: int,
 Calling the endpoint:
 
 ```python
-import json, urllib.request
+import json, urllib.error, urllib.request
 body = json.dumps({"module": "vendor/notes", "command": "put", "args": ["n-1", "Hello"]}).encode()
 headers = sign("k-2026a", secret, "POST", "/_razy/bridge", body)
 req = urllib.request.Request("https://php-host.internal/_razy/bridge", data=body, headers=headers, method="POST")
-with urllib.request.urlopen(req, timeout=5) as res:   # an HTTPError (4xx / 5xx) has .code, .headers, .read() too
+try:
+    res = urllib.request.urlopen(req, timeout=5)
+except urllib.error.HTTPError as err:   # a 4xx / 5xx answer: a signed refusal is checked the same way
+    res = err
+with res:
     status, raw = res.status, res.read()
     trusted = verify_response(secret, headers, status, raw, res.headers.get(H_RESPONSE_SIG))
-answer = json.loads(raw) if trusted else None            # untrusted: outcome unknown
+answer = json.loads(raw) if trusted else None   # None: untrusted, outcome unknown
 ```
 
 **Test vectors** ([`vectors.json`](../tests/fixtures/bridge-http/vectors.json)), produced with the code above and
