@@ -18,6 +18,7 @@ namespace Razy\Http;
 
 use CurlHandle;
 use InvalidArgumentException;
+use SensitiveParameter;
 
 /**
  * How HttpClient moves a response: whether redirects are followed, where the
@@ -104,13 +105,14 @@ trait ControlsTransfer
      *
      * @throws HttpTransportException when the path cannot be opened
      */
-    private function openSink(CurlHandle $ch, mixed $sink): array
+    private function openSink(CurlHandle $ch, #[SensitiveParameter] mixed $sink, string $method, #[SensitiveParameter] string $url): array
     {
         $opened = !\is_resource($sink);
         $handle = $opened ? @\fopen((string) $sink, 'wb') : $sink;
 
         if ($handle === false) {
-            throw new HttpTransportException('Cannot open download sink: ' . (string) $sink);
+            // The sink is not named: a file name is often built from the URL.
+            throw new HttpTransportException(\sprintf('Cannot open download sink for %s %s', \strtoupper($method), LogTarget::host($url)));
         }
 
         \curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);

@@ -16,6 +16,7 @@ namespace Razy;
 
 use InvalidArgumentException;
 use Razy\Exception\OAuthException;
+use SensitiveParameter;
 
 /**
  * OAuth 2.0 Authentication Handler.
@@ -142,13 +143,13 @@ class OAuth2
      *
      * @return $this
      */
-    public function setAuthorizeUrl(string $url): self
+    public function setAuthorizeUrl(#[SensitiveParameter] string $url): self
     {
         $url = \trim($url);
 
         // Warn if not HTTPS — OAuth endpoints should use TLS
         if ($url !== '' && !\str_starts_with($url, 'https://')) {
-            \trigger_error('OAuth2 authorize URL should use HTTPS: ' . $url, E_USER_WARNING);
+            \trigger_error('OAuth2 authorize URL should use HTTPS (host: ' . Http\LogTarget::host($url, 'none') . ')', E_USER_WARNING);
         }
 
         $this->authorizeUrl = $url;
@@ -162,13 +163,13 @@ class OAuth2
      *
      * @return $this
      */
-    public function setTokenUrl(string $url): self
+    public function setTokenUrl(#[SensitiveParameter] string $url): self
     {
         $url = \trim($url);
 
         // Warn if not HTTPS — OAuth endpoints should use TLS
         if ($url !== '' && !\str_starts_with($url, 'https://')) {
-            \trigger_error('OAuth2 token URL should use HTTPS: ' . $url, E_USER_WARNING);
+            \trigger_error('OAuth2 token URL should use HTTPS (host: ' . Http\LogTarget::host($url, 'none') . ')', E_USER_WARNING);
         }
 
         $this->tokenUrl = $url;
@@ -345,12 +346,11 @@ class OAuth2
      *
      * @throws OAuthException
      */
-    public function httpGet(string $url, string $accessToken): array
+    public function httpGet(#[SensitiveParameter] string $url, string $accessToken): array
     {
         // S2 heart swap (Q3): the door is the hardened HttpClient now — TLS
         // verification, timeouts, HTTPS gate and a loud transport failure
-        // instead of cURL-error-string archaeology. Messages kept verbatim;
-        // callers of this class see identical behavior, only better protected.
+        // instead of cURL-error-string archaeology.
         try {
             $response = (new Http\HttpClient())
                 ->withToken($accessToken)
@@ -392,7 +392,7 @@ class OAuth2
      *
      * @throws OAuthException
      */
-    private function httpPost(string $url, array $params): array
+    private function httpPost(#[SensitiveParameter] string $url, array $params): array
     {
         // S2 heart swap (Q3): the door is the hardened HttpClient. One disclosed
         // BEHAVIOUR fix rides along: token endpoints answering

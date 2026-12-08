@@ -22,6 +22,7 @@ use Razy\Exception\PackageIntegrityException;
 use Razy\Http\HttpClient;
 use Razy\Http\HttpTransportException;
 use Razy\Util\PathUtil;
+use SensitiveParameter;
 
 /**
  * RepositoryManager - Manage module repositories for searching and downloading.
@@ -208,7 +209,7 @@ class RepositoryManager
      * @param string $url Repository base URL
      * @param string $branch Branch name (for GitHub repos)
      */
-    public function addRepository(string $url, string $branch = 'main'): void
+    public function addRepository(#[SensitiveParameter] string $url, string $branch = 'main'): void
     {
         $url = \rtrim($url, '/');
         $this->repositories[$url] = $branch;
@@ -231,7 +232,7 @@ class RepositoryManager
      *
      * @return array|null Index data or null on failure
      */
-    public function fetchIndex(string $repoUrl): ?array
+    public function fetchIndex(#[SensitiveParameter] string $repoUrl): ?array
     {
         // Return cached index if already fetched in this session
         if (isset($this->indexCache[$repoUrl])) {
@@ -246,7 +247,7 @@ class RepositoryManager
 
         $response = $this->httpGet($indexUrl);
         if ($response === null) {
-            $this->notify(self::TYPE_ERROR, ['Failed to fetch index (registry unreachable or index.json not found)', $indexUrl]);
+            $this->notify(self::TYPE_ERROR, ['Failed to fetch index (registry unreachable or index.json not found)', Http\LogTarget::host($indexUrl, 'a repository')]);
             return null;
         }
 
@@ -264,20 +265,20 @@ class RepositoryManager
                 // Signed content we cannot verify is UNVERIFIED content — say so,
                 // never silently drop to "trusted".
                 $this->indexTrust[$repoUrl] = self::TRUST_UNSIGNED;
-                $this->notify(self::TYPE_INFO, ['Index is signed but no pinned public key is available (asset keys/official-repo.pub or ' . PackageSignature::ENV_PUBKEY . ') — treating as UNVERIFIED', $repoUrl]);
+                $this->notify(self::TYPE_INFO, ['Index is signed but no pinned public key is available (asset keys/official-repo.pub or ' . PackageSignature::ENV_PUBKEY . ') — treating as UNVERIFIED', Http\LogTarget::host($repoUrl, 'a repository')]);
             } else {
                 try {
                     $valid = PackageSignature::verify($response, \trim($signature), $pinnedKey);
                 } catch (PackageIntegrityException $e) {
                     $this->indexTrust[$repoUrl] = self::TRUST_INVALID;
-                    $this->notify(self::TYPE_ERROR, ['Index signature check failed: ' . $e->getMessage(), $repoUrl]);
+                    $this->notify(self::TYPE_ERROR, ['Index signature check failed: ' . $e->getMessage(), Http\LogTarget::host($repoUrl, 'a repository')]);
 
                     return null;
                 }
 
                 if ($valid !== true) {
                     $this->indexTrust[$repoUrl] = self::TRUST_INVALID;
-                    $this->notify(self::TYPE_ERROR, ['Index signature INVALID against the pinned publisher key — tampered index? refusing to parse it', $repoUrl]);
+                    $this->notify(self::TYPE_ERROR, ['Index signature INVALID against the pinned publisher key — tampered index? refusing to parse it', Http\LogTarget::host($repoUrl, 'a repository')]);
 
                     return null;
                 }
@@ -287,12 +288,12 @@ class RepositoryManager
             }
         } else {
             $this->indexTrust[$repoUrl] = self::TRUST_UNSIGNED;
-            $this->notify(self::TYPE_INFO, ['UNVERIFIED registry: no index.sig published — integrity is checksum-only', $repoUrl]);
+            $this->notify(self::TYPE_INFO, ['UNVERIFIED registry: no index.sig published — integrity is checksum-only', Http\LogTarget::host($repoUrl, 'a repository')]);
         }
 
         $data = \json_decode($response, true);
         if (\json_last_error() !== JSON_ERROR_NONE) {
-            $this->notify(self::TYPE_ERROR, ['Invalid index JSON', $repoUrl]);
+            $this->notify(self::TYPE_ERROR, ['Invalid index JSON', Http\LogTarget::host($repoUrl, 'a repository')]);
             return null;
         }
 
@@ -305,7 +306,7 @@ class RepositoryManager
      *
      * @return string one of TRUST_SIGNED / TRUST_UNSIGNED / TRUST_INVALID / TRUST_UNKNOWN (not fetched)
      */
-    public function getIndexTrustState(string $repoUrl): string
+    public function getIndexTrustState(#[SensitiveParameter] string $repoUrl): string
     {
         return $this->indexTrust[$repoUrl] ?? self::TRUST_UNKNOWN;
     }
@@ -410,7 +411,7 @@ class RepositoryManager
      *
      * @return array|null Manifest data or null on failure
      */
-    public function getManifest(string $moduleCode, ?string $repoUrl = null): ?array
+    public function getManifest(string $moduleCode, #[SensitiveParameter] ?string $repoUrl = null): ?array
     {
         if ($repoUrl === null) {
             $info = $this->getModuleInfo($moduleCode);
@@ -482,7 +483,7 @@ class RepositoryManager
      *
      * @return string Release asset URL
      */
-    public function buildReleaseAssetUrl(string $repoUrl, string $moduleCode, string $version): string
+    public function buildReleaseAssetUrl(#[SensitiveParameter] string $repoUrl, string $moduleCode, string $version): string
     {
         // Construct a GitHub Releases tag name: vendor-module-vX.Y.Z
         $tagName = \str_replace('/', '-', $moduleCode) . '-v' . $version;
@@ -514,7 +515,7 @@ class RepositoryManager
      *
      * @return string Raw content URL
      */
-    public function buildRawUrl(string $repoUrl, string $branch, string $path = ''): string
+    public function buildRawUrl(#[SensitiveParameter] string $repoUrl, string $branch, string $path = ''): string
     {
         // GitHub: transform web URL to raw.githubusercontent.com for direct file access
         if (\preg_match('#^https?://github\.com/([^/]+)/([^/]+)/?$#i', $repoUrl, $matches)) {
@@ -580,17 +581,15 @@ class RepositoryManager
     /**
      * HTTP GET request.
      *
-     * @param string $url URL to fetch
-     *
      * @return string|null Response body or null on failure
      */
-    private function httpGet(string $url): ?string
+    private function httpGet(#[SensitiveParameter] string $url): ?string
     {
         // Transport policy (gap G5): index/manifest fetches honour the same
         // HTTPS-only rule as artifact downloads (ArchiveSafety::isSecureUrl);
         // insecure sources need the explicit operator opt-in.
         if (!ArchiveSafety::isSecureUrl($url, PackageVerifier::insecureTransportAllowed())) {
-            $this->notify(self::TYPE_ERROR, ['Insecure repository URL rejected (HTTPS required; set RAZY_ALLOW_INSECURE_TRANSPORT=1 to override)', $url]);
+            $this->notify(self::TYPE_ERROR, ['Insecure repository URL rejected (HTTPS required; set RAZY_ALLOW_INSECURE_TRANSPORT=1 to override)', Http\LogTarget::host($url, 'a repository')]);
 
             return null;
         }
@@ -620,7 +619,7 @@ class RepositoryManager
      * @param string $type Notification type
      * @param array $data Notification data
      */
-    private function notify(string $type, array $data = []): void
+    private function notify(string $type, #[SensitiveParameter] array $data = []): void
     {
         if ($this->notifyClosure) {
             ($this->notifyClosure)($type, ...$data);

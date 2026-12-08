@@ -319,7 +319,7 @@ final class HttpClientTransferTest extends TestCase
             $this->client()->send('GET', $this->url('origin', '/landed'), ['sink' => $path]);
             $this->fail('An unopenable sink was accepted.');
         } catch (HttpTransportException $e) {
-            $this->assertSame('Cannot open download sink: ' . $path, $e->getMessage());
+            $this->assertSame('Cannot open download sink for GET 127.0.0.1', $e->getMessage());
             $this->assertSame([], $this->hits('origin'));
         }
     }

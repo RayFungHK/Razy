@@ -16,6 +16,7 @@ namespace Razy;
 
 use Exception;
 use Razy\Exception\OAuthException;
+use SensitiveParameter;
 
 /**
  * Microsoft Office 365 / Azure AD (Entra ID) SSO Authentication Client.
@@ -371,10 +372,9 @@ class Office365SSO extends OAuth2
      *
      * @throws OAuthException
      */
-    public function httpPost(string $url, array $data, string $accessToken): array
+    public function httpPost(#[SensitiveParameter] string $url, array $data, string $accessToken): array
     {
-        // S3 re-expression (Q3): the hardened door answers for Graph too.
-        // Messages and shapes preserved verbatim for the advertised surface.
+        // S3 re-expression (Q3): the hardened door answers for Graph too, same shapes.
         try {
             $response = (new Http\HttpClient())->send('POST', $url, [
                 'headers' => [

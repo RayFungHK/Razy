@@ -80,15 +80,7 @@ return function (string $query = '', ...$options) use (&$parameters) {
 
     // Publisher trust banner (S5/G4): the trust outcome of every fetched index
     // is printed — an unsigned or REFUSED registry is never silent.
-    foreach ($repoManager->getTrustReport() as $trustUrl => $trustState) {
-        if ($trustState === RepositoryManager::TRUST_INVALID) {
-            $this->writeLineLogging('{@c:red}[SIGNATURE INVALID]{@reset} ' . $trustUrl . ' — index.sig failed verification against the pinned publisher key; index REFUSED.', true);
-        } elseif ($trustState === RepositoryManager::TRUST_UNSIGNED) {
-            $this->writeLineLogging('{@c:yellow}[UNVERIFIED]{@reset} ' . $trustUrl . ' — no index.sig (or no pinned key): integrity is checksum-only.', true);
-        } else {
-            $this->writeLineLogging('{@c:green}[SIGNED]{@reset} ' . $trustUrl . ' — index verified against the pinned publisher key.', true);
-        }
-    }
+    RepositoryTrustBanner::write($this, $repoManager);
 
     $this->writeLineLogging('', true);
 

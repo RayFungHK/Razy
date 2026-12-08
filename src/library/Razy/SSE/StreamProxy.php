@@ -13,7 +13,10 @@ namespace Razy\SSE;
 
 use CurlHandle;
 use Razy\Error\ErrorReporter;
+use Razy\Http\LogTarget;
 use Razy\SSE;
+use SensitiveParameter;
+use ValueError;
 
 /**
  * RZ-16: relay an upstream SSE (or other chunked) HTTP stream to the client.
@@ -74,7 +77,7 @@ final class StreamProxy
      *
      * @return string One of the RESULT_* constants
      */
-    public function relay(string $url, array $headers = [], string $method = 'GET', ?string $body = null, ?int $timeout = null): string
+    public function relay(#[SensitiveParameter] string $url, array $headers = [], string $method = 'GET', ?string $body = null, ?int $timeout = null): string
     {
         $this->status = 0;
         $this->upstreamError = false;
@@ -90,7 +93,6 @@ final class StreamProxy
             $ch = $this->handle($url, $this->withLastEventId($headers), $method, $body, $timeout);
             $ok = \curl_exec($ch);
             $errno = \curl_errno($ch);
-            $error = \curl_error($ch);
             // An error status with an empty body never reaches onChunk(): check it here too.
             $code = (int) \curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
             if ($code >= 400) {
@@ -107,8 +109,9 @@ final class StreamProxy
         }
         $upstreamError = $this->flag('upstreamError');
         if ($ok === false || $errno !== 0 || $upstreamError) {
-            $detail = $upstreamError ? 'HTTP ' . $this->status : "cURL error {$errno}: {$error}";
-            ErrorReporter::warn('SSE stream proxy: upstream ' . $this->describe($url) . ' failed: ' . $detail);
+            // curl_strerror(), not curl_error(): libcurl's detailed text can quote the URL.
+            $detail = $upstreamError ? 'HTTP ' . $this->status : "cURL error {$errno}: " . \curl_strerror($errno);
+            ErrorReporter::warn('SSE stream proxy: upstream ' . LogTarget::host($url, '(unknown host)') . ' failed: ' . $detail);
             $this->sse->send(self::ERROR_MESSAGE, 'error');
 
             return self::RESULT_FAILED;
@@ -129,8 +132,13 @@ final class StreamProxy
     /**
      * @param list<string> $headers
      */
-    private function handle(string $url, array $headers, string $method, ?string $body, ?int $timeout): CurlHandle
+    private function handle(#[SensitiveParameter] string $url, array $headers, string $method, ?string $body, ?int $timeout): CurlHandle
     {
+        // curl_init() would throw the same error with the URL in its own stack frame.
+        if (\str_contains($url, "\0")) {
+            throw new ValueError('curl_init(): cURL option must not contain any null bytes');
+        }
+
         $ch = \curl_init($url);
         $method = \strtoupper(\trim($method));
 
@@ -223,17 +231,5 @@ final class StreamProxy
         }
 
         return $headers;
-    }
-
-    /** Scheme, host and path only: never log query-string credentials. */
-    private function describe(string $url): string
-    {
-        $parts = \parse_url($url);
-        if (!\is_array($parts)) {
-            return '(invalid url)';
-        }
-
-        return ($parts['scheme'] ?? '?') . '://' . ($parts['host'] ?? '?')
-            . (isset($parts['port']) ? ':' . $parts['port'] : '') . ($parts['path'] ?? '');
     }
 }
