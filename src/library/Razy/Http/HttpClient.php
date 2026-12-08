@@ -819,7 +819,7 @@ class HttpClient implements ClientInterface
             ($this->beforeCallback)($ch, $method, $url, $options);
         }
 
-        // Last, so nothing above can undo withoutRedirects() or maxResponseBytes()
+        // Last, so no option set above undoes withoutRedirects() or maxResponseBytes()
         $writer = $this->enforceTransferLimits($ch, $sinkHandle);
 
         // Execute

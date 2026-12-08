@@ -79,10 +79,16 @@ final class BoundedBodyWriter
         return $this->body;
     }
 
+    /**
+     * Names the host only: userinfo, path and query can carry a credential, and
+     * exception messages end up in logs.
+     */
     public function tooLarge(string $method, string $url, int $curlErrno): HttpResponseTooLargeException
     {
+        $host = \parse_url($url, PHP_URL_HOST);
+
         return new HttpResponseTooLargeException(
-            \sprintf('Response body for %s %s exceeds the limit of %d bytes', \strtoupper($method), $url, $this->limit),
+            \sprintf('Response body for %s %s exceeds the limit of %d bytes', \strtoupper($method), \is_string($host) ? $host : 'the request', $this->limit),
             $this->limit,
             $curlErrno,
         );

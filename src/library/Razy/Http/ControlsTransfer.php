@@ -63,8 +63,9 @@ trait ControlsTransfer
      * HttpResponseTooLargeException. A body of exactly $bytes passes.
      *
      * The count is of the bytes delivered to the client, after any content
-     * decoding. Response headers are not counted, nor are bodies of redirects
-     * that are followed. With a sink, at most $bytes reach it.
+     * decoding. Response headers are not counted (unless CURLOPT_HEADER puts them
+     * in the body), nor are bodies cURL discards: a followed redirect, an answered
+     * authentication challenge. With a sink, at most $bytes reach it.
      *
      * While a limit is set it owns the write path: a CURLOPT_FILE or
      * CURLOPT_WRITEFUNCTION set by the caller is replaced.
@@ -119,7 +120,8 @@ trait ControlsTransfer
 
     /**
      * Must run after the custom cURL options and the beforeSending() callback,
-     * so that neither can undo a restriction the caller asked for.
+     * so that an option set there does not undo a restriction the caller asked for.
+     * A cURL callback that calls curl_setopt() during the transfer still can.
      *
      * @param resource|null $sink
      */

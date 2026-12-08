@@ -236,6 +236,18 @@ final class HttpClientTransferTest extends TestCase
         $this->assertSame('landed', $client->get($this->url('origin', '/landed'))->body());
     }
 
+    public function testTheOversizeMessageCarriesNoCredentialFromTheUrl(): void
+    {
+        $url = \str_replace('http://', 'http://user:pa55@', $this->url('origin', '/sized/hook-t0k3n?size=11'));
+
+        try {
+            $this->client()->withQuery(['api_key' => 's3cret'])->maxResponseBytes(1)->get($url);
+            $this->fail('The oversize body was accepted.');
+        } catch (HttpResponseTooLargeException $e) {
+            $this->assertSame('Response body for GET 127.0.0.1 exceeds the limit of 1 bytes', $e->getMessage());
+        }
+    }
+
     public function testTheTransferIsAbortedNotJustRejectedAfterwards(): void
     {
         $started = \microtime(true);

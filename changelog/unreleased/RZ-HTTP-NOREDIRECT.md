@@ -22,9 +22,12 @@ if (!$response->successful()) {
 ```
 
 ## Rules
-- Both modes are applied after `withCurlOption()` and `beforeSending()`, so neither undoes them.
+- Both modes are applied after `withCurlOption()` and `beforeSending()`, so an option set there does not undo
+  them. A caller's own cURL callback (header, progress) that calls `curl_setopt()` during the transfer still can.
+- The exception message names the method, the host and the limit, not the path, query or userinfo.
 - The limit counts the body bytes delivered to the client, after content decoding. It does not count response
-  headers, or the bodies of redirects that are followed (pair it with `withoutRedirects()`).
+  headers (unless `CURLOPT_HEADER` puts them in the body), or bodies cURL discards: a followed redirect (pair it
+  with `withoutRedirects()`) or an answered authentication challenge.
 - With a `sink`, at most the limit reaches it; a partial file is left for the caller to discard.
 - While a limit is set, a caller's `CURLOPT_FILE` / `CURLOPT_WRITEFUNCTION` is replaced.
 - An oversize response is not retried, and `afterResponse()` does not run for it.
