@@ -178,8 +178,8 @@ final class PackageVerifier
             return true;
         }
 
-        // env() is a bootstrap helper; tests may run without it loaded.
-        return \function_exists('env') && (bool) \env('RAZY_ALLOW_INSECURE_TRANSPORT', false);
+        // Env::get() is what Razy\env() wraps; it also works without the bootstrap.
+        return (bool) Env::get('RAZY_ALLOW_INSECURE_TRANSPORT', false);
     }
 
     /**

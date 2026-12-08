@@ -137,8 +137,6 @@ class BridgeSignatureTest extends TestCase
         $this->assertTrue(BridgeSignature::isEnabled());
 
         unset($_ENV['RAZY_BRIDGE_SECRET']);
-        // Note: framework env() takes precedence when loaded; in phpunit it is absent,
-        // so the superglobal fallback path is what we just exercised.
         $this->assertSame('', BridgeSignature::secretFromEnv());
         $this->assertFalse(BridgeSignature::isEnabled());
     }

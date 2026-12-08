@@ -17,6 +17,7 @@ namespace Razy\Http;
 use Closure;
 use CurlHandle;
 use Razy\ArchiveSafety;
+use Razy\Env;
 use SensitiveParameter;
 use ValueError;
 
@@ -872,9 +873,8 @@ class HttpClient implements ClientInterface
      */
     protected function assertSecureTransport(#[SensitiveParameter] string $url): void
     {
-        // env() is a bootstrap helper; tests may run without it loaded.
-        $allow = $this->allowInsecureTransport
-            || (\function_exists('env') && (bool) \env('RAZY_ALLOW_INSECURE_TRANSPORT', false));
+        // Env::get() is what Razy\env() wraps; it also works without the bootstrap.
+        $allow = $this->allowInsecureTransport || (bool) Env::get('RAZY_ALLOW_INSECURE_TRANSPORT', false);
 
         if (!ArchiveSafety::isSecureUrl($url, $allow)) {
             throw new HttpTransportException(
