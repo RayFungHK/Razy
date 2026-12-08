@@ -21,6 +21,7 @@ use Closure;
 use Exception;
 use Razy\Http\HttpClient;
 use Razy\Http\HttpTransportException;
+use SensitiveParameter;
 use ZipArchive;
 
 /**
@@ -111,10 +112,12 @@ class RepoInstaller
      * @throws Exception
      */
     public function __construct(
+        #[SensitiveParameter]
         string $repository,
         string $targetPath,
         ?callable $notify = null,
         ?string $version = null,
+        #[SensitiveParameter]
         ?string $authToken = null,
     ) {
         $this->parseRepository($repository);
@@ -379,7 +382,7 @@ class RepoInstaller
      *
      * @throws Exception
      */
-    private function parseRepository(string $repository): void
+    private function parseRepository(#[SensitiveParameter] string $repository): void
     {
         $repository = \trim($repository);
 
@@ -449,7 +452,7 @@ class RepoInstaller
      *
      * @return string|null Raw JSON body or null
      */
-    private function githubJson(string $apiUrl): ?string
+    private function githubJson(#[SensitiveParameter] string $apiUrl): ?string
     {
         try {
             $response = $this->httpClient('application/vnd.github.v3+json', false)->get($apiUrl);
@@ -463,7 +466,7 @@ class RepoInstaller
     /**
      * HEAD existence probe (S1 migration): 2xx/3xx means "exists".
      */
-    private function headExists(string $url, bool $bearer): bool
+    private function headExists(#[SensitiveParameter] string $url, bool $bearer): bool
     {
         try {
             $response = $this->httpClient(null, $bearer)->head($url);
@@ -544,14 +547,8 @@ class RepoInstaller
         return $branchUrl;
     }
 
-    /**
-     * Check if URL exists.
-     *
-     * @param string $url URL to check
-     *
-     * @return bool True if URL exists
-     */
-    private function urlExists(string $url): bool
+    /** Check if URL exists. */
+    private function urlExists(#[SensitiveParameter] string $url): bool
     {
         return $this->headExists($url, false);
     }
@@ -563,7 +560,7 @@ class RepoInstaller
      *
      * @return bool True on success, false on failure
      */
-    private function downloadArchive(string $url): bool
+    private function downloadArchive(#[SensitiveParameter] string $url): bool
     {
         $this->notify(self::TYPE_DOWNLOAD_START, [$url]);
 
@@ -800,7 +797,7 @@ class RepoInstaller
      * @param string $type Notification type
      * @param array $data Notification data
      */
-    private function notify(string $type, array $data = []): void
+    private function notify(string $type, #[SensitiveParameter] array $data = []): void
     {
         if ($this->notifyClosure) {
             ($this->notifyClosure)($type, ...$data);

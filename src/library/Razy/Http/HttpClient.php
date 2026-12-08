@@ -18,6 +18,7 @@ use Closure;
 use CurlHandle;
 use Razy\ArchiveSafety;
 use SensitiveParameter;
+use ValueError;
 
 /**
  * Fluent HTTP client wrapper around PHP's cURL extension.
@@ -679,7 +680,7 @@ class HttpClient implements ClientInterface
      * @param string $url URL or path
      * @param array<string,mixed> $query Per-request query params
      */
-    protected function buildUrl(string $url, array $query = []): string
+    protected function buildUrl(#[SensitiveParameter] string $url, #[SensitiveParameter] array $query = []): string
     {
         // If URL is relative (no scheme), prepend base URL
         if (!\preg_match('#^https?://#i', $url)) {
@@ -709,6 +710,11 @@ class HttpClient implements ClientInterface
         // URL is rejected unless this client (or RAZY_ALLOW_INSECURE_TRANSPORT=1)
         // opted in. No DNS/connection is ever attempted for a rejected URL.
         $this->assertSecureTransport($url);
+
+        // curl_setopt() would throw the same error with the URL in its own stack frame.
+        if (\str_contains($url, "\0")) {
+            throw new ValueError('curl_setopt(): cURL option must not contain any null bytes');
+        }
 
         $ch = \curl_init();
 

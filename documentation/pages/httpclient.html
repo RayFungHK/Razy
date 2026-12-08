@@ -139,7 +139,7 @@
 <p>The limit counts body bytes after content decoding. It does not count response headers, or the bodies of redirects that are followed. With a <code>sink</code>, one attempt writes at most the limit, and the partial file is yours to discard. With <code>retry()</code> and a stream resource as the sink, each attempt writes after the one before, so the stream can end up holding more than the limit.</p>
 
 <h3 id="error-messages">Error Messages</h3>
-<p>An <code>HttpTransportException</code> names the host only, never the userinfo, path or query, which can carry a credential. Its code is the cURL error number; the text is the generic one for that number.</p>
+<p>An <code>HttpTransportException</code> names the host only, never the userinfo, path or query, which can carry a credential. Where libcurl failed, its code is the cURL error number and the text is the generic one for that number; a refused plain-HTTP URL or a sink that cannot be opened has code 0. A URL with a literal <code>@</code> after the host part is named <code>the request</code>.</p>
 
 <hr>
 

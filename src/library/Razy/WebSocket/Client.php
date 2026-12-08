@@ -98,7 +98,11 @@ class Client
         );
 
         if (!$stream) {
-            throw new RuntimeException("Failed to connect to {$address}: [{$errno}] {$errstr}");
+            // A host that is not safe to name is also in $errstr (a resolver failure quotes it).
+            $named = LogTarget::host($url);
+            throw new RuntimeException($named === $host
+                ? "Failed to connect to {$address}: [{$errno}] {$errstr}"
+                : "Failed to connect for {$named}: [{$errno}]");
         }
 
         \stream_set_blocking($stream, true);
@@ -127,7 +131,7 @@ class Client
     {
         $parsed = \parse_url($url);
         if ($parsed === false || !isset($parsed['host'])) {
-            throw new RuntimeException('Invalid WebSocket URL for ' . LogTarget::host($url));
+            throw new RuntimeException('Invalid WebSocket URL for the request');
         }
 
         $scheme = \strtolower($parsed['scheme'] ?? 'ws');

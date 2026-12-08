@@ -24,6 +24,7 @@ use Razy\Contract\PackageTransportInterface;
 use Razy\Http\HttpClient;
 use Razy\Http\HttpTransportException;
 use Razy\Util\PathUtil;
+use SensitiveParameter;
 
 /**
  * HTTP/HTTPS package transport.
@@ -82,7 +83,7 @@ class HttpTransport implements PackageTransportInterface
     /**
      * {@inheritDoc}
      */
-    public function download(string $url, string $destinationPath, ?Closure $progressCallback = null): bool
+    public function download(#[SensitiveParameter] string $url, string $destinationPath, ?Closure $progressCallback = null): bool
     {
         // S1 migration: same streaming sink + byte-progress contract as the
         // hand-rolled cURL it replaces (fopen-before-transfer included: the

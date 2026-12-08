@@ -22,8 +22,9 @@ use SensitiveParameter;
  * The one way a URL is named in an error, a warning or a log line: by its host.
  * Userinfo, path, query and fragment can each carry a credential.
  *
- * A host is read the way parse_url() reads the URL, so userinfo with an
- * unencoded "/", "?" or "#" is not userinfo to it.
+ * No host is named when an "@" follows the authority: with an unencoded "/",
+ * "?" or "#" in the userinfo, parse_url() takes a part of the credential for
+ * the host. A plain "@" in a path or query costs the host name, never a secret.
  *
  * @internal
  */
@@ -34,6 +35,10 @@ final class LogTarget
      */
     public static function host(#[SensitiveParameter] string $url, string $fallback = 'the request'): string
     {
+        if (\preg_match('~^(?:[A-Za-z][A-Za-z0-9+.\-]*:)?//[^/?#]*+(?:[/?#][^@]*+)?$~D', $url) !== 1) {
+            return $fallback;
+        }
+
         $host = \parse_url($url, PHP_URL_HOST);
 
         // A name, an IPv4 address or a bracketed IPv6 address. Anything else (a

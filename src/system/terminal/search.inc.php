@@ -22,7 +22,6 @@
 
 namespace Razy;
 
-
 return function (string $query = '', ...$options) use (&$parameters) {
     $this->writeLineLogging('{@s:bu}Module Search', true);
     $this->writeLineLogging('Search modules from configured repositories', true);

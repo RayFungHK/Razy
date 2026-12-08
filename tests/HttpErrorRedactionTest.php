@@ -91,6 +91,12 @@ final class HttpErrorRedactionTest extends TestCase
         yield 'unparsable' => ['https://u:p@example.com:99999999/a', 'the request'];
         yield 'encoded at sign' => ['https://u%3Ap%40example.com/a', 'the request'];
         yield 'backslash' => ['https://secret\example.com/a', 'the request'];
+        yield 'slash in the user' => ['https://CANARY/x@example.com/a', 'the request'];
+        yield 'question mark in the user' => ['https://CANARY?x@example.com/a', 'the request'];
+        yield 'hash in the password' => ['https://u:p@CANARY#x@example.com/a', 'the request'];
+        yield 'digits, then a slash, in the password' => ['https://CANARY:123/x@example.com/a', 'the request'];
+        yield 'no scheme, port-like password' => ['CANARY:123/x@example.com/a', 'the request'];
+        yield 'encoded at sign in the query' => ['https://example.com/a?mail=b%40c', 'example.com'];
         yield 'empty' => ['', 'the request'];
     }
 
@@ -302,6 +308,52 @@ final class HttpErrorRedactionTest extends TestCase
         } catch (RuntimeException $e) {
             $this->assertSame('Invalid WebSocket URL for the request', $e->getMessage());
             $this->assertNoCanary($e);
+        }
+    }
+
+    public function testWebSocketConnectFailureDoesNotNameAnUnsafeHost(): void
+    {
+        foreach (['ws://CANARYUSER%3ACANARYPASS%40127.0.0.1/', 'ws://CANARYUSER/x@127.0.0.1/'] as $url) {
+            try {
+                WebSocketClient::connect($url, [], 1);
+                $this->fail('Connected to a malformed host.');
+            } catch (RuntimeException $e) {
+                $this->assertStringStartsWith('Failed to connect for the request: ', $e->getMessage());
+                $this->assertNoCanary($e);
+            }
+        }
+    }
+
+    public function testErrorsOutsideTheTransportKeepTheUrlOutOfTheirFrames(): void
+    {
+        $url = 'https://' . \sprintf(self::TAIL, 443);
+        $proxy = new StreamProxy(new SSE(writer: static function (string $frame): void {
+        }));
+        $calls = [
+            'query of the wrong type' => static fn () => HttpClient::create()->send('GET', $url, ['query' => 'a=b']),
+            'NUL byte' => static fn () => HttpClient::create()->get($url . "\0"),
+            'NUL byte, stream proxy' => static fn () => $proxy->relay($url . "\0"),
+            'NUL byte, repository' => static fn () => (new RepositoryManager([]))->fetchIndex($url . "\0"),
+            'repository format' => static fn () => new RepoInstaller('CANARYUSER:CANARYPASS@host/a/b?t=CANARYQUERY', '/unused'),
+            'a notifier that throws' => static fn () => (new RepositoryManager([], static function (string $type): void {
+                throw new RuntimeException($type);
+            }))->fetchIndex($url),
+        ];
+
+        foreach ($calls as $name => $call) {
+            $caught = null;
+            try {
+                $call();
+            } catch (Throwable $e) {
+                $caught = $e;
+            }
+            $this->assertNotNull($caught, $name);
+            $this->assertNoCanary($caught);
+            foreach ($caught->getTrace() as $frame) {
+                if (\str_starts_with($frame['function'], 'curl_')) {
+                    $this->assertTextHasNoCanary(\print_r($frame['args'] ?? [], true));
+                }
+            }
         }
     }
 

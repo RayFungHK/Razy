@@ -14,7 +14,7 @@ Exception classes and codes are unchanged. Do not match on the old text.
 | `HttpClient` sink | `Cannot open download sink: <sink>` | `Cannot open download sink for GET <host>` |
 | `SSE\StreamProxy` warning | `upstream <scheme://host:port/path> failed: cURL error N: <curl_error()>` | `upstream <host> failed: cURL error N: <curl_strerror()>` |
 | `PackageVerifier::assertSecureUrl()` | `… rejected (HTTPS required): <url> — …` | `… rejected (HTTPS required) for <host> — …` |
-| `WebSocket\Client` URL without a host | `Invalid WebSocket URL: <url>` | `Invalid WebSocket URL for <host or "the request">` |
+| `WebSocket\Client` URL without a host | `Invalid WebSocket URL: <url>` | `Invalid WebSocket URL for the request` |
 | `OAuth2::setAuthorizeUrl()` / `setTokenUrl()` warning | `… should use HTTPS: <url>` | `… should use HTTPS (host: <host>)` |
 | `RepositoryManager` / `RepoInstaller` error and warning notifications | the URL as the second value | the host |
 | CLI publisher trust lines (`search`, `install`, `pkg`, `sync`) | the repository URL | the host |
@@ -30,8 +30,8 @@ Exception classes and codes are unchanged. Do not match on the old text.
   Two repositories on one host now look alike in these lines.
 
 ## Limits
-- The host is what `parse_url()` reads. Userinfo with an unencoded `/`, `?` or `#` is not userinfo to it,
-  so a part of such a malformed credential can be taken for the host. Percent-encode credentials.
+- A URL with a literal `@` after its authority reads `the request`: `parse_url()` would take a part of a
+  credential with an unencoded `/`, `?` or `#` for the host. A path such as `/@scope/name` loses its host name too.
 - Not errors, and unchanged: `RepositoryManager`'s `Fetching index` and `Index signature verified` notifications
   (its two UNVERIFIED warnings, also sent as `TYPE_INFO`, name the host), `RepoInstaller` `TYPE_INFO` /
   `TYPE_DOWNLOAD_START`, `PackageManager` `TYPE_DOWNLOAD`, and the CLI progress lines that print a repository

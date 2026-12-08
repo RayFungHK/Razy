@@ -16,6 +16,7 @@ use Razy\Error\ErrorReporter;
 use Razy\Http\LogTarget;
 use Razy\SSE;
 use SensitiveParameter;
+use ValueError;
 
 /**
  * RZ-16: relay an upstream SSE (or other chunked) HTTP stream to the client.
@@ -133,6 +134,11 @@ final class StreamProxy
      */
     private function handle(#[SensitiveParameter] string $url, array $headers, string $method, ?string $body, ?int $timeout): CurlHandle
     {
+        // curl_init() would throw the same error with the URL in its own stack frame.
+        if (\str_contains($url, "\0")) {
+            throw new ValueError('curl_init(): cURL option must not contain any null bytes');
+        }
+
         $ch = \curl_init($url);
         $method = \strtoupper(\trim($method));
 

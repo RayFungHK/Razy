@@ -754,10 +754,11 @@ return function (string $repository = '', string $targetPath = '', ...$options) 
         // Validate that the repository exists and is accessible
         $this->writeLineLogging('[{@c:yellow}VALIDATE{@reset}] Checking repository...', true);
         if (!$installer->validate()) {
+            $namedRepository = \str_contains($repository, '://') ? LogTarget::host($repository, 'the given URL') : $repository;
             $this->writeLineLogging('{@c:red}[ERROR] Repository not found or not accessible.{@reset}', true);
             $this->writeLineLogging('', true);
             $this->writeLineLogging('Make sure:', true);
-            $this->writeLineLogging('  1. Repository exists: {@c:cyan}' . $repository . '{@reset}', true);
+            $this->writeLineLogging('  1. Repository exists: {@c:cyan}' . $namedRepository . '{@reset}', true);
             $this->writeLineLogging('  2. Repository is public (or provide --token for private repos)', true);
             $this->writeLineLogging('  3. You have internet connection', true);
             exit(1);
