@@ -271,6 +271,10 @@ APIs (anything beyond *read profile*); multi-issuer mix-up machinery beyond a si
 `iss`; async/HTTP2 client; PSR-7/17/18 vendoring; OAuth 1.0a before a real provider needs it;
 a framework users-table (Q1 — app/module territory).
 
+> **Amended (RZ-ID-TOKEN):** JWK fetch / cache / RS256 verify left this list: a consumer that signs
+> people in from an id_token must verify its signature. It is `Security\OAuth\IdTokenVerifier` over
+> ext-openssl, no package (RZ-015). Discovery stays unbuilt.
+
 ## 9. Open questions for the maintainer
 
 > **SIGN-OFF 2026-09-17:** the maintainer chose **every question per recommendation**

@@ -101,9 +101,23 @@ $agent->listen('social.user_resolved', function (array $payload) {
   所以 state 自保＋Cache 單次贖回。verifier 從不進瀏覽器。
 - **302 不是 301**：授權跳轉被快取會造成跨帳號事故。
 - **id_token 誠實標籤**（G11）：`OAuth2::verifyIdTokenClaims` 驗結構
-  （aud 精確、絕對 exp、iss 正規式、可選 nonce/hd），**永不驗簽章**
-  （JWK 拉取/輪換/驗證整組在 Do-NOT-build 清單）。文件與錯誤訊息只能講
-  "claims checked"，說 "signature verified" 是瀆職。
+  （aud 精確、絕對 exp、iss 正規式、可選 nonce/hd），**永不驗簽章**。
+  它的文件與錯誤訊息只能講 "claims checked"，說 "signature verified" 是瀆職。
+- **要驗簽章用 `IdTokenVerifier`**（只收 RS256，JWKS 由你注入的 fetcher 取、
+  按 TTL 快取；nonce 必填；拒絕一律是帶 `IdTokenRefusal` 原因的 `IdTokenException`）：
+
+  ```php
+  use Razy\Security\OAuth\{IdTokenExpectation, IdTokenVerifier, JwksCache};
+
+  // $fetch(): string 回傳 JWKS 本文，任何失敗就丟例外。URL 由設定組成，不從 token 讀；
+  // TLS 驗證、不跟隨 redirect、timeout、大小上限都由它負責。
+  $keys = new JwksCache($fetch, $cache, 'jwks.acme', ttlSeconds: 3600, cooldownSeconds: 300);
+  $claims = (new IdTokenVerifier($keys, skewSeconds: 30))
+      ->verify($idToken, IdTokenExpectation::withNonce($issuer, $clientId, $nonce));
+  ```
+
+  只存 nonce 的 SHA-256 就用 `withNonceHash()`。`aud` 必須是單一字串（list 一律拒絕）。
+  誰能寫那個 cache，誰就能決定哪個簽章會過。它只證明 token，不決定這個人能不能登入。
 - **身份聲明**：Google 用 `sub`（`legacy_sub` 仍認得）、Entra 用 Graph object id；
   email 一律只是聯絡資料。
 - **secrets**：只住 env。config 裡出現憑證值就是 Q5 違規。

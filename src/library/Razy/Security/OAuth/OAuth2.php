@@ -47,9 +47,9 @@ final class OAuth2
      *
      * HONEST LABEL, law of this method: it VERIFIES STRUCTURE (audience
      * exact-match, absolute expiry, issuer regex, optional nonce/hd binds)
-     * and it does NOT verify the signature — full JWK fetch/rotate/verify is
-     * explicitly on the dossier's Do-NOT-build list. Callers may present
-     * results as "claims checked"; they must NEVER say "signature verified".
+     * and it does NOT verify the signature. Callers may present results as
+     * "claims checked"; they must NEVER say "signature verified". For a
+     * verified id_token use `IdTokenVerifier` (RS256 against a JWKS).
      *
      * @return array<string,mixed> the claims
      */

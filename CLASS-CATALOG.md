@@ -428,6 +428,10 @@
 | `Razy\Security\OAuth\Provider\GithubProvider` | class (ProviderInterface) | GitHub：UA 必備、`/user/emails` verified+primary 回退（email＝聯絡資料） | 新增 · S3 |
 | `Razy\Security\OAuth\Provider\GoogleProvider` | class (ProviderInterface) | Google：`access_type=offline`、可選 `hd`/`prompt=consent`；**身份是 `sub` 不是 email**（`legacy_sub` 仍認得） | 新增 · S3 |
 | `Razy\Security\OAuth\Provider\MicrosoftProvider` | class (ProviderInterface) | Entra ID：tenant 化端點、Graph 欄位選取、身份用 Graph object id（UPN 只是聯絡）、登出 URL | 新增 · S3 |
-| `OAuth2::verifyIdTokenClaims()` | static | id_token 結構驗證（aud 精確、絕對 exp、iss 正規式、nonce/hd 綁定）——**永不驗簽章**（JWK 機制在 Do-NOT-build 清單；只能說「claims checked」，永不能說「signature verified」） | 新增 · S3 |
+| `OAuth2::verifyIdTokenClaims()` | static | id_token 結構驗證（aud 精確、絕對 exp、iss 正規式、nonce/hd 綁定）——**永不驗簽章**（只能說「claims checked」，永不能說「signature verified」；要驗簽章用 `IdTokenVerifier`） | 新增 · S3 |
+| `Razy\Security\OAuth\IdTokenVerifier` | class | id_token 簽章＋claims 驗證：只收 RS256、iss/aud/nonce/exp/nbf/iat、呼叫端指定的精確 claims、有上限的時鐘偏差 | 新增 · RZ-ID-TOKEN |
+| `Razy\Security\OAuth\JwksCache` | class | JWKS：注入 fetcher、TTL 快取（`CacheInterface`）、未知 `kid` 在冷卻後重取一次、失敗即拒 | 新增 · RZ-ID-TOKEN |
+| `Razy\Security\OAuth\IdTokenExpectation` | class (value) | 單次登入的期望值（issuer、audience、nonce 或其 SHA-256、精確 claims、最大年齡） | 新增 · RZ-ID-TOKEN |
+| `Razy\Security\OAuth\IdTokenException` / `IdTokenRefusal` | class / enum | 單一拒絕例外（繼承 `OAuthException`）＋封閉的原因清單 | 新增 · RZ-ID-TOKEN |
 
 至此全庫手寫 cURL 只存在於 `HttpClient`（大門）與 `SSE`（長連線，明確排除）。
