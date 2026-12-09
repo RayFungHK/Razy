@@ -7,6 +7,7 @@ namespace Razy\Tests;
 use Closure;
 use PDO;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Razy\Database\Driver;
 use Razy\Database\Driver\MySQL;
@@ -38,6 +39,22 @@ class DatabaseDriverTest extends TestCase
         $this->mysql = new MySQL();
         $this->sqlite = new SQLite();
         $this->pgsql = new PostgreSQL();
+    }
+
+    /**
+     * @return array<string, array{bool, array<string, mixed>, bool}>
+     */
+    public static function persistentOptionProvider(): array
+    {
+        return [
+            'default' => [false, [], false],
+            'true opts in' => [false, ['persistent' => true], true],
+            'false' => [false, ['persistent' => false], false],
+            'the string false' => [false, ['persistent' => 'false'], false],
+            'an integer' => [false, ['persistent' => 1], false],
+            "a driver's own true stays" => [true, [], true],
+            "false wins over a driver's own true" => [true, ['persistent' => false], false],
+        ];
     }
 
     // ── getType ──────────────────────────────────────────────
@@ -135,6 +152,54 @@ class DatabaseDriverTest extends TestCase
         $this->assertSame(PDO::ERRMODE_EXCEPTION, $opts[PDO::ATTR_ERRMODE]);
         $this->assertFalse($opts[PDO::ATTR_PERSISTENT]);
         $this->assertSame(5, $opts[PDO::ATTR_TIMEOUT]);
+    }
+
+    /**
+     * RZ-DB-SESSION: the options connect() passes to PDO, for both drivers and without a server.
+     *
+     * @param array<string, mixed> $config
+     */
+    #[DataProvider('persistentOptionProvider')]
+    public function testPersistentConfigDecidesTheOption(bool $own, array $config, bool $expected): void
+    {
+        $pgsql = new class($own) extends PostgreSQL {
+            public function __construct(private readonly bool $own)
+            {
+            }
+
+            public function getConnectionOptions(): array
+            {
+                return ($this->own ? [PDO::ATTR_PERSISTENT => true] : []) + parent::getConnectionOptions();
+            }
+        };
+        $mysql = new class($own) extends MySQL {
+            public function __construct(private readonly bool $own)
+            {
+            }
+
+            public function getConnectionOptions(): array
+            {
+                // The parent's array names a constant that only exists with ext-pdo_mysql.
+                return [PDO::ATTR_PERSISTENT => $this->own];
+            }
+        };
+
+        foreach ([$pgsql, $mysql] as $driver) {
+            $options = (new ReflectionMethod($driver, 'resolveConnectionOptions'))->invoke($driver, $config);
+            $this->assertSame($expected, $options[PDO::ATTR_PERSISTENT], $driver->getType());
+        }
+    }
+
+    /**
+     * CI has no MySQL server, and without ext-pdo_mysql neither method can run:
+     * the wiring of the MySQL driver is pinned at source, like its reconnect().
+     */
+    public function testMySQLConnectsWithTheResolvedOptions(): void
+    {
+        $source = (string) \file_get_contents(\dirname(__DIR__) . '/src/library/Razy/Database/Driver/MySQL.php');
+
+        $this->assertMatchesRegularExpression('/public function connect\(.*?new PDO\([^;]*\$this->resolveConnectionOptions\(\$config\)\);/s', $source);
+        $this->assertMatchesRegularExpression('/public function getConnectionOptions\(\): array\s*\{\s*return \[\s*PDO::ATTR_PERSISTENT => false,/', $source);
     }
 
     // ── quoteIdentifier ──────────────────────────────────────

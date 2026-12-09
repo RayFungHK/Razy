@@ -11,6 +11,7 @@
 
 namespace Razy\Database;
 
+use Razy\Database\Statement\RefersToStatement;
 use Razy\Exception\QueryException;
 use Razy\SimpleSyntax;
 use Throwable;
@@ -29,6 +30,8 @@ use Throwable;
  */
 class TableJoinSyntax
 {
+    use RefersToStatement;
+
     /**
      * @var array<string, string> Maps join operator symbols to SQL JOIN keywords.
      *                            '<<' => LEFT OUTER JOIN, '>>' => RIGHT OUTER JOIN,
@@ -57,15 +60,6 @@ class TableJoinSyntax
     private string $syntax = '';
 
     /**
-     * TableJoinSyntax constructor.
-     *
-     * @param Statement $statement
-     */
-    public function __construct(private readonly Statement $statement)
-    {
-    }
-
-    /**
      * Get or create the TableJoinSyntax instance by the name, it will replace the table name as a sub query in the
      * Table Join Syntax.
      *
@@ -76,7 +70,7 @@ class TableJoinSyntax
     public function getAlias(string $tableName): Statement
     {
         if (!isset($this->tableAlias[$tableName])) {
-            $this->tableAlias[$tableName] = new Statement($this->statement->getDatabase());
+            $this->tableAlias[$tableName] = new Statement($this->statement()->getDatabase());
         }
 
         return $this->tableAlias[$tableName];
@@ -94,90 +88,12 @@ class TableJoinSyntax
     public function getSyntax(): string
     {
         // Get driver-specific quote function for identifier escaping
-        $driver = $this->statement->getDatabase()->getDriver();
+        $driver = $this->statement()->getDatabase()->getDriver();
         $quote = $driver
             ? fn ($name) => $driver->quoteIdentifier($name)
             : fn ($name) => '`' . $name . '`';
 
-        $parser = function (array &$extracted, string &$source = '') use (&$parser, $quote) {
-            $parsed = [];
-            $join = '';
-            while (null !== ($clip = \array_shift($extracted))) {
-                if (\is_array($clip)) {
-                    // Handle parenthesized sub-expression (sub-query or nested join)
-                    $alias = '';
-                    $syntax = '(' . $parser($clip, $alias) . ')';
-                    $condition = \array_shift($extracted);
-                    if (!$condition) {
-                        throw new QueryException('Invalid Table Join Syntax.');
-                    }
-                    $condition = $this->parseCondition($condition, $source, $alias);
-                    $parsed[] = $syntax . (($condition) ? ' ' . $condition : '');
-                } else {
-                    // Match table reference: optional alias.tableName or alias.`backtick-quoted`
-                    if (\preg_match('/^(?:([a-z]\w*)\.)?(?:([a-z]\w*)|`((?:(?:\\\.(*SKIP)(*FAIL)|.)+|\\\[\\\`])+)`)(\[[?:]?.+])?$/', $clip, $matches)) {
-                        $table = (isset($matches[3]) && $matches[3]) ? $matches[3] : $matches[2];
-                        $alias = ($matches[1]) ?: $table;
-
-                        // Check if this alias maps to a sub-query Statement
-                        if (isset($this->tableAlias[$alias])) {
-                            $statement = $this->tableAlias[$alias];
-
-                            $builder = $statement->getBuilder();
-                            $builder?->build($table);
-
-                            $tableName = '(' . $statement->getSyntax() . ')';
-                            // Sub-query aliases are mandatory so the table can be referenced
-                            if (!$matches[1]) {
-                                throw new QueryException('Inner SELECT syntax must given an alias.');
-                            }
-                            $alias = $quote($matches[1]);
-                        } else {
-                            $tableName = $quote($this->statement->getPrefix() . $table);
-                            $alias = ($matches[1]) ? $quote($matches[1]) : $tableName;
-                        }
-                        $parsed[] = $tableName . ($matches[1] ? ' AS ' . $quote($matches[1]) : '');
-
-                        $condition = $matches[4] ?? '';
-
-                        if (!$source) {
-                            // First table in the join: cannot have a join condition
-                            if ($condition) {
-                                throw new QueryException('Invalid Table Join Syntax.');
-                            }
-                            $source = $alias;
-                        } else {
-                            // Subsequent tables: validate join conditions
-                            // CROSS JOIN (+) must not have condition; other joins require one
-                            if (('+' == $join && $condition) || ('+' !== $join && !$condition)) {
-                                throw new QueryException('Invalid Table Join Syntax.');
-                            }
-                            if ($condition) {
-                                $parsed[] = $this->parseCondition($condition, $source, $alias);
-                            }
-                        }
-                    } else {
-                        throw new QueryException('Invalid Table Join Syntax.');
-                    }
-                }
-
-                // Consume the next join operator symbol and map to SQL keyword
-                $join = \array_shift($extracted);
-                if ($join && \preg_match('/[\-><+]/', $join)) {
-                    $parsed[] = self::JOIN_TYPE[$join];
-                } else {
-                    if (\count($extracted)) {
-                        throw new QueryException('Invalid Table Join Syntax.');
-                    }
-                }
-            }
-
-            return \implode(' ', $parsed);
-        };
-
-        $extracted = $this->extracted;
-
-        return $parser($extracted);
+        return $this->buildJoin($this->extracted, $quote);
     }
 
     /**
@@ -240,6 +156,103 @@ class TableJoinSyntax
     }
 
     /**
+     * Build the joins of one group of tokens.
+     *
+     * @param callable(string): string $quote The driver's identifier quoter
+     * @param string $source Receives the alias of the group's first table
+     */
+    private function buildJoin(array $extracted, callable $quote, string &$source = ''): string
+    {
+        $parsed = [];
+        $join = '';
+        while (null !== ($clip = \array_shift($extracted))) {
+            if (\is_array($clip)) {
+                // Handle parenthesized sub-expression (sub-query or nested join)
+                $alias = '';
+                $syntax = '(' . $this->buildJoin($clip, $quote, $alias) . ')';
+                $condition = \array_shift($extracted);
+                if (!$condition) {
+                    throw new QueryException('Invalid Table Join Syntax.');
+                }
+                $condition = $this->parseCondition($condition, $source, $alias);
+                $parsed[] = $syntax . (($condition) ? ' ' . $condition : '');
+            } else {
+                $parsed[] = $this->buildTable($clip, $join, $quote, $source);
+            }
+
+            // Consume the next join operator symbol and map to SQL keyword
+            $join = \array_shift($extracted);
+            if ($join && \preg_match('/[\-><+]/', $join)) {
+                $parsed[] = self::JOIN_TYPE[$join];
+            } else {
+                if (\count($extracted)) {
+                    throw new QueryException('Invalid Table Join Syntax.');
+                }
+            }
+        }
+
+        return \implode(' ', $parsed);
+    }
+
+    /**
+     * Build one table reference (or aliased sub-query) with its join condition.
+     *
+     * @param string $join The join operator before it, empty for the first table
+     * @param callable(string): string $quote The driver's identifier quoter
+     * @param string $source The alias of the group's first table; set when this is that table
+     */
+    private function buildTable(string $clip, string $join, callable $quote, string &$source): string
+    {
+        $parsed = [];
+        // Match table reference: optional alias.tableName or alias.`backtick-quoted`
+        if (!\preg_match('/^(?:([a-z]\w*)\.)?(?:([a-z]\w*)|`((?:(?:\\\.(*SKIP)(*FAIL)|.)+|\\\[\\\`])+)`)(\[[?:]?.+])?$/', $clip, $matches)) {
+            throw new QueryException('Invalid Table Join Syntax.');
+        }
+        $table = (isset($matches[3]) && $matches[3]) ? $matches[3] : $matches[2];
+        $alias = ($matches[1]) ?: $table;
+
+        // Check if this alias maps to a sub-query Statement
+        if (isset($this->tableAlias[$alias])) {
+            $statement = $this->tableAlias[$alias];
+
+            $builder = $statement->getBuilder();
+            $builder?->build($table);
+
+            $tableName = '(' . $statement->getSyntax() . ')';
+            // Sub-query aliases are mandatory so the table can be referenced
+            if (!$matches[1]) {
+                throw new QueryException('Inner SELECT syntax must given an alias.');
+            }
+            $alias = $quote($matches[1]);
+        } else {
+            $tableName = $quote($this->statement()->getPrefix() . $table);
+            $alias = ($matches[1]) ? $quote($matches[1]) : $tableName;
+        }
+        $parsed[] = $tableName . ($matches[1] ? ' AS ' . $quote($matches[1]) : '');
+
+        $condition = $matches[4] ?? '';
+
+        if (!$source) {
+            // First table in the join: cannot have a join condition
+            if ($condition) {
+                throw new QueryException('Invalid Table Join Syntax.');
+            }
+            $source = $alias;
+        } else {
+            // Subsequent tables: validate join conditions
+            // CROSS JOIN (+) must not have condition; other joins require one
+            if (('+' == $join && $condition) || ('+' !== $join && !$condition)) {
+                throw new QueryException('Invalid Table Join Syntax.');
+            }
+            if ($condition) {
+                $parsed[] = $this->parseCondition($condition, $source, $alias);
+            }
+        }
+
+        return \implode(' ', $parsed);
+    }
+
+    /**
      * Parse a join condition expression into an ON or USING clause.
      * Supports three formats:
      *   [?where_syntax]   - Full Where Simple Syntax ??ON clause
@@ -262,7 +275,7 @@ class TableJoinSyntax
             $condition = \trim($matches[3]);
             $type = '';
 
-            $driver = $this->statement->getDatabase()->getDriver();
+            $driver = $this->statement()->getDatabase()->getDriver();
             $quote = $driver ? fn ($c) => $driver->quoteIdentifier($c) : fn ($c) => '`' . $c . '`';
 
             // Determine condition type: '?' for WHERE syntax, ':' for USING/ON column list
@@ -277,7 +290,7 @@ class TableJoinSyntax
 
             if ('?' == $type) {
                 // Full WHERE syntax: parse as WhereSyntax and generate ON clause
-                $whereSyntax = new WhereSyntax($this->statement);
+                $whereSyntax = new WhereSyntax($this->statement());
                 $whereSyntax->parseSyntax($condition);
 
                 return 'ON ' . $whereSyntax->getSyntax();

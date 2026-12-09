@@ -16,6 +16,9 @@ use PDOException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Razy\Database;
+use Razy\Database\Statement;
+use Razy\Exception\InvalidOperandException;
+use WeakReference;
 
 /**
  * The dropped-persistent-link recovery contract (live-caught by the benchmark
@@ -55,6 +58,50 @@ final class DatabaseReconnectTest extends TestCase
             'false' => [false, false],
             'the string false is not an opt-in' => ['false', false],
             'only the boolean opts in' => [1, false],
+        ];
+    }
+
+    /**
+     * Every way a Statement is built, on the table t (id int, n text).
+     *
+     * @return array<string, array{callable(Database): mixed}>
+     */
+    public static function statementProvider(): array
+    {
+        return [
+            'raw' => [static fn (Database $db) => $db->prepare('SELECT 1')->query()],
+            'where' => [static fn (Database $db) => $db->prepare()->select('*')->from('t')->where('id=?|(id=1,n="x")')->lazyGroup(['id' => 1])],
+            'join' => [static fn (Database $db) => $db->prepare()->select('a.id')->from('a.t-b.t[?a.id=b.id]')->where('a.id=1')->lazy()],
+            'sub-query' => [static function (Database $db): void {
+                $statement = $db->prepare()->select('x.id')->from('x.t');
+                $statement->alias('x')->select('*')->from('t')->where('id=1');
+                $statement->query();
+            }],
+            'order expression' => [static fn (Database $db) => $db->prepare()->select('id')->from('t')->order('>id=1')->lazy()],
+            'insert' => [static fn (Database $db) => $db->insert('t', ['id'])->query(['id' => 5])],
+            'update' => [static fn (Database $db) => $db->update('t', ['n="a"&("b"&"c")', 'id++'])->where('id=5')->query()],
+            'delete' => [static fn (Database $db) => $db->delete('t', ['id' => [5, 6]])->query()],
+            'transaction' => [static fn (Database $db) => $db->transaction(static fn (Database $inner) => $inner->prepare('SELECT 1')->query())],
+            'refused where' => [static function (Database $db): void {
+                try {
+                    $db->prepare()->select('*')->from('t')->where('id=evil()')->query();
+                    self::fail('the operand must be refused');
+                } catch (InvalidOperandException) {
+                }
+            }],
+            'refused update' => [static function (Database $db): void {
+                try {
+                    $db->update('t', ['n=evil()'])->query();
+                    self::fail('the operand must be refused');
+                } catch (InvalidOperandException) {
+                }
+            }],
+            'builder plugin' => [static function (Database $db): void {
+                Statement::addPluginFolder(\dirname(__DIR__) . '/src/plugins/Statement');
+                $builder = $db->prepare()->select('x.id')->from('x.t');
+                $builder->alias('x')->builder('Max', 'n', 'id');
+                self::assertStringContainsString('LEFT JOIN', $builder->getSyntax());
+            }],
         ];
     }
 
@@ -212,6 +259,83 @@ final class DatabaseReconnectTest extends TestCase
         $this->assertSame(0, (int) $locks, 'a session lock must end with its connection');
     }
 
+    /**
+     * Without the cycle collector: an object that only it can free keeps the
+     * server session open long after the caller let go of the Database.
+     *
+     * @param callable(Database): mixed $work
+     */
+    #[DataProvider('statementProvider')]
+    public function testAReleasedInstanceIsFreedAtOnce(callable $work): void
+    {
+        $db = new Database();
+        $this->assertTrue($db->connectWithDriver('sqlite', ['path' => ':memory:']));
+        $db->getDBAdapter()->exec('CREATE TABLE t (id int, n text)');
+        $instance = WeakReference::create($db);
+        $link = WeakReference::create($db->getDBAdapter());
+
+        $this->withoutCycleCollector(static function () use (&$db, $work): void {
+            $work($db);
+            $db = null;
+        });
+
+        $this->assertNull($instance->get(), 'the Database is still referenced');
+        $this->assertNull($link->get(), 'the connection is still referenced');
+    }
+
+    public function testManyReleasedInstancesDoNotPileUpServerSessions(): void
+    {
+        $watch = $this->pgsql();
+        $watch->getDBAdapter()->exec('DROP TABLE IF EXISTS t');
+        $watch->getDBAdapter()->exec('CREATE TABLE t (id int, n text)');
+        $name = 'rz_session_' . \bin2hex(\random_bytes(4));
+        $peak = 0;
+
+        try {
+            $this->withoutCycleCollector(function () use ($watch, $name, &$peak): void {
+                for ($round = 0; $round < 10; $round++) {
+                    foreach (self::statementProvider() as [$work]) {
+                        $work($this->pgsql(['application_name' => $name]));
+                        $peak = \max($peak, (int) $this->scalar($watch, "SELECT count(*) FROM pg_stat_activity WHERE application_name = '{$name}'"));
+                    }
+                }
+            });
+        } finally {
+            $watch->getDBAdapter()->exec('DROP TABLE t');
+        }
+
+        // Not 0: the server needs a moment to end a session whose client has gone.
+        $this->assertLessThan(10, $peak, 'sessions open at once over 120 released instances');
+    }
+
+    public function testAnExecutorOrResultSetKeepsItsStatement(): void
+    {
+        $db = new Database();
+        $this->assertTrue($db->connectWithDriver('sqlite', ['path' => ':memory:']));
+
+        $this->assertEquals([['a' => 1]], $db->prepare('SELECT 1 AS a')->getExecutor()->query()->fetchAll());
+
+        $results = $db->prepare('SELECT 1 AS a')->getResultSet();
+        $this->assertEquals([['a' => 1]], $results->collect('a')->lazyGroup());
+        $this->assertEquals([1], $results->getCollection('a'));
+    }
+
+    public function testAStatementSharesItsStateWithItsResultSet(): void
+    {
+        $db = new Database();
+        $this->assertTrue($db->connectWithDriver('sqlite', ['path' => ':memory:']));
+        $statement = $db->prepare('SELECT 1 AS a');
+        $results = $statement->getResultSet();
+
+        $results->collect('a')->setParser(static function (array &$row): void {
+            $row['a']++;
+        }, true);
+
+        $this->assertEquals([['a' => 2]], $statement->lazyGroup());
+        $this->assertEquals([2], $results->getCollection('a'));
+        $this->assertFalse($statement->getResultSet()->hasParser(), 'a once parser is used up on both sides');
+    }
+
     #[DataProvider('sharedSessionProvider')]
     public function testAComponentWritesInsideTheCallersTransaction(string $name, bool $persistent): void
     {
@@ -246,6 +370,20 @@ final class DatabaseReconnectTest extends TestCase
         $two = $this->pgsql(['persistent' => $persistent]);
 
         $this->assertSame($shared, $this->scalar($one, 'SELECT pg_backend_pid()') === $this->scalar($two, 'SELECT pg_backend_pid()'));
+    }
+
+    private function withoutCycleCollector(callable $work): void
+    {
+        $enabled = \gc_enabled();
+        \gc_disable();
+
+        try {
+            $work();
+        } finally {
+            if ($enabled) {
+                \gc_enable();
+            }
+        }
     }
 
     /**

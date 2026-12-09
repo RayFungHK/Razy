@@ -126,7 +126,6 @@
         "src/library/Razy/Database/Table.php::Table::getSyntax": 65,
         "src/library/Razy/Database/Table/ColumnHelper.php::ColumnHelper::buildColumnDefinition": 65,
         "src/library/Razy/Database/Table/TableHelper.php::TableHelper::collectAlterations": 99,
-        "src/library/Razy/Database/TableJoinSyntax.php::TableJoinSyntax::getSyntax": 88,
         "src/library/Razy/Database/WhereSyntax.php::WhereSyntax::VerifySyntax": 65,
         "src/library/Razy/Database/WhereSyntax.php::WhereSyntax::parseExpr": 84,
         "src/library/Razy/Database/WhereSyntax.php::WhereSyntax::parseOperand": 113,

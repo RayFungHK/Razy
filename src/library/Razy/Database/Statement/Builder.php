@@ -13,6 +13,7 @@ namespace Razy\Database\Statement;
 
 use Closure;
 use Razy\Database\Statement;
+use WeakReference;
 
 /**
  * Class Builder.
@@ -33,6 +34,28 @@ class Builder
     /** @var Statement|null The Statement instance this builder is attached to */
     protected ?Statement $statement = null;
 
+    /** @var WeakReference<Statement>|null The Statement that holds this builder */
+    private ?WeakReference $owner = null;
+
+    /**
+     * Read $this->statement of a builder that belongs to a Statement (see ownedBy()).
+     */
+    public function __get(string $name): mixed
+    {
+        if ('statement' !== $name) {
+            \trigger_error('Undefined property: ' . static::class . '::$' . $name, E_USER_WARNING);
+
+            return null;
+        }
+
+        return $this->owner?->get();
+    }
+
+    public function __isset(string $name): bool
+    {
+        return 'statement' === $name && null !== $this->owner?->get();
+    }
+
     /**
      * Initialize the builder with a Statement instance.
      * Called internally by Statement::builder(). Only binds once — subsequent
@@ -48,6 +71,23 @@ class Builder
         if (!$this->statement) {
             $this->statement = $statement;
         }
+        return $this;
+    }
+
+    /**
+     * Attach this builder to the Statement that holds it, without keeping that
+     * Statement alive (RZ-DB-SESSION, see RefersToStatement). Like init(), it only
+     * binds once. $statement is unset so that reading it goes through __get().
+     *
+     * @internal Used by Statement::builder()
+     */
+    final public function ownedBy(Statement $statement): static
+    {
+        if (!$this->statement) {
+            $this->owner = WeakReference::create($statement);
+            unset($this->statement);
+        }
+
         return $this;
     }
 

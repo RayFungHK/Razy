@@ -264,4 +264,21 @@ class LazyResultSet
         $this->collections = [];
         return $this;
     }
+
+    /**
+     * A result set for a caller outside the Statement: it runs through the given
+     * executor and shares the parser and the collections with this one.
+     *
+     * @internal Used by Statement::getResultSet()
+     */
+    public function sharedWith(StatementExecutor $executor): self
+    {
+        $handle = new self($executor);
+        $handle->collects = &$this->collects;
+        $handle->collections = &$this->collections;
+        $handle->parser = &$this->parser;
+        $handle->once = &$this->once;
+
+        return $handle;
+    }
 }

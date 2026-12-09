@@ -62,7 +62,7 @@ Extras: `setPrefix('rzy_')` (`:495`, applied automatically by the builder), `set
 
 Each connected `Database` has its own server session (RZ-DB-SESSION): its transaction, `SET`
 values, temporary tables and advisory locks are not seen by another instance, even with the same
-DSN, and the session closes when the instance is released.
+DSN. The session closes when the instance and the statements, queries and models made from it are released.
 
 Components that must work in **one transaction** use one instance. Hand over the `Database` (or
 its PDO), or resolve the same registered name:
@@ -74,15 +74,17 @@ $db = Database::getSharedInstance('main') ?? Database::fromUrl($url, 'main');
 The second component may write, or nest with `SAVEPOINT`, inside the caller's transaction.
 `fromUrl()` and `new Database('main')` on their own always open another session: the name alone
 does not share one. Two sessions in one process can also block each other. If one holds a row lock
-in an open transaction and the other waits for that row, the request hangs, and the server does not
-see a deadlock.
+in an open transaction and the other waits for that row, the server does not see a deadlock: PostgreSQL
+waits without end unless `lock_timeout` is set, MySQL fails with error 1205 after
+`innodb_lock_wait_timeout` (50 s by default).
 
 `'persistent' => true` in the `connectWithDriver()` config, or `Database::fromUrl($url, $name, persistent: true)`,
 opts in to PDO's persistent link on MySQL and PostgreSQL. It saves the connect per request. In return, every
 persistent instance in the process with the same DSN and credentials is **one** session: one can commit or roll
 back another's transaction, releasing one, or connecting one while a PostgreSQL transaction is in the failed state, rolls back that
 transaction, and settings, temporary tables and
-session locks reach the next request. Only the boolean `true` opts in.
+session locks reach the next request. Only the boolean `true` opts in. A persistent MySQL instance that
+reconnects after a lost link continues on a link of its own.
 
 Under worker mode ([03 §5](03-routing-and-requests.md)) an instance kept in the registry or in a static property
 lives across requests, and so does its session. End every transaction and reset what you `SET`, or call
