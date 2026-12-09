@@ -87,6 +87,17 @@ final class CompiledMiddlewareTest extends TestCase
                     return [];
                 }
             }
+            class SerializableGate extends OptionGate implements \Serializable
+            {
+                public function serialize(): string
+                {
+                    return '';
+                }
+
+                public function unserialize(string $data): void
+                {
+                }
+            }
         }
 
         return new class() extends Controller {
@@ -126,6 +137,7 @@ final class CompiledMiddlewareTest extends TestCase
             $rows["{$kind}: optional constructor argument"] = [$standalone, 'new OptionGate(strict: true)', 'middleware OptionGate carries state'];
             $rows["{$kind}: state hidden by __serialize"] = [$standalone, 'new SerializeGate(strict: true)', 'middleware SerializeGate carries state'];
             $rows["{$kind}: state hidden by __sleep"] = [$standalone, 'new SleepGate(strict: true)', 'middleware SleepGate carries state'];
+            $rows["{$kind}: state hidden by Serializable"] = [$standalone, 'new SerializableGate(strict: true)', 'middleware SerializableGate carries state'];
             $rows["{$kind}: configured after construction"] = [$standalone, '(new OptionGate())->strict()', 'middleware OptionGate carries state'];
         }
 

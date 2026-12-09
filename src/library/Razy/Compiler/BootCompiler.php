@@ -534,14 +534,14 @@ final class BootCompiler
     /**
      * Replay rebuilds middleware with `new $class()`. One that needs constructor arguments, or whose state differs
      * from a fresh instance (an optional argument, a setter), would replay as a weaker gate: REFUSED here. The state
-     * check builds one instance, as every replay does; state not serializable, or hidden by __serialize/__sleep, refuses.
+     * check builds one instance, as every replay does; state not serializable, or hidden by the class's own serialization, refuses.
      */
     private static function defaultConstructible(object $mw, array &$refusals, string $where): bool
     {
         $class = \get_class($mw);
         $ctor = (new ReflectionClass($class))->getConstructor();
         $why = $ctor !== null && $ctor->getNumberOfRequiredParameters() > 0 ? 'requires constructor arguments (replay rebuilds with none)' : null;
-        $why ??= \method_exists($mw, '__serialize') || \method_exists($mw, '__sleep') ? 'carries state that its own serialization may hide' : null;
+        $why ??= \method_exists($mw, '__serialize') || \method_exists($mw, '__sleep') || $mw instanceof \Serializable ? 'carries state that its own serialization may hide' : null;
         try {
             $why ??= \serialize($mw) === \serialize(new $class()) ? null : 'carries state that `new ' . $class . '()` does not rebuild';
         } catch (Throwable) {

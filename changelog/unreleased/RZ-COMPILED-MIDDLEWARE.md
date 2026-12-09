@@ -23,7 +23,7 @@ middleware were served without it.
   argument (`new Gate(strict: true)` replayed as `new Gate()`) or a setter called after construction. This holds for
   module middleware in `__onInit` and for route and group middleware. The check builds one instance of the class at
   compile time, as every replay does; a middleware whose state cannot be serialized (it holds a closure), or whose class has its
-  own `__serialize()` or `__sleep()`, is refused too.
+  own `__serialize()` or `__sleep()` or implements `Serializable`, is refused too.
 - `compile` refuses `identity()`, `resolveRequest()`, `addAuthzAbility()`, `onAuthzDenied()` and `addHealthCheck()` in
   `__onInit`. They are closures, so the artifact never carried them and a compiled boot ran without them: no request
   resolver (a 404 or redirect it would have answered was skipped), no identity (a signed-out request was no longer
@@ -36,7 +36,7 @@ middleware were served without it.
 
 ## Not covered
 - The state check sees the middleware object only. Static or global state that `__onInit` sets (`Gate::$strict = true`) is
-  not replayed, and an object inside the middleware can hide state with its own `__serialize()` or `__sleep()`. Register
+  not replayed, and an object inside the middleware can hide state with its own serialization (`__serialize()`, `__sleep()`, `Serializable`). Register
   such a middleware, and set that state, in `__onLoad`.
 - `compile` runs in the CLI. A registration that `__onInit` makes only for a web request (`if (WEB_MODE) …`) is not seen,
   so it is neither recorded nor refused. Do not make `__onInit` registrations depend on the environment.
