@@ -16,9 +16,17 @@ use PDOException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Razy\Database;
+use Razy\Database\Driver\MySQL;
+use Razy\Database\Driver\PostgreSQL;
+use Razy\Database\Driver\SQLite;
 use Razy\Database\Statement;
 use Razy\Exception\InvalidOperandException;
+use Razy\Exception\QueryException;
+use Razy\Exception\TransactionException;
+use Razy\Tests\Fixtures\LosableDriver;
 use WeakReference;
+
+require_once __DIR__ . '/fixtures/database/LosableDriver.php';
 
 /**
  * The dropped-persistent-link recovery contract (live-caught by the benchmark
@@ -28,6 +36,9 @@ use WeakReference;
  * The full path is proven by fault-injection against real MySQL (KILL the link,
  * next query must recover on a fresh one); CI's matrix has no MySQL, so the
  * wiring is pinned here at source — positive form, per house convention.
+ *
+ * RZ-DB-RETRY: when a statement may run again on a new link, with the MySQL
+ * driver's rules on a link that fails on demand (fixtures/database).
  *
  * RZ-DB-SESSION: the server session behind each link. These run against a real
  * Postgres when RAZY_TEST_PGSQL_HOST is set (CI's postgres-integration job; a
@@ -105,23 +116,51 @@ final class DatabaseReconnectTest extends TestCase
         ];
     }
 
-    public function testExecuteRetriesOnceOnConnectionLoss(): void
+    /**
+     * @return array<string, array{array{string, int|null, string|null}|null, bool}>
+     */
+    public static function mysqlErrorProvider(): array
+    {
+        return [
+            'server has gone away' => [['HY000', 2006, 'MySQL server has gone away'], true],
+            'lost during the query' => [['HY000', 2013, 'Lost connection to server during query'], true],
+            'a duplicate key with the value 2013' => [['23000', 1062, "Duplicate entry '2013' for key 'PRIMARY'"], false],
+            'text that reads like a loss' => [['22007', 1292, "Incorrect value: 'server has gone away 2006'"], false],
+            'no driver code' => [null, false],
+        ];
+    }
+
+    /**
+     * @return array<string, array{callable(Database): mixed}>
+     */
+    public static function openTransactionProvider(): array
+    {
+        return [
+            'Database::beginTransaction()' => [static fn (Database $db) => $db->beginTransaction()],
+            'nested' => [static function (Database $db): void {
+                $db->beginTransaction();
+                $db->beginTransaction();
+            }],
+            "the PDO's own" => [static fn (Database $db) => $db->getDBAdapter()->beginTransaction()],
+            "the PDO's own, after a rollback that failed on a live link" => [static function (Database $db): void {
+                $db->beginTransaction();
+                $db->getDBAdapter()->commit();
+
+                try {
+                    $db->rollback();
+                    self::fail('there is nothing to roll back');
+                } catch (TransactionException) {
+                }
+                $db->getDBAdapter()->beginTransaction();
+            }],
+        ];
+    }
+
+    public function testRecoveryRebuildsEverythingThatHoldsTheOldLink(): void
     {
         $source = (string) \str_replace("\r\n", "\n", (string) \file_get_contents(
             \dirname(__DIR__) . '/src/library/Razy/Database.php'
         ));
-
-        $this->assertStringContainsString(
-            'if ($this->isConnectionLoss($e) && $this->recoverConnection()) {',
-            $source,
-            'execute() must distinguish link death from query errors and attempt one recovery+retry'
-        );
-
-        $this->assertStringContainsString(
-            "'gone away'",
-            $source,
-            'the loss detector must recognize MySQL gone-away language'
-        );
 
         // The recovery must resynchronize everything caching the OLD link:
         // adapter, pool, transaction — a purged-but-referenced stale object
@@ -152,6 +191,140 @@ final class DatabaseReconnectTest extends TestCase
             $source,
             'connect() must record its config as fuel for reconnect()'
         );
+    }
+
+    /**
+     * @param array{string, int|null, string|null}|null $errorInfo
+     */
+    #[DataProvider('mysqlErrorProvider')]
+    public function testMysqlJudgesALossByTheErrorCode(?array $errorInfo, bool $lost): void
+    {
+        $e = new PDOException('SQLSTATE: 2006 2013 gone away Lost connection');
+        $e->errorInfo = $errorInfo;
+
+        $this->assertSame($lost, (new MySQL())->isConnectionLoss($e));
+        $this->assertFalse((new PostgreSQL())->isConnectionLoss($e));
+        $this->assertFalse((new SQLite())->isConnectionLoss($e));
+    }
+
+    public function testALostLinkOutsideATransactionIsRetriedOnce(): void
+    {
+        $this->onALosableLink(function (Database $db, LosableDriver $driver): void {
+            $driver->lose();
+            $db->prepare('INSERT INTO t VALUES (1)')->query();
+
+            $this->assertSame(1, $driver->reconnects);
+            $this->assertEquals([1], $this->ids($db, 't'));
+        });
+    }
+
+    /**
+     * @param callable(Database): mixed $begin
+     */
+    #[DataProvider('openTransactionProvider')]
+    public function testALostLinkInsideATransactionIsNeverRetried(callable $begin): void
+    {
+        $this->onALosableLink(function (Database $db, LosableDriver $driver, PDO $watch) use ($begin): void {
+            $begin($db);
+            $db->prepare('INSERT INTO t VALUES (1)')->query();
+            $driver->lose();
+
+            foreach ([2, 3] as $id) {
+                try {
+                    $db->prepare("INSERT INTO t VALUES ({$id})")->query();
+                    $this->fail('the write left its transaction');
+                } catch (QueryException $e) {
+                    $this->assertStringContainsString('gone away', $e->getMessage());
+                }
+            }
+            $this->assertSame(0, $driver->reconnects);
+            $this->assertEquals([], $watch->query('SELECT id FROM t')->fetchAll());
+        });
+    }
+
+    public function testTheInstanceRecoversOnceTheCallerEndedTheLostTransaction(): void
+    {
+        $this->onALosableLink(function (Database $db, LosableDriver $driver): void {
+            $db->beginTransaction();
+            $driver->lose();
+
+            try {
+                $db->rollback();
+                $this->fail('the rollback cannot reach the server');
+            } catch (TransactionException) {
+            }
+            $db->prepare('INSERT INTO t VALUES (4)')->query();
+
+            $this->assertSame(1, $driver->reconnects);
+            $this->assertEquals([4], $this->ids($db, 't'));
+        });
+    }
+
+    public function testAnSqliteErrorThatNames2013KeepsTheDatabase(): void
+    {
+        $db = new Database();
+        $this->assertTrue($db->connectWithDriver('sqlite', ['path' => ':memory:']));
+        $link = $db->getDBAdapter();
+        $link->exec('CREATE TABLE t_2013 (id int PRIMARY KEY)');
+
+        $this->assertDuplicateKeyIsReported($db, 't_2013', 1);
+        $this->assertSame($link, $db->getDBAdapter(), 'the instance moved to another database');
+    }
+
+    public function testAPostgresErrorThatNames2013KeepsTheLink(): void
+    {
+        $db = $this->pgsql();
+        $table = 'rz_session_' . \bin2hex(\random_bytes(4));
+        $db->getDBAdapter()->exec("CREATE TABLE {$table} (id int PRIMARY KEY)");
+
+        try {
+            $this->assertDuplicateKeyIsReported($db, $table, 2013);
+            $this->assertTrue($db->getDriver()->isConnected(), 'the error was taken for a lost link');
+        } finally {
+            $db->getDBAdapter()->exec("DROP TABLE {$table}");
+        }
+    }
+
+    public function testAPostgresLinkLostInsideATransactionIsReported(): void
+    {
+        $watch = $this->pgsql();
+        $db = $this->pgsql();
+        $table = 'rz_session_' . \bin2hex(\random_bytes(4));
+        $watch->getDBAdapter()->exec("CREATE TABLE {$table} (id int)");
+
+        try {
+            $db->beginTransaction();
+            $db->prepare("INSERT INTO {$table} VALUES (1)")->query();
+            $this->scalar($watch, 'SELECT pg_terminate_backend(' . $this->scalar($db, 'SELECT pg_backend_pid()') . ', 5000)');
+
+            foreach ([2, 3] as $id) {
+                try {
+                    @$db->prepare("INSERT INTO {$table} VALUES ({$id})")->query();
+                    $this->fail('the write left its transaction');
+                } catch (QueryException) {
+                }
+            }
+            $this->assertSame([], $this->ids($watch, $table));
+        } finally {
+            $watch->getDBAdapter()->exec("DROP TABLE {$table}");
+        }
+    }
+
+    public function testEveryDriverReconnectsToItsOwnDatabaseOrNotAtAll(): void
+    {
+        $path = (string) \tempnam(\sys_get_temp_dir(), 'razy-reconnect');
+
+        try {
+            $driver = new SQLite();
+            $this->assertFalse($driver->reconnect(), 'nothing was connected before');
+            $driver->connect(['path' => $path]);
+            $driver->getAdapter()->exec('CREATE TABLE t (id int)');
+            $this->assertTrue($driver->reconnect());
+            $this->assertTrue($driver->tableExists('t'));
+            unset($driver);
+        } finally {
+            \unlink($path);
+        }
     }
 
     public function testOneInstanceCannotEndAnothersTransaction(): void
@@ -370,6 +543,44 @@ final class DatabaseReconnectTest extends TestCase
         $two = $this->pgsql(['persistent' => $persistent]);
 
         $this->assertSame($shared, $this->scalar($one, 'SELECT pg_backend_pid()') === $this->scalar($two, 'SELECT pg_backend_pid()'));
+    }
+
+    private function assertDuplicateKeyIsReported(Database $db, string $table, int $id): void
+    {
+        $db->beginTransaction();
+        $db->prepare("INSERT INTO {$table} VALUES ({$id})")->query();
+
+        try {
+            $db->prepare("INSERT INTO {$table} VALUES ({$id})")->query();
+            $this->fail('a duplicate key must be reported');
+        } catch (QueryException $e) {
+            $this->assertStringContainsString('2013', $e->getMessage());
+            $this->assertSame('23', \substr((string) $e->getPrevious()?->getCode(), 0, 2), $e->getMessage());
+        }
+        $this->assertTrue($db->inTransaction());
+        $db->rollback();
+        $this->assertSame([], $this->ids($db, $table));
+    }
+
+    /**
+     * @param callable(Database, LosableDriver, PDO): void $work Gets the instance, its driver and a second link to the same file
+     */
+    private function onALosableLink(callable $work): void
+    {
+        $path = (string) \tempnam(\sys_get_temp_dir(), 'razy-losable');
+        Database::registerDriver('losable', LosableDriver::class);
+        $db = new Database();
+
+        try {
+            $this->assertTrue($db->connectWithDriver('losable', ['path' => $path]));
+            $db->getDBAdapter()->exec('CREATE TABLE t (id int)');
+            $driver = $db->getDriver();
+            $this->assertInstanceOf(LosableDriver::class, $driver);
+            $work($db, $driver, new PDO('sqlite:' . $path));
+        } finally {
+            unset($db, $driver);
+            \unlink($path);
+        }
     }
 
     private function withoutCycleCollector(callable $work): void

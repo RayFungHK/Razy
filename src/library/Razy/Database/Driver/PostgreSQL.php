@@ -61,6 +61,8 @@ class PostgreSQL extends Driver
      */
     public function connect(array $config): bool
     {
+        $this->lastConnectConfig = $config;
+
         try {
             $username = $config['username'] ?? '';
             $password = $config['password'] ?? '';

@@ -43,6 +43,9 @@ class Transaction
     /** @var int Current transaction nesting depth (0 = no active transaction) */
     private int $level = 0;
 
+    /** @var bool Whether PDO still reports the last transaction, ended here by a COMMIT or ROLLBACK that failed */
+    private bool $endedWithoutServer = false;
+
     /**
      * Transaction constructor.
      *
@@ -65,6 +68,7 @@ class Transaction
         if ($this->level === 0) {
             try {
                 $this->pdo->beginTransaction();
+                $this->endedWithoutServer = false;
             } catch (Throwable $e) {
                 throw new TransactionException('Failed to begin transaction: ' . $e->getMessage(), 0, $e);
             }
@@ -95,6 +99,8 @@ class Transaction
             try {
                 $this->pdo->commit();
             } catch (Throwable $e) {
+                $this->endedWithoutServer = $this->pdo->inTransaction();
+
                 throw new TransactionException('Failed to commit transaction: ' . $e->getMessage(), 0, $e);
             }
         } else {
@@ -122,6 +128,8 @@ class Transaction
             try {
                 $this->pdo->rollBack();
             } catch (Throwable $e) {
+                $this->endedWithoutServer = $this->pdo->inTransaction();
+
                 throw new TransactionException('Failed to rollback transaction: ' . $e->getMessage(), 0, $e);
             }
         } else {
@@ -168,6 +176,17 @@ class Transaction
     public function active(): bool
     {
         return $this->level > 0;
+    }
+
+    /**
+     * Whether PDO still reports the last transaction although it was ended here:
+     * its COMMIT or ROLLBACK failed, as it does on a lost link.
+     *
+     * @internal Used by Database::execute()
+     */
+    public function endedWithoutServer(): bool
+    {
+        return $this->endedWithoutServer;
     }
 
     /**

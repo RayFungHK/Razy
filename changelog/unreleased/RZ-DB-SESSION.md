@@ -71,9 +71,7 @@ each one that can run while another instance's transaction is open.
   hold it while you use them.
 
 ## Not covered
-- **On MySQL, `Database::execute()` can run a statement again outside its transaction**, as before this change. It takes an
-  error message that contains `2006` or `2013`, for example a duplicate key with that value, for a lost connection. It then
-  reconnects and retries, and the retried statement is committed on its own. On SQLite the same mistake moves the instance to
-  an empty in-memory database. On PostgreSQL the reconnect fails and the caller gets the error. Fixed separately: RZ-DB-RETRY.
+- `Database::execute()` could run a statement again outside its transaction, with or without persistent links. That is fixed
+  by [RZ-DB-RETRY](RZ-DB-RETRY.md).
 - In worker mode an instance kept in the registry or a static property still lives across requests with its session.
   End every transaction, or call `Database::resetInstances()` between requests.

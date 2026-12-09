@@ -27,6 +27,9 @@ use Razy\Database\Driver;
  */
 class MySQL extends Driver
 {
+    /** @var list<int> CR_SERVER_GONE_ERROR and CR_SERVER_LOST, the client errors for a closed link */
+    private const CONNECTION_LOSS = [2006, 2013];
+
     /**
      * @inheritDoc
      */
@@ -78,6 +81,14 @@ class MySQL extends Driver
 
             return false;
         }
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function isConnectionLoss(PDOException $e): bool
+    {
+        return \in_array($e->errorInfo[1] ?? null, self::CONNECTION_LOSS, true);
     }
 
     /**
