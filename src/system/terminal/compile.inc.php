@@ -136,13 +136,16 @@ return function () {
             foreach ($rows as $key => $r) {
                 $path = $r['path'];
                 $rowCode = $r['module_code'] ?? $r['module']->getModuleInfo()->getCode();
-                $out[$key] = $rowCode . '|' . $r['method'] . '|' . $r['route'] . '|'
+                $out[$key] = $rowCode . '|' . ($r['method'] ?? '*') . '|' . $r['route'] . '|'
                     . ($path instanceof Route ? $path->getClosurePath() : (\is_string($path) ? $path : '?'));
             }
-            ksort($out);
+            \ksort($out);
             return $out;
         };
-        if ($sig($sa->getRouter()->getRoutes()) !== $sig($replay->getRouter()->getRoutes())) {
+        if (
+            $sig($sa->getRouter()->getRoutes()) !== $sig($replay->getRouter()->getRoutes())
+            || $sig($sa->getRouter()->getScripts()) !== $sig($replay->getRouter()->getScripts())
+        ) {
             BootCompiler::clearStandalone($folder);
             $this->writeLineLogging('{@c:red}[REFUSED]{@reset} compiled replay diverged from the legacy boot — artifact discarded.', true);
             exit(1);
@@ -248,22 +251,26 @@ return function () {
     $replay->initialize();
     $legacyRoutes = $distributor->getRouter()->getRoutes();
     $replayRoutes = $replay->getRouter()->getRoutes();
+    $legacyScripts = $distributor->getRouter()->getScripts();
+    $replayScripts = $replay->getRouter()->getScripts();
 
     $sig = function (array $rows): array {
         $out = [];
         foreach ($rows as $key => $r) {
             $path = $r['path'];
-            $out[$key] = $r['module_code'] . '|' . $r['method'] . '|' . $r['route'] . '|'
+            $rowCode = $r['module_code'] ?? $r['module']->getModuleInfo()->getCode();
+            $out[$key] = $rowCode . '|' . ($r['method'] ?? '*') . '|' . $r['route'] . '|'
                 . ($path instanceof Route ? $path->getClosurePath() : (\is_string($path) ? $path : '?'));
         }
-        ksort($out);
+        \ksort($out);
         return $out;
     };
 
-    if ($sig($legacyRoutes) !== $sig($replayRoutes)) {
+    if ($sig($legacyRoutes) !== $sig($replayRoutes) || $sig($legacyScripts) !== $sig($replayScripts)) {
         BootCompiler::clear($distributor->getCode()); // never leave a misfiring artifact behind
         $this->writeLineLogging('{@c:red}[REFUSED]{@reset} compiled replay diverged from the legacy boot — artifact discarded.', true);
         $this->writeLineLogging('  legacy routes: ' . \count($legacyRoutes) . '   replay routes: ' . \count($replayRoutes), true);
+        $this->writeLineLogging('  legacy scripts: ' . \count($legacyScripts) . '   replay scripts: ' . \count($replayScripts), true);
         exit(1);
     }
 

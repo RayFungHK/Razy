@@ -259,7 +259,7 @@ class ModuleScanner
                             try {
                                 include_once $realLibPath;
 
-                                return \trait_exists($className, false) || \class_exists($className, false);
+                                return \trait_exists($className, false) || \class_exists($className, false) || \interface_exists($className, false);
                             } catch (Exception) {
                                 return false;
                             }

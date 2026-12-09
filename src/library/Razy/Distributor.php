@@ -1200,11 +1200,11 @@ class Distributor implements DistributorInterface
      */
     private function assembleCompiled(array $boot, array &$modules): void
     {
+        // Populate all module shells first so ModuleScanner::autoload() sees
+        // every module (and its dependencies) while controllers are built.
         foreach ($boot['modules'] as $code => $decl) {
             $m = $decl['manifest'];
-            $module = new Module($this, $m['folder'], $m['config'], $m['version'], $m['shared']);
-            $module->applyDeclarations($decl);
-            $modules[$code] = $module;
+            $modules[$code] = new Module($this, $m['folder'], $m['config'], $m['version'], $m['shared']);
         }
 
         // Enable-list still rules (the ledger file is in the fingerprint's
@@ -1219,10 +1219,12 @@ class Distributor implements DistributorInterface
                 continue;
             }
             $this->claimVersion($module);
+            $module->applyDeclarations($boot['modules'][$code]);
             $this->registry->enqueue($code, $module);
         }
 
         $this->router->loadCompiled($boot['routes'], $modules);
+        $this->router->loadCompiledScripts($boot['scripts'] ?? [], $modules);
         $this->router->loadCompiledNames($boot['named']);
         $this->router->loadCompiledMiddleware($boot['module_middleware']);
     }

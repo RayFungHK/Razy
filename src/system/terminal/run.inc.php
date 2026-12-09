@@ -22,6 +22,12 @@ namespace Razy;
 use Razy\Util\PathUtil;
 
 return function (string $path = '') {
+    $path = \trim($path);
+    if ('' === $path) {
+        $this->writeLineLogging('{@c:red}[Error]{@reset} Usage: php Razy.phar run <hostname/path>', true);
+        exit(1);
+    }
+
     $this->writeLineLogging('Running the application (' . $path . ')...');
 
     // Split the path into hostname and URL query components

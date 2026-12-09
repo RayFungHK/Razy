@@ -15,6 +15,7 @@ namespace Razy\Http;
 
 use Closure;
 use LogicException;
+use Razy\RuntimeMode;
 use UnexpectedValueException;
 
 /**
@@ -61,6 +62,9 @@ final class NotFoundHandler
      */
     public function respond(RequestContext $request): bool
     {
+        if (RuntimeMode::isCli()) {
+            return false;
+        }
         $response = $this->answer($request);
         $response?->send();
 

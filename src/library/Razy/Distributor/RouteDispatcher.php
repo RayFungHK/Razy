@@ -377,29 +377,19 @@ class RouteDispatcher
         return $url;
     }
 
-    /**
-     * Return the registered routes.
-     *
-     * @return array
-     */
+    /** Return registered routes. */
     public function getRoutes(): array
     {
         return $this->routes;
     }
 
-    /**
-     * COMPILE-ON-DEPLOY (M2): load the route table captured by the deploy
-     * compile (BootCompiler). Rows arrive with their precomputed scalars
-     * (compiled regex, redirect flags, tidied paths) and re-link the live
-     * Module objects by code; Route entities are rehydrated through their
-     * real fluent constructors so dispatch sees byte-identical shapes to a
-     * live-registration boot. The named-route table is replayed as-is.
-     *
-     * @param array $rows dumped rows (getRoutes() shape, 'module' => code)
-     * @param array $modules live Module objects keyed by code
-     *
-     * @return $this
-     */
+    /** Return registered CLI script routes. */
+    public function getScripts(): array
+    {
+        return $this->CLIScripts;
+    }
+
+    /** COMPILE-ON-DEPLOY (M2): load the compiled route table and re-link live Module objects. */
     public function loadCompiled(array $rows, array $modules): static
     {
         foreach ($rows as $key => $row) {
@@ -452,9 +442,23 @@ class RouteDispatcher
         return $this;
     }
 
-    /**
-     * COMPILE-ON-DEPLOY (M2): replay the named-route index.
-     */
+    /** COMPILE-ON-DEPLOY (M2): replay CLI script routes and re-link live Module objects. */
+    public function loadCompiledScripts(array $rows, array $modules): static
+    {
+        foreach ($rows as $key => $row) {
+            $code = $row['module'];
+            if (!isset($modules[$code])) {
+                continue;
+            }
+            $row['module'] = $modules[$code];
+            $this->CLIScripts[$key] = $row;
+        }
+        $this->scriptsDirty = true;
+
+        return $this;
+    }
+
+    /** COMPILE-ON-DEPLOY (M2): replay the named-route index. */
     public function loadCompiledNames(array $named): static
     {
         foreach ($named as $name => $routeKey) {
@@ -813,15 +817,8 @@ class RouteDispatcher
     }
 
     /**
-     * Answer a not-ready gate (dossier MODULE-LIFECYCLE.md L3). The named
-     * module ships the answer style itself through its declared provision:
-     * 'wizard' gets a 302 into the framework wizard runner (token-gated at
-     * L4 — the runner refuses un-tokened POSTs); anything else gets a 503
-     * naming the module and the exact deploy command, JSON-shaped for XHR.
-     * Response headers are sent HERE for BOTH answers — main.php's
-     * HttpException catch means "already sent, end gracefully", so any
-     * thrower that skips the send produces a silent 200-empty (live web
-     * dogfood found exactly that on the wizard branch).
+     * Answer a not-ready gate (MODULE-LIFECYCLE.md L3): 'wizard' sends 302 into
+     * __setup/<module>, anything else sends 503 with the migrate command.
      *
      * @throws RedirectException 302 for declared-wizard modules
      * @throws HttpException 503 response already delivered
