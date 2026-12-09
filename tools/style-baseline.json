@@ -131,7 +131,6 @@
         "src/library/Razy/Database/WhereSyntax.php::WhereSyntax::parseOperand": 113,
         "src/library/Razy/Distributor.php::Distributor::__construct": 128,
         "src/library/Razy/Distributor.php::Distributor::initialize": 93,
-        "src/library/Razy/Distributor.php::Distributor::matchRoute": 65,
         "src/library/Razy/Distributor/ModuleScanner.php::ModuleScanner::autoload": 64,
         "src/library/Razy/Distributor/ModuleScanner.php::ModuleScanner::scan": 104,
         "src/library/Razy/Distributor/RouteDispatcher.php::RouteDispatcher::matchRoute": 174,

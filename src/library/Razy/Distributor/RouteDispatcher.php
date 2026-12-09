@@ -77,6 +77,9 @@ class RouteDispatcher
     /** @var array<string, array<MiddlewareInterface|Closure>> Module-level middleware keyed by module code */
     private array $moduleMiddleware = [];
 
+    /** Module middleware as it stood when the first __onLoad ran (null: none has): what a compiled boot must replay */
+    private ?array $initMiddleware = null;
+
     /**
      * Substitute positional parameters into a route pattern.
      *
@@ -710,35 +713,32 @@ class RouteDispatcher
      */
     public function addModuleMiddleware(string $moduleCode, MiddlewareInterface|Closure ...$middleware): static
     {
-        if (!isset($this->moduleMiddleware[$moduleCode])) {
-            $this->moduleMiddleware[$moduleCode] = [];
-        }
-        foreach ($middleware as $mw) {
-            $this->moduleMiddleware[$moduleCode][] = $mw;
-        }
+        $this->moduleMiddleware[$moduleCode] = [...$this->moduleMiddleware[$moduleCode] ?? [], ...\array_values($middleware)];
         return $this;
     }
 
-    /**
-     * Get all global middleware.
-     *
-     * @return array<MiddlewareInterface|Closure>
-     */
+    /** @return array<MiddlewareInterface|Closure> All global middleware */
     public function getGlobalMiddleware(): array
     {
         return $this->globalMiddleware;
     }
 
-    /**
-     * Get module-level middleware for a specific module.
-     *
-     * @param string $moduleCode
-     *
-     * @return array<MiddlewareInterface|Closure>
-     */
+    /** @return array<MiddlewareInterface|Closure> The module's middleware, in running order */
     public function getModuleMiddleware(string $moduleCode): array
     {
         return $this->moduleMiddleware[$moduleCode] ?? [];
+    }
+
+    /** Called before the __onLoad stage: later registrations run live on every boot. */
+    public function closeInitStage(): void
+    {
+        $this->initMiddleware = $this->moduleMiddleware;
+    }
+
+    /** @return array<MiddlewareInterface|Closure> The module's middleware registered before the __onLoad stage */
+    public function getInitMiddleware(string $moduleCode): array
+    {
+        return ($this->initMiddleware ?? $this->moduleMiddleware)[$moduleCode] ?? [];
     }
 
     /**

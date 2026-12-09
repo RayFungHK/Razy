@@ -22,6 +22,7 @@ use Razy\Util\PathUtil;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use ReflectionClass;
+use Serializable;
 use Throwable;
 
 /**
@@ -68,14 +69,13 @@ use Throwable;
 final class BootCompiler
 {
     /** Artifact schema + replay-semantics id; bump on ANY shape change. */
-    public const SCHEMA = 'compiled-boot-3';
+    public const SCHEMA = 'compiled-boot-4';
 
     /** env RAZY_COMPILE_TRUST=1 skips the stat fingerprint (pure deploy discipline). */
     private const TRUST_ENV = 'RAZY_COMPILE_TRUST';
 
-    private function __construct()
+    private function __construct() // static surface only
     {
-        // static surface only
     }
 
     /**
@@ -391,9 +391,6 @@ final class BootCompiler
 
             $row['module'] = $row['module_code'] ?? $row['module']->getModuleInfo()->getCode(); // replay re-links by code (lazy rows carry no module_code column)
             unset($row['target']);
-            if (isset($row['is_script'])) {
-                // CLI script rows are not an HTTP concern; skip
-            }
             $routes[$key] = $row;
         }
 
@@ -404,11 +401,14 @@ final class BootCompiler
             }
         }
 
+        // Before the check below: it adds refusals of its own.
+        $moduleMiddleware = self::dumpModuleMiddleware($distributor, $refusals);
+
         if ($refusals !== []) {
             throw new ConfigurationException(
                 "Distributor '{$distributor->getIdentity()}' is not compilable:\n  - "
                 . \implode("\n  - ", \array_unique($refusals))
-                . "\nCompiled boot replays declarations only (RZ-009 territory)."
+                . "\nCompiled boot replays declarations only (RZ-009 territory). Register module middleware it cannot carry in __onLoad, which runs on every boot."
             );
         }
 
@@ -417,7 +417,7 @@ final class BootCompiler
             'queue_order' => \array_keys($distributor->getRegistry()->getQueue()),
             'routes' => $routes,
             'named' => $distributor->getRouter()->getNamedRoutes(),
-            'module_middleware' => self::dumpModuleMiddleware($distributor, $refusals),
+            'module_middleware' => $moduleMiddleware,
         ];
     }
 
@@ -511,16 +511,14 @@ final class BootCompiler
         return \defined('RAZY_VERSION') ? RAZY_VERSION : 'unversioned';
     }
 
-    /**
-     * @throws ConfigurationException on any middleware closure
-     */
+    /** The module middleware of __onInit. What __onLoad adds is left out: a replay runs __onLoad, so it would run twice. */
     private static function dumpModuleMiddleware(DistributorInterface $distributor, array &$refusals): array
     {
         $out = [];
         foreach (\array_keys($distributor->getRegistry()->getModules()) as $code) {
-            foreach ($distributor->getRouter()->getModuleMiddleware($code) as $mw) {
+            foreach ($distributor->getRouter()->getInitMiddleware($code) as $mw) {
                 if ($mw instanceof Closure) {
-                    $refusals[] = "{$code}: closure module middleware";
+                    $refusals[] = "{$code}: closure module middleware in __onInit";
 
                     continue;
                 }
@@ -535,23 +533,25 @@ final class BootCompiler
     }
 
     /**
-     * Replay rebuilds middleware with `new $class()` — a middleware whose
-     * constructor demands arguments cannot ride the artifact. Probe it at
-     * compile time with pure reflection (no instantiation, zero side
-     * effects) so the dist is REFUSED here instead of exploding at replay.
+     * Replay rebuilds middleware with `new $class()`. REFUSED here, as a weaker gate: constructor arguments, state unlike a fresh
+     * instance (built once, as every replay does), state not serializable, or hidden by the class's own serialization.
      */
     private static function defaultConstructible(object $mw, array &$refusals, string $where): bool
     {
         $class = \get_class($mw);
         $ctor = (new ReflectionClass($class))->getConstructor();
-
-        if ($ctor !== null && $ctor->getNumberOfRequiredParameters() > 0) {
-            $refusals[] = "{$where}: middleware {$class} requires constructor arguments (replay rebuilds with none)";
-
-            return false;
+        $why = $ctor !== null && $ctor->getNumberOfRequiredParameters() > 0 ? 'requires constructor arguments (replay rebuilds with none)' : null;
+        $why ??= \method_exists($mw, '__serialize') || \method_exists($mw, '__sleep') || $mw instanceof Serializable ? 'carries state that its own serialization may hide' : null;
+        try {
+            $why ??= \serialize($mw) === \serialize(new $class()) ? null : 'carries state that `new ' . $class . '()` does not rebuild';
+        } catch (Throwable) {
+            $why = 'carries state that cannot be compared with `new ' . $class . '()`';
+        }
+        if ($why !== null) {
+            $refusals[] = "{$where}: middleware {$class} {$why}";
         }
 
-        return true;
+        return $why === null;
     }
 
     /**

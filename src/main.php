@@ -219,16 +219,22 @@ if (WEB_MODE) {
                     // Run the complete init chain (Module::initialize → __onInit
                     // → prepare → validate → matchRoute) so that routes, middleware,
                     // and lifecycle hooks are all wired up.
-                    if ($isStandaloneMode) {
-                        if (!$app->queryStandalone($urlQuery)) {
-                            Error::show404();
+                    try {
+                        if ($isStandaloneMode) {
+                            if (!$app->queryStandalone($urlQuery)) {
+                                Error::show404();
+                            }
+                        } else {
+                            if (!$app->query($urlQuery)) {
+                                Error::show404();
+                            }
                         }
-                    } else {
-                        if (!$app->query($urlQuery)) {
-                            Error::show404();
-                        }
+                    } finally {
+                        // An XHR answer, a redirect and a 404 leave by exception: the boot is done all
+                        // the same. A standalone app whose boot failed boots again on the next request;
+                        // the multisite dispatch() builds its own distributor and needs nothing from here.
+                        $firstRequestHandled = !$isStandaloneMode || true === $app->getStandaloneDistributor()?->isCoreInitialized();
                     }
-                    $firstRequestHandled = true;
                 } else {
                     // ── Subsequent requests: lightweight fast dispatch ────
                     // The object graph (Application → Standalone → Module →

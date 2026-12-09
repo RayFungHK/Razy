@@ -18,6 +18,7 @@ use Razy\Asset\Assets;
 use Razy\Compiler\BootCompiler;
 use Razy\Contract\ContainerInterface;
 use Razy\Contract\DistributorInterface;
+use Razy\Distributor\LifecycleTrait;
 use Razy\Distributor\ModuleRegistry;
 use Razy\Distributor\ModuleScanner;
 use Razy\Distributor\PrerequisiteResolver;
@@ -45,6 +46,8 @@ use Throwable;
  */
 class Standalone implements DistributorInterface
 {
+    use LifecycleTrait;
+
     /** @var string Fixed distribution code */
     private string $code = 'standalone';
 
@@ -65,9 +68,6 @@ class Standalone implements DistributorInterface
 
     /** RZ-56: the app's not-found answer, filled by `$agent->onNotFound()` */
     private ?NotFoundHandler $notFoundHandler = null;
-
-    /** @var bool Whether the full module lifecycle has completed (matchRoute ran) */
-    private bool $coreInitialized = false;
 
     // --- Sub-components ---
 
@@ -237,15 +237,7 @@ class Standalone implements DistributorInterface
             return $this;
         }
 
-        // Preparation Stage (__onLoad)
-        $this->registry->setQueue(\array_filter($this->registry->getQueue(), function (Module $module) {
-            return $module->prepare();
-        }));
-
-        // Validation Stage (__onRequire)
-        $this->registry->setQueue(\array_filter($this->registry->getQueue(), function (Module $module) {
-            return $module->validate();
-        }));
+        $this->loadModules();
 
         return $this;
     }
@@ -259,47 +251,13 @@ class Standalone implements DistributorInterface
      */
     public function matchRoute(): bool
     {
-        // RZ-09: a module's web asset, before the session and the route table.
-        // A worker's first request must finish the lifecycle (dispatch() needs
-        // it), so there the asset is answered after notifyReady() below.
         Assets::setCurrent($this->assets);
-        $worker = \defined('WORKER_MODE') && WORKER_MODE;
-        if (!$worker && $this->assets->serve($this->urlQuery)) {
+        if ($this->answeredAroundLifecycle()) {
             return true;
         }
 
-        // RZ-13: readiness probe, before the session (a probe must not open one).
-        if (!$worker && $this->answeredReadiness()) {
-            return true;
-        }
-
-        $this->setSession();
-
-        $this->registry->processAwaits();
-
-        // Warn about unresolved await callbacks so developers know a dependency is missing
-        foreach ($this->registry->getUnresolvedAwaits() as $entry) {
-            \trigger_error(
-                'Razy: Unresolved await — the following module(s) were never loaded: '
-                . \implode(', ', $entry['missing']),
-                E_USER_WARNING,
-            );
-        }
-
-        $this->registry->notifyReady();
-
-        if ($worker && ($this->assets->serve($this->urlQuery) || $this->answeredReadiness())) {
-            $this->coreInitialized = true;
-
-            return true;
-        }
-
-        $result = $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry);
-
-        // Core initialized (full lifecycle done): this gates the dispatch() fast path.
-        $this->coreInitialized = true;
-
-        return $result || $this->getNotFoundHandler()->respond(RequestContext::fromGlobals($this->urlQuery));
+        return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
+            || $this->getNotFoundHandler()->respond(RequestContext::fromGlobals($this->urlQuery));
     }
 
     /**
@@ -318,19 +276,7 @@ class Standalone implements DistributorInterface
      */
     public function dispatch(string $urlQuery): bool
     {
-        // Guard: worker-only fast path; without it a direct dispatch() call could skip the
-        // lifecycle (initialize → matchRoute) that registers routes and middleware.
-        if (!\defined('WORKER_MODE') || !WORKER_MODE) {
-            throw new ConfigurationException(
-                'Standalone::dispatch() is restricted to worker mode. Use matchRoute() for standard requests.',
-            );
-        }
-
-        if (!$this->coreInitialized) {
-            throw new ConfigurationException(
-                'Core not initialized. The full module lifecycle (matchRoute) must complete before worker dispatch.',
-            );
-        }
+        $this->assertDispatchable('Standalone::dispatch');
 
         // Already tidied by main.php's worker handler (non-empty, '/'-normalised): no PathUtil::tidy().
         $this->urlQuery = $urlQuery;

@@ -192,7 +192,8 @@ final class RequestResolverTest extends TestCase
     {
         $src = (string) \file_get_contents(\dirname(__DIR__) . '/src/library/Razy/Distributor.php');
         $match = \substr($src, \strpos($src, 'public function matchRoute'));
-        $this->assertLessThan(\strpos($match, 'answeredByResolvers()'), \strpos($match, 'notifyReady()'));
+        $this->assertIsInt(\strpos($match, '$this->answeredAroundLifecycle()'));
+        $this->assertLessThan(\strpos($match, 'answeredByResolvers()'), \strpos($match, '$this->answeredAroundLifecycle()'));
         $this->assertLessThan(\strpos($match, '$this->router->matchRoute('), \strpos($match, 'answeredByResolvers()'));
         $dispatch = \substr($src, \strpos($src, 'public function dispatch'));
         $this->assertLessThan(\strpos($dispatch, '$this->router->matchRoute('), \strpos($dispatch, 'answeredByResolvers()'));
