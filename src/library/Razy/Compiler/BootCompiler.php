@@ -73,9 +73,8 @@ final class BootCompiler
     /** env RAZY_COMPILE_TRUST=1 skips the stat fingerprint (pure deploy discipline). */
     private const TRUST_ENV = 'RAZY_COMPILE_TRUST';
 
-    private function __construct()
+    private function __construct() // static surface only
     {
-        // static surface only
     }
 
     /**
@@ -511,9 +510,7 @@ final class BootCompiler
         return \defined('RAZY_VERSION') ? RAZY_VERSION : 'unversioned';
     }
 
-    /**
-     * The module middleware of __onInit. What __onLoad adds is left out: a replay runs __onLoad, so it would run twice.
-     */
+    /** The module middleware of __onInit. What __onLoad adds is left out: a replay runs __onLoad, so it would run twice. */
     private static function dumpModuleMiddleware(DistributorInterface $distributor, array &$refusals): array
     {
         $out = [];
@@ -535,23 +532,26 @@ final class BootCompiler
     }
 
     /**
-     * Replay rebuilds middleware with `new $class()` — a middleware whose
-     * constructor demands arguments cannot ride the artifact. Probe it at
-     * compile time with pure reflection (no instantiation, zero side
-     * effects) so the dist is REFUSED here instead of exploding at replay.
+     * Replay rebuilds middleware with `new $class()`. One that needs constructor arguments, or whose state differs
+     * from a fresh instance (an optional argument, a setter), would replay as a weaker gate: REFUSED here. The state
+     * check builds one instance, as every replay does; state that cannot be serialized refuses too.
      */
     private static function defaultConstructible(object $mw, array &$refusals, string $where): bool
     {
         $class = \get_class($mw);
         $ctor = (new ReflectionClass($class))->getConstructor();
+        $why = $ctor !== null && $ctor->getNumberOfRequiredParameters() > 0 ? 'requires constructor arguments (replay rebuilds with none)' : null;
 
-        if ($ctor !== null && $ctor->getNumberOfRequiredParameters() > 0) {
-            $refusals[] = "{$where}: middleware {$class} requires constructor arguments (replay rebuilds with none)";
-
-            return false;
+        try {
+            $why ??= \serialize($mw) === \serialize(new $class()) ? null : 'carries state that `new ' . $class . '()` does not rebuild';
+        } catch (Throwable) {
+            $why = 'carries state that cannot be compared with `new ' . $class . '()`';
+        }
+        if ($why !== null) {
+            $refusals[] = "{$where}: middleware {$class} {$why}";
         }
 
-        return true;
+        return $why === null;
     }
 
     /**

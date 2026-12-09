@@ -131,7 +131,7 @@
     <p>Get the module's <code>ThreadManager</code> for spawning background processes. See <a href="thread.html">Thread &amp; ThreadManager</a>.</p>
 
     <h3 id="middleware"><code>middleware(MiddlewareInterface|Closure ...$middleware): static</code></h3>
-    <p>Register one or more middleware at module level. Middleware run on every route handled by this module. Call it in <code>__onLoad</code>, or in <code>__onInit</code> for a class that needs no constructor arguments: a compiled boot does not re-run <code>__onInit</code>, so <code>php Razy.phar compile</code> refuses a closure registered there.</p>
+    <p>Register one or more middleware at module level. Middleware run on every route handled by this module. Call it in <code>__onLoad</code>, or in <code>__onInit</code> for a class built as <code>new X()</code> and not configured afterwards: a compiled boot does not re-run <code>__onInit</code>, so <code>php Razy.phar compile</code> refuses anything else registered there.</p>
     <pre><code><span class="hl-kw">use</span> <span class="hl-cls">Razy\Middleware\MiddlewareInterface</span>;
 
 <span class="hl-cmt">// Class-based middleware</span>

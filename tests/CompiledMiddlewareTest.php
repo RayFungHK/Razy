@@ -55,6 +55,24 @@ final class CompiledMiddlewareTest extends TestCase
                 {
                 }
             }
+            class OptionGate extends PlainGate
+            {
+                public function __construct(private bool $strict = false)
+                {
+                }
+
+                public function strict(): static
+                {
+                    $this->strict = true;
+
+                    return $this;
+                }
+
+                public function handle(array $context, Closure $next): mixed
+                {
+                    return $this->strict ? parent::handle($context, $next) : $next($context);
+                }
+            }
         }
 
         return new class() extends Controller {
@@ -91,6 +109,8 @@ final class CompiledMiddlewareTest extends TestCase
             $rows["{$kind}: closure"] = [$standalone, self::CLOSURE, 'closure module middleware'];
             $rows["{$kind}: constructor arguments"] = [$standalone, "new ArgumentGate('x')", 'middleware ArgumentGate requires constructor arguments'];
             $rows["{$kind}: one of several"] = [$standalone, 'new PlainGate(), ' . self::CLOSURE, 'closure module middleware'];
+            $rows["{$kind}: optional constructor argument"] = [$standalone, 'new OptionGate(strict: true)', 'middleware OptionGate carries state'];
+            $rows["{$kind}: configured after construction"] = [$standalone, '(new OptionGate())->strict()', 'middleware OptionGate carries state'];
         }
 
         return $rows;
@@ -107,6 +127,7 @@ final class CompiledMiddlewareTest extends TestCase
             $rows["{$kind}: plain class in __onLoad"] = [$standalone, '__onLoad', 'new PlainGate()'];
             $rows["{$kind}: closure in __onLoad"] = [$standalone, '__onLoad', self::CLOSURE];
             $rows["{$kind}: constructor arguments in __onLoad"] = [$standalone, '__onLoad', "new ArgumentGate('x')"];
+            $rows["{$kind}: optional constructor argument in __onLoad"] = [$standalone, '__onLoad', 'new OptionGate(strict: true)'];
         }
 
         return $rows;
@@ -118,6 +139,24 @@ final class CompiledMiddlewareTest extends TestCase
     public static function kinds(): array
     {
         return ['dist' => [false], 'standalone' => [true]];
+    }
+
+    /**
+     * The other registrations no artifact can carry. A resolver and an identity are gates too.
+     *
+     * @return array<string, array{string, string, int}> Agent call, the call's name, status of /shut
+     */
+    public static function closureRegistrations(): array
+    {
+        $shut = "'/shut' === \$_SERVER['REQUEST_URI']";
+
+        return [
+            'resolveRequest' => ["\$agent->resolveRequest(fn (\$request) => {$shut} ? new Razy\\Http\\Response(403, 'no') : null);", 'resolveRequest', 403],
+            'identity' => ['$agent->identity(fn (array $context) => null);', 'identity', 401],
+            'addAuthzAbility' => ["\$agent->addAuthzAbility('other', fn (array \$context): bool => true);", 'addAuthzAbility', 200],
+            'onAuthzDenied' => ['$agent->onAuthzDenied(function ($refusal): void {});', 'onAuthzDenied', 200],
+            'addHealthCheck' => ["\$agent->addHealthCheck('db', fn (): bool => true);", 'addHealthCheck', 200],
+        ];
     }
 
     #[DataProvider('notReplayable')]
@@ -162,6 +201,41 @@ final class CompiledMiddlewareTest extends TestCase
         self::assertSame(1, $code, $output);
         self::assertStringContainsString('closure module middleware', $output);
         self::assertSame([], $this->artifacts());
+    }
+
+    #[DataProvider('closureRegistrations')]
+    public function testAClosureRegistrationInOnInitRefusesTheCompile(string $call, string $name, int $shut): void
+    {
+        $this->installCalls('__onInit', $call);
+
+        [$code, $output] = $this->compile(false);
+
+        self::assertSame(1, $code, $output);
+        self::assertStringContainsString("acme/hello: {$name}() in __onInit", $output);
+        self::assertSame([], $this->artifacts());
+        self::assertSame([$shut, 200], $this->serve(['/shut', '/open']), 'the full boot keeps the gate');
+    }
+
+    #[DataProvider('closureRegistrations')]
+    public function testAClosureRegistrationInOnLoadHoldsUnderACompiledBoot(string $call, string $name, int $shut): void
+    {
+        $this->installCalls('__onLoad', $call);
+
+        [$code, $output] = $this->compile(false);
+
+        self::assertSame(0, $code, $output);
+        @\unlink($this->root . '/log');
+        self::assertSame([$shut, 200], $this->serve(['/shut', '/open']));
+        self::assertSame(0, $this->logged('init')['init'], 'the boot was the compiled one');
+    }
+
+    /** `/shut` asks for the ability `member`, which every signed-in user has; `/open` asks for nothing. */
+    private function installCalls(string $hook, string $call): void
+    {
+        $routes = "\$agent->addRoute('/shut', (new Razy\\Route('page'))->can('member'));";
+        $controller = \str_replace("\$agent->addRoute('/shut', 'page');", $routes, self::CONTROLLER);
+        $controller = \str_replace('/* __onLoad */', "\$agent->addAuthzAbility('member', fn (array \$context): bool => true); /* __onLoad */", $controller);
+        $this->installDist(\str_replace("/* {$hook} */", $call, $controller), self::HANDLERS, ['compiled_boot' => true]);
     }
 
     private function install(bool $standalone, string $hook, string $middleware): void

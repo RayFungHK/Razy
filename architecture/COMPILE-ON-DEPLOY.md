@@ -56,8 +56,11 @@ captures that assembly once and the runtime replays it verbatim.
   dropped. Compilation is REFUSED, offender by offender, for: closure
   listeners/observers/middleware/handlers, `await()` runtime callbacks, shadow
   routes (cross-module target references), non-serializable `contain()` payloads
-  or module.php values, and middleware that `new $class()` cannot rebuild
-  (reflection-probed at compile, zero side effects). Module middleware is judged
+  or module.php values, middleware that `new $class()` cannot rebuild to the
+  same state (required or optional constructor arguments, later configuration;
+  compile builds one instance to compare), and the closure registrations of
+  `__onInit` that no artifact carries (`identity`, `resolveRequest`,
+  `addAuthzAbility`, `onAuthzDenied`, `addHealthCheck`, `onNotFound`). Module middleware is judged
   only when `__onInit` registered it: what `__onLoad` registers runs live on every
   boot, so it may be anything and is not in the artifact. `compile` removes the
   previous artifact first, so a refused compile means the full boot.

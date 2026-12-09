@@ -74,8 +74,10 @@ Middleware runs in **three levels**: module-global → group → route
 workers reuse the process.
 
 A compiled boot (`'compiled_boot' => true`) does not re-run `__onInit`. Module middleware registered
-there is replayed as `new $class()`, so `php Razy.phar compile` refuses a closure, or a class that
-needs constructor arguments, in `__onInit`. Register those in `__onLoad`, which runs on every boot.
+there is replayed as `new $class()`, so `php Razy.phar compile` refuses a closure, or an object that
+`new $class()` does not rebuild (constructor arguments, later configuration), in `__onInit`. Register
+those in `__onLoad`, which runs on every boot, together with `identity()`, `resolveRequest()`,
+`addAuthzAbility()`, `onAuthzDenied()` and `addHealthCheck()`: `compile` refuses these in `__onInit` too.
 
 ### Prefix routes, exact routes and the not-found answer (RZ-56)
 
