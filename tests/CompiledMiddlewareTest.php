@@ -231,6 +231,21 @@ final class CompiledMiddlewareTest extends TestCase
         self::assertSame([], $this->artifacts());
     }
 
+    public function testARecompileRetiresTheArtifactOfADistNamedOtherThanItsFolder(): void
+    {
+        $config = ['dist' => 'other', 'compiled_boot' => true];
+        $this->installDist(\str_replace('/* __onLoad */', '$agent->middleware(' . self::CLOSURE . ');', self::CONTROLLER), self::HANDLERS, $config);
+        self::assertSame(0, $this->compile(false)[0]);
+        self::assertSame(['other@_.php'], \array_map(\basename(...), $this->artifacts()));
+        $this->installDist(\str_replace('/* __onInit */', '$agent->middleware(' . self::CLOSURE . ');', self::CONTROLLER), self::HANDLERS, $config);
+
+        [$code, $output] = $this->compile(false, ['RAZY_COMPILE_TRUST' => '1']);
+
+        self::assertSame(1, $code, $output);
+        self::assertStringContainsString('closure module middleware', $output);
+        self::assertSame([], $this->artifacts());
+    }
+
     #[DataProvider('closureRegistrations')]
     public function testAClosureRegistrationInOnInitRefusesTheCompile(string $call, string $name, int $shut): void
     {

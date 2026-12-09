@@ -207,9 +207,10 @@ return function () {
     }
 
     // --- Compile: boot twice, compare dumps, refuse loudly, write once ---
-    $retire(BootCompiler::artifactPath($distCode, (string) $tag));
     try {
         $distributor = new Distributor($distCode, $tag);
+        // The artifact is filed under dist.php's 'dist', which need not be the folder name.
+        $retire(BootCompiler::artifactPath($distributor->getCode(), $distributor->getTag()));
         $distributor->initialize();
         $dumpA = BootCompiler::dump($distributor);
     } catch (Throwable $e) {
@@ -259,7 +260,7 @@ return function () {
     };
 
     if ($sig($legacyRoutes) !== $sig($replayRoutes)) {
-        BootCompiler::clear($distCode); // never leave a misfiring artifact behind
+        BootCompiler::clear($distributor->getCode()); // never leave a misfiring artifact behind
         $this->writeLineLogging('{@c:red}[REFUSED]{@reset} compiled replay diverged from the legacy boot — artifact discarded.', true);
         $this->writeLineLogging('  legacy routes: ' . \count($legacyRoutes) . '   replay routes: ' . \count($replayRoutes), true);
         exit(1);

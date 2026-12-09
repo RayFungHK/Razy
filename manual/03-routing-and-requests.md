@@ -78,6 +78,9 @@ there is replayed as `new $class()`, so `php Razy.phar compile` refuses a closur
 `new $class()` does not rebuild (constructor arguments, later configuration), in `__onInit`. Register
 those in `__onLoad`, which runs on every boot, together with `identity()`, `resolveRequest()`,
 `addAuthzAbility()`, `onAuthzDenied()` and `addHealthCheck()`: `compile` refuses these in `__onInit` too.
+`compile` runs on the command line and can refuse only what it sees there: a registration that
+`__onInit` makes only for web requests (under `if (WEB_MODE)`, say) passes the compile and is missing
+from the compiled boot. Make such a registration in `__onLoad`.
 
 ### Prefix routes, exact routes and the not-found answer (RZ-56)
 

@@ -79,7 +79,7 @@ trait PharInstallTrait
         $module = $this->root . '/sites/demo/acme/hello';
         $this->writeModule($module . '/default', 'hello', $controller, $handlers);
         \file_put_contents($this->root . '/sites.inc.php', "<?php\nreturn ['domains' => ['localhost' => ['/' => 'demo']], 'alias' => []];\n");
-        \file_put_contents($this->root . '/sites/demo/dist.php', '<?php return ' . \var_export(['dist' => 'demo', 'modules' => ['*' => ['acme/hello' => 'default']]] + $config, true) . ';');
+        \file_put_contents($this->root . '/sites/demo/dist.php', '<?php return ' . \var_export($config + ['dist' => 'demo', 'modules' => ['*' => ['acme/hello' => 'default']]], true) . ';');
         \file_put_contents($module . '/module.php', "<?php\nreturn ['module_code' => 'acme/hello', 'author' => 'test', 'description' => 'test'];\n");
         \file_put_contents($module . '/default/package.php', "<?php\nreturn ['alias' => 'hello'];\n");
     }

@@ -505,7 +505,7 @@ class Agent
      * Module-level middleware runs after global middleware but before
      * route-level middleware. Call this in __onLoad, or in __onInit for a class
      * built as `new X()` and not configured afterwards: a compiled boot does
-     * not re-run __onInit, so `compile` refuses anything else registered there.
+     * not re-run __onInit, so `compile` refuses what else it sees there (web-only: __onLoad).
      *
      * Example:
      * ```php
