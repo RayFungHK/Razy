@@ -6,6 +6,8 @@ process with the same DSN and credentials were therefore one server session:
 
 - one instance's `BEGIN`, `COMMIT` or `ROLLBACK` acted on another's open transaction, and releasing one instance rolled
   that transaction back;
+- on PostgreSQL, an instance that connected while another's transaction was in the failed state rolled it back, and the
+  other's next writes were committed one by one;
 - `SET` values, temporary tables and session advisory locks were shared, so a lock did not exclude the other instance;
 - settings, temporary tables and session locks reached the next request of that process. An open transaction did not:
   PDO rolls it back when the request ends.
@@ -34,6 +36,7 @@ Find every place where one component works inside a transaction that another one
   $db->connectWithDriver('pgsql', ['persistent' => true] + $config);
   ```
 
+  Every effect listed above comes back with it, for these connections.
   The deprecated `Database::connect()` has no opt-in; use `connectWithDriver()`.
 
 ## Cost

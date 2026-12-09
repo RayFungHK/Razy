@@ -12,6 +12,7 @@
 namespace Razy\Tests;
 
 use PDO;
+use PDOException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Razy\Database;
@@ -142,6 +143,41 @@ final class DatabaseReconnectTest extends TestCase
         $owner->rollback();
     }
 
+    /**
+     * On a shared session the connect's own SET fails inside the aborted
+     * transaction, and freeing that PDO rolls it back: the caller's next write
+     * would then commit on its own.
+     */
+    public function testConnectingDuringAnAbortedTransactionLeavesItAborted(): void
+    {
+        $caller = $this->pgsql();
+        $pdo = $caller->getDBAdapter();
+        $table = 'rz_session_' . \bin2hex(\random_bytes(4));
+        $pdo->exec("CREATE TABLE {$table} (id int)");
+        $write = static function (string $sql) use ($pdo): ?string {
+            try {
+                $pdo->exec($sql);
+
+                return null;
+            } catch (PDOException $e) {
+                return (string) $e->getCode();
+            }
+        };
+
+        try {
+            $caller->beginTransaction();
+            $this->assertSame('22012', $write('SELECT 1/0'));
+            $this->pgsql();
+
+            $this->assertSame('25P02', $write("INSERT INTO {$table} VALUES (1)"), 'the write must not leave the aborted transaction');
+            $caller->rollback();
+            $this->assertSame([], $this->ids($caller, $table));
+        } finally {
+            $pdo->exec('ROLLBACK');
+            $pdo->exec("DROP TABLE IF EXISTS {$table}");
+        }
+    }
+
     public function testSettingsAndAdvisoryLocksStayWithTheirInstance(): void
     {
         $owner = $this->pgsql();
@@ -156,17 +192,24 @@ final class DatabaseReconnectTest extends TestCase
         $this->assertFalse($this->scalar($other, "SELECT pg_try_advisory_lock({$key})"), 'a lock must exclude the other instance');
     }
 
+    /**
+     * Releasing and connecting again in one process is what the next request
+     * of that process does: PDO keeps persistent links per process.
+     */
     public function testNothingIsCarriedToTheNextConnection(): void
     {
         $first = $this->pgsql();
         $default = $this->scalar($first, 'SHOW TIME ZONE');
         $pid = $this->scalar($first, 'SELECT pg_backend_pid()');
         $first->setTimezone('Pacific/Chatham');
+        $this->scalar($first, 'SELECT pg_advisory_lock(' . \random_int(1, 2147483647) . ')');
         unset($first);
 
         $next = $this->pgsql();
         $this->assertNotSame($pid, $this->scalar($next, 'SELECT pg_backend_pid()'));
         $this->assertSame($default, $this->scalar($next, 'SHOW TIME ZONE'));
+        $locks = $this->scalar($next, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()");
+        $this->assertSame(0, (int) $locks, 'a session lock must end with its connection');
     }
 
     #[DataProvider('sharedSessionProvider')]

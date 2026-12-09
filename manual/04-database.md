@@ -80,7 +80,8 @@ see a deadlock.
 `'persistent' => true` in the `connectWithDriver()` config, or `Database::fromUrl($url, $name, persistent: true)`,
 opts in to PDO's persistent link on MySQL and PostgreSQL. It saves the connect per request. In return, every
 persistent instance in the process with the same DSN and credentials is **one** session: one can commit or roll
-back another's transaction, releasing one rolls back an open transaction, and settings, temporary tables and
+back another's transaction, releasing one, or connecting one while a PostgreSQL transaction is in the failed state, rolls back that
+transaction, and settings, temporary tables and
 session locks reach the next request. Only the boolean `true` opts in.
 
 Under worker mode ([03 §5](03-routing-and-requests.md)) an instance kept in the registry or in a static property
