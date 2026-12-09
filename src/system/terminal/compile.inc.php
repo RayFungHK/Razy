@@ -207,6 +207,7 @@ return function () {
     }
 
     // --- Compile: boot twice, compare dumps, refuse loudly, write once ---
+    $retire(BootCompiler::artifactPath($distCode, (string) $tag)); // also when the constructor throws
     try {
         $distributor = new Distributor($distCode, $tag);
         // The artifact is filed under dist.php's 'dist', which need not be the folder name.

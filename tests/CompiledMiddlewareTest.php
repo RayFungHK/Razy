@@ -246,6 +246,19 @@ final class CompiledMiddlewareTest extends TestCase
         self::assertSame([], $this->artifacts());
     }
 
+    public function testACompileWhoseDistConfigThrowsLeavesNoOlderArtifactInUse(): void
+    {
+        $this->install(false, '__onLoad', self::CLOSURE);
+        self::assertSame(0, $this->compile(false)[0]);
+        \file_put_contents($this->root . '/sites/demo/dist.php', "<?php throw new RuntimeException('no setting');");
+
+        [$code, $output] = $this->compile(false, ['RAZY_COMPILE_TRUST' => '1']);
+
+        self::assertSame(1, $code, $output);
+        self::assertStringContainsString('no setting', $output);
+        self::assertSame([], $this->artifacts());
+    }
+
     #[DataProvider('closureRegistrations')]
     public function testAClosureRegistrationInOnInitRefusesTheCompile(string $call, string $name, int $shut): void
     {
