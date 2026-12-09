@@ -73,6 +73,20 @@ final class CompiledMiddlewareTest extends TestCase
                     return $this->strict ? parent::handle($context, $next) : $next($context);
                 }
             }
+            class SerializeGate extends OptionGate
+            {
+                public function __serialize(): array
+                {
+                    return [];
+                }
+            }
+            class SleepGate extends OptionGate
+            {
+                public function __sleep(): array
+                {
+                    return [];
+                }
+            }
         }
 
         return new class() extends Controller {
@@ -110,6 +124,8 @@ final class CompiledMiddlewareTest extends TestCase
             $rows["{$kind}: constructor arguments"] = [$standalone, "new ArgumentGate('x')", 'middleware ArgumentGate requires constructor arguments'];
             $rows["{$kind}: one of several"] = [$standalone, 'new PlainGate(), ' . self::CLOSURE, 'closure module middleware'];
             $rows["{$kind}: optional constructor argument"] = [$standalone, 'new OptionGate(strict: true)', 'middleware OptionGate carries state'];
+            $rows["{$kind}: state hidden by __serialize"] = [$standalone, 'new SerializeGate(strict: true)', 'middleware SerializeGate carries state'];
+            $rows["{$kind}: state hidden by __sleep"] = [$standalone, 'new SleepGate(strict: true)', 'middleware SleepGate carries state'];
             $rows["{$kind}: configured after construction"] = [$standalone, '(new OptionGate())->strict()', 'middleware OptionGate carries state'];
         }
 

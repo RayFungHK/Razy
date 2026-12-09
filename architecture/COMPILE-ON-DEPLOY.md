@@ -52,8 +52,9 @@ captures that assembly once and the runtime replays it verbatim.
   side-indexes stay consistent by construction), routes load with their dumped
   scalars and re-linked Module objects, `__onLoad`/`__onRequire` stages run
   UNCHANGED. `__onInit` is not re-run; its recorded output stands in.
-- **The refusals** — data cannot carry everything, and nothing is ever silently
-  dropped. Compilation is REFUSED, offender by offender, for: closure
+- **The refusals** — data cannot carry everything. What compile cannot see
+  (static or global state set in `__onInit`, registrations made only for a web
+  request) is not replayed: do that in `__onLoad`. Compilation is REFUSED, offender by offender, for: closure
   listeners/observers/middleware/handlers, `await()` runtime callbacks, shadow
   routes (cross-module target references), non-serializable `contain()` payloads
   or module.php values, middleware that `new $class()` cannot rebuild to the
