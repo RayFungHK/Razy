@@ -223,14 +223,12 @@ class Module implements ModuleInterface
     }
 
     /**
-     * COMPILE-ON-DEPLOY (M2): replay a recorded declaration table (see
-     * dumpDeclarations) — the controller is built (opcache-hot include, no
-     * __onInit), every table re-registered through its real door so side
-     * tables (registry listener index etc.) stay consistent by
-     * construction.
+     * COMPILE-ON-DEPLOY (M2): replay a recorded declaration table (no __onInit);
+     * enters Processing first so library/ classes autoload during buildController().
      */
     public function applyDeclarations(array $decl): void
     {
+        $this->standby();
         $this->buildController();
 
         foreach ($decl['api'] ?? [] as $command => $path) {

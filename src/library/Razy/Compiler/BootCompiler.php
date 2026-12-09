@@ -69,7 +69,7 @@ use Throwable;
 final class BootCompiler
 {
     /** Artifact schema + replay-semantics id; bump on ANY shape change. */
-    public const SCHEMA = 'compiled-boot-4';
+    public const SCHEMA = 'compiled-boot-5';
 
     /** env RAZY_COMPILE_TRUST=1 skips the stat fingerprint (pure deploy discipline). */
     private const TRUST_ENV = 'RAZY_COMPILE_TRUST';
@@ -317,9 +317,8 @@ final class BootCompiler
 
     /**
      * Capture every declaration the compiled replay must reproduce.
-     * Called at compile time on a fully-initialized distributor.
      *
-     * @return array{modules: array, routes: array, named: array, module_middleware: array}
+     * @return array{modules: array, queue_order: list<string>, routes: array, scripts: array, named: array, module_middleware: array}
      *
      * @throws ConfigurationException listing EVERY uncompilable item
      */
@@ -334,25 +333,16 @@ final class BootCompiler
 
         foreach ($distributor->getRegistry()->getModules() as $code => $module) {
             $decl = $module->dumpDeclarations();
-
             foreach ($decl['_refusals'] as $what) {
                 $refusals[] = "{$code}: {$what}";
             }
             unset($decl['_refusals']);
 
-            // Replay feeds the Module constructor the manifest array the
-            // scanner handed it (module.php for multisite, the synthesized
-            // array for standalone) — read straight off the live ModuleInfo,
-            // so replay reconstructs byte-identical module shells and the
-            // ModuleInfo validation re-runs on the same input a legacy boot
-            // would have read. (getRawConfig is the single source for both
-            // modes; no extra require / no folder-shape assumption.)
+            // Replay feeds ModuleInfo the raw manifest array from the live module.
             $moduleConfig = $module->getModuleInfo()->getRawConfig();
             try {
                 \serialize($moduleConfig);
             } catch (Throwable) {
-                // the manifest is meant to be a plain array; anything carrying
-                // runtime objects refuses, never truncates.
                 $refusals[] = "{$code}: module manifest carries non-serializable values";
 
                 continue;
@@ -365,43 +355,35 @@ final class BootCompiler
                 'standalone' => $module->getModuleInfo()->isStandalone(),
                 'config' => $moduleConfig,
             ];
-
             $modules[$code] = $decl;
         }
 
-        // Route table: getRoutes() rows carry the live Module object and
-        // sometimes a Route entity — reduce both to data (and REFUSE
-        // anything data cannot carry).
+        // Route table: reduce Module/Route objects to plain data; refuse anything uncompilable.
         $routes = [];
         foreach ($distributor->getRouter()->getRoutes() as $key => $row) {
+            if (isset($row['target'])) {
+                $refusals[] = "shadow route {$key}: cross-module target reference";
+            }
             $path = $row['path'];
 
             if ($path instanceof Route) {
                 $spec = self::dumpRoute($path, $key, $refusals);
                 if ($spec === null) {
-                    continue; // refusal already recorded
+                    continue;
                 }
                 $row['path'] = ['__route' => $spec];
             } elseif ($path instanceof Closure) {
                 $refusals[] = "route {$key}: closure handler";
-                unset($row);
 
                 continue;
             }
 
-            $row['module'] = $row['module_code'] ?? $row['module']->getModuleInfo()->getCode(); // replay re-links by code (lazy rows carry no module_code column)
+            $row['module'] = $row['module_code'] ?? $row['module']->getModuleInfo()->getCode();
             unset($row['target']);
             $routes[$key] = $row;
         }
 
-        // Shadow routes reference Module objects — refuse for M1 honesty.
-        foreach ($distributor->getRouter()->getRoutes() as $key => $row) {
-            if (isset($row['target'])) {
-                $refusals[] = "shadow route {$key}: cross-module target reference";
-            }
-        }
-
-        // Before the check below: it adds refusals of its own.
+        $scripts = self::dumpScripts($distributor);
         $moduleMiddleware = self::dumpModuleMiddleware($distributor, $refusals);
 
         if ($refusals !== []) {
@@ -416,6 +398,7 @@ final class BootCompiler
             'modules' => $modules,
             'queue_order' => \array_keys($distributor->getRegistry()->getQueue()),
             'routes' => $routes,
+            'scripts' => $scripts,
             'named' => $distributor->getRouter()->getNamedRoutes(),
             'module_middleware' => $moduleMiddleware,
         ];
@@ -509,6 +492,18 @@ final class BootCompiler
     private static function frameworkVersion(): string
     {
         return \defined('RAZY_VERSION') ? RAZY_VERSION : 'unversioned';
+    }
+
+    /** CLI script routes: replace live Module objects with module codes for replay. */
+    private static function dumpScripts(DistributorInterface $distributor): array
+    {
+        $scripts = [];
+        foreach ($distributor->getRouter()->getScripts() as $key => $row) {
+            $row['module'] = $row['module_code'] ?? $row['module']->getModuleInfo()->getCode();
+            $scripts[$key] = $row;
+        }
+
+        return $scripts;
     }
 
     /** The module middleware of __onInit. What __onLoad adds is left out: a replay runs __onLoad, so it would run twice. */

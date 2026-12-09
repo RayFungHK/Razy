@@ -380,7 +380,7 @@ if (WEB_MODE) {
         // Validate CLI command name — only allow alphanumeric, dash, underscore
         if (!\preg_match('/^[a-zA-Z][a-zA-Z0-9_-]*$/', $command)) {
             echo Terminal::COLOR_RED . '[Error] Invalid command name.' . Terminal::COLOR_DEFAULT . PHP_EOL;
-            return false;
+            exit(1);
         }
 
         $parameters = [];  // Parsed named parameters (flags and key-value pairs)
@@ -393,7 +393,7 @@ if (WEB_MODE) {
                 if (!$systemPath || !\is_dir($systemPath)) {
                     echo Terminal::COLOR_RED . '[Error] The location is not a valid directory.' . Terminal::COLOR_DEFAULT . PHP_EOL;
 
-                    return false;
+                    exit(1);
                 }
                 // Remove -f and its associated value so they are not passed to the command
                 unset($argv[$index], $argv[$index + 1]);
@@ -441,13 +441,14 @@ if (WEB_MODE) {
                         : '';
                     echo Terminal::COLOR_RED . "[Error] Command '" . $command . "' is not available." . $hint . Terminal::COLOR_DEFAULT . PHP_EOL;
 
-                    return true;
+                    exit(1);
                 }
 
                 (new Terminal($command))->run($closure, $argv, $parameters);
             } catch (Throwable $e) {
-                // Print the error in red and exit gracefully
-                echo PHP_EOL . Terminal::COLOR_RED . $e->getMessage() . Terminal::COLOR_DEFAULT . PHP_EOL;
+                // Print the error in red to stderr and exit non-zero
+                Error\ErrorRenderer::writeCli(PHP_EOL . Terminal::COLOR_RED . $e->getMessage() . Terminal::COLOR_DEFAULT . PHP_EOL);
+                exit(1);
             }
 
             return true;
@@ -455,6 +456,7 @@ if (WEB_MODE) {
 
         // Unknown command — notify the user
         echo Terminal::COLOR_RED . '[Error] Command ' . $command . ' is not available.' . Terminal::COLOR_DEFAULT . PHP_EOL;
+        exit(1);
     }
 }
 // __HALT_COMPILER() marks the end of PHP code and the start of the phar stub data.

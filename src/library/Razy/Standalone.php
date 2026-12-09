@@ -14,6 +14,7 @@
 
 namespace Razy;
 
+use Closure;
 use Razy\Asset\Assets;
 use Razy\Compiler\BootCompiler;
 use Razy\Contract\ContainerInterface;
@@ -31,6 +32,7 @@ use Razy\Module\ModuleStatus;
 use Razy\Template\IncludeResolver;
 use Razy\Util\PathUtil;
 use Throwable;
+use WeakReference;
 
 /**
  * Class Standalone.
@@ -89,6 +91,8 @@ class Standalone implements DistributorInterface
     /** RZ-13: readiness checks answered at /_razy/ready ($agent->addHealthCheck()) */
     private HealthRegistry $healthChecks;
 
+    private ?Closure $autoloader = null;
+
     /**
      * Standalone constructor.
      *
@@ -105,6 +109,13 @@ class Standalone implements DistributorInterface
             fn (): array => Assets::moduleRoots($this->registry->getModules()),
             fn (): string => $this->getSiteURL(),
         );
+    }
+
+    public function __destruct()
+    {
+        if ($this->autoloader !== null) {
+            \spl_autoload_unregister($this->autoloader);
+        }
     }
 
     /**
@@ -204,6 +215,7 @@ class Standalone implements DistributorInterface
      */
     public function initialize(bool $initialOnly = false): static
     {
+        $this->registerAutoloader();
         $modules = &$this->registry->getModulesRef();
 
         // COMPILE-ON-DEPLOY (M2, standalone arm): the artifact's existence IS
@@ -460,13 +472,22 @@ class Standalone implements DistributorInterface
      * loadModule() before initialize() already sit in the registry as
      * Pending shells — applyDeclarations finishes them, never duplicates.
      */
+    private function registerAutoloader(): void
+    {
+        if ($this->autoloader !== null) {
+            return;
+        }
+        $self = WeakReference::create($this);
+        \spl_autoload_register($this->autoloader = static function (string $className) use ($self): void {
+            $self->get()?->autoload($className);
+        });
+    }
+
     private function assembleCompiled(array $boot, array &$modules): void
     {
         foreach ($boot['modules'] as $code => $decl) {
             $m = $decl['manifest'];
-            $module = $modules[$code] ?? new Module($this, $m['folder'], $m['config'], $m['version'], $m['shared'], $m['standalone'] ?? true);
-            $module->applyDeclarations($decl);
-            $modules[$code] = $module;
+            $modules[$code] ??= new Module($this, $m['folder'], $m['config'], $m['version'], $m['shared'], $m['standalone'] ?? true);
         }
 
         $order = $boot['queue_order'] ?? \array_keys($boot['modules']);
@@ -475,10 +496,12 @@ class Standalone implements DistributorInterface
             if ($module === null || $module->getStatus() === ModuleStatus::Disabled) {
                 continue;
             }
+            $module->applyDeclarations($boot['modules'][$code]);
             $this->registry->enqueue($code, $module);
         }
 
         $this->router->loadCompiled($boot['routes'], $modules);
+        $this->router->loadCompiledScripts($boot['scripts'] ?? [], $modules);
         $this->router->loadCompiledNames($boot['named']);
         $this->router->loadCompiledMiddleware($boot['module_middleware']);
     }

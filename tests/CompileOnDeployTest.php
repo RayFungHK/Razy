@@ -189,6 +189,14 @@ return new class(null) extends Controller {
         ];
 
         $dispatcher->loadCompiled($rows, ['test/TestModule' => $module]);
+        $dispatcher->loadCompiledScripts([
+            '/testmod/sync/' => [
+                'module' => 'test/TestModule',
+                'path' => 'cli/sync',
+                'route' => 'sync',
+                'type' => 'script',
+            ],
+        ], ['test/TestModule' => $module]);
         $dispatcher->loadCompiledNames(['x-route' => 'GET:/x/']);
 
         $routes = $dispatcher->getRoutes();
@@ -201,6 +209,12 @@ return new class(null) extends Controller {
         self::assertSame(['k' => 1], $row['path']->getData());
         self::assertTrue($row['path']->isExact(), 'RZ-56: an exact route replays exact');
         self::assertSame(['x-route' => 'GET:/x/'], $dispatcher->getNamedRoutes());
+
+        $scripts = $dispatcher->getScripts();
+        self::assertArrayHasKey('/testmod/sync/', $scripts);
+        self::assertSame($module, $scripts['/testmod/sync/']['module']);
+        self::assertSame('cli/sync', $scripts['/testmod/sync/']['path']);
+        self::assertSame('script', $scripts['/testmod/sync/']['type']);
     }
 
     // ── artifact naming / fingerprint / usability ─────────────────────────
@@ -245,16 +259,16 @@ return new class(null) extends Controller {
 
         BootCompiler::clear('unittest-dist'); // no leftovers from earlier runs
 
-        $dump = ['modules' => [], 'queue_order' => [], 'routes' => [], 'named' => [], 'module_middleware' => []];
+        $dump = ['modules' => [], 'queue_order' => [], 'routes' => [], 'scripts' => [], 'named' => [], 'module_middleware' => []];
         $artifact = BootCompiler::write($distMock, $dump);
         $this->sweep[] = $artifact;
 
         $data = BootCompiler::usableData($distMock);
         self::assertIsArray($data, 'a fresh artifact with a matching fingerprint is usable');
-        self::assertSame('compiled-boot-4', $data['schema']);
+        self::assertSame('compiled-boot-5', $data['schema']);
 
         $oldData = $data;
-        $oldData['schema'] = 'compiled-boot-3';
+        $oldData['schema'] = 'compiled-boot-4';
         \file_put_contents($artifact, '<?php return ' . \var_export($oldData, true) . ';');
         self::assertNull(BootCompiler::usableData($distMock), 'an older schema must fall back even with the current fingerprint');
         BootCompiler::write($distMock, $dump);
