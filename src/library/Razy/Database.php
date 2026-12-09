@@ -1011,8 +1011,8 @@ class Database implements DatabaseInterface
         if (!$this->transaction) {
             throw new TransactionException('Cannot manage transactions: no database connection established.');
         }
-        if ($toBegin && $this->transaction->leftOnALostLink($this->driver)) {
-            $this->recoverConnection();
+        if ($toBegin && $this->transaction->leftOnALostLink($this->driver) && !$this->recoverConnection()) {
+            throw new TransactionException('Cannot begin: the database link is lost and a new one could not be opened.');
         }
     }
 

@@ -577,6 +577,33 @@ final class DatabaseReconnectTest extends TestCase
         }
     }
 
+    public function testAFailedReconnectIsReportedAsALostLinkAndTriedAgain(): void
+    {
+        $this->onALosableLink(function (Database $db, LosableDriver $driver): void {
+            $db->beginTransaction();
+            $driver->lose();
+
+            try {
+                $db->rollback();
+                $this->fail('the rollback cannot reach the server');
+            } catch (TransactionException) {
+            }
+            $driver->unreachable = true;
+
+            try {
+                $db->beginTransaction();
+                $this->fail('no link to begin on');
+            } catch (TransactionException $e) {
+                $this->assertStringContainsString('link is lost', $e->getMessage());
+            }
+            $driver->unreachable = false;
+            $db->beginTransaction();
+            $db->commit();
+
+            $this->assertSame(2, $driver->reconnects);
+        });
+    }
+
     private function assertDuplicateKeyIsReported(Database $db, string $table, int $id): void
     {
         $db->beginTransaction();

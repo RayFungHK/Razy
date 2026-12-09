@@ -18,6 +18,9 @@ final class LosableDriver extends SQLite
 {
     public int $reconnects = 0;
 
+    /** The server stays away: every reconnect fails. */
+    public bool $unreachable = false;
+
     private string $path = '';
 
     public function connect(array $config): bool
@@ -57,7 +60,7 @@ final class LosableDriver extends SQLite
     {
         $this->reconnects++;
 
-        return $this->connect(['path' => $this->path]);
+        return !$this->unreachable && $this->connect(['path' => $this->path]);
     }
 
     public function isConnectionLoss(PDOException $e): bool
