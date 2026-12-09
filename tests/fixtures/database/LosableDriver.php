@@ -31,6 +31,11 @@ final class LosableDriver extends SQLite
                 return $this->lost ? throw self::gone() : parent::prepare($query, $options);
             }
 
+            public function commit(): bool
+            {
+                return $this->lost ? throw self::gone() : parent::commit();
+            }
+
             public function rollBack(): bool
             {
                 return $this->lost ? throw self::gone() : parent::rollBack();

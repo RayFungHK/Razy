@@ -19,7 +19,7 @@ Now:
 
 ## What you may notice
 - **After a lost link inside a transaction** every later statement fails too, until you end the transaction. `rollback()` or
-  `commit()` throws a `TransactionException`, because the server is gone, and the next statement reconnects. Run the whole
+  `commit()` throws a `TransactionException`, because the server is gone, and the next statement, `beginTransaction()` or `transaction()` reconnects. Run the whole
   transaction again. Inside `Database::transaction()` the exception you get is that `TransactionException`. If it was
   `commit()` that failed, the server may already have committed: check before you run the transaction again.
 - **A transaction begun on the PDO itself** does not recover on that instance: connect again, or call

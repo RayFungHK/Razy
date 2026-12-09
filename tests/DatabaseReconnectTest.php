@@ -545,6 +545,38 @@ final class DatabaseReconnectTest extends TestCase
         $this->assertSame($shared, $this->scalar($one, 'SELECT pg_backend_pid()') === $this->scalar($two, 'SELECT pg_backend_pid()'));
     }
 
+    /**
+     * PDO still reports the dead transaction and would refuse to begin another on that link.
+     */
+    public function testANewTransactionStartsAfterALostOneWasEnded(): void
+    {
+        foreach (['rollback', 'commit'] as $end) {
+            foreach (['beginTransaction', 'transaction'] as $begin) {
+                $this->onALosableLink(function (Database $db, LosableDriver $driver) use ($end, $begin): void {
+                    $db->beginTransaction();
+                    $driver->lose();
+
+                    try {
+                        $db->{$end}();
+                        $this->fail("the {$end} cannot reach the server");
+                    } catch (TransactionException) {
+                    }
+                    $write = fn () => $db->prepare('INSERT INTO t VALUES (5)')->query();
+                    if ('transaction' === $begin) {
+                        $db->transaction($write);
+                    } else {
+                        $db->beginTransaction();
+                        $write();
+                        $db->commit();
+                    }
+
+                    $this->assertSame(1, $driver->reconnects);
+                    $this->assertEquals([5], $this->ids($db, 't'));
+                });
+            }
+        }
+    }
+
     private function assertDuplicateKeyIsReported(Database $db, string $table, int $id): void
     {
         $db->beginTransaction();

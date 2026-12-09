@@ -22,6 +22,7 @@
 namespace Razy\Database;
 
 use PDO;
+use PDOException;
 use Razy\Exception\TransactionException;
 use Throwable;
 
@@ -187,6 +188,28 @@ class Transaction
     public function endedWithoutServer(): bool
     {
         return $this->endedWithoutServer;
+    }
+
+    /**
+     * Before a new transaction: a COMMIT or ROLLBACK that failed leaves PDO reporting
+     * the ended one, and PDO refuses to begin another. Ends it, or answers true when
+     * the link is lost and only a new one can (RZ-DB-RETRY).
+     *
+     * @internal Used by Database::ensureTransaction()
+     */
+    public function leftOnALostLink(?Driver $driver): bool
+    {
+        if ($this->level > 0 || !$this->endedWithoutServer || !$this->pdo->inTransaction()) {
+            return false;
+        }
+
+        try {
+            $this->pdo->rollBack();
+        } catch (PDOException $e) {
+            return (bool) $driver?->isConnectionLoss($e);
+        }
+
+        return false;
     }
 
     /**

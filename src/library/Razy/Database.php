@@ -872,7 +872,7 @@ class Database implements DatabaseInterface
      */
     public function beginTransaction(): void
     {
-        $this->ensureTransaction();
+        $this->ensureTransaction(true);
         $this->transaction->begin();
     }
 
@@ -928,7 +928,7 @@ class Database implements DatabaseInterface
      */
     public function transaction(callable $callback): mixed
     {
-        $this->ensureTransaction();
+        $this->ensureTransaction(true);
 
         $this->transaction->begin();
 
@@ -1006,10 +1006,13 @@ class Database implements DatabaseInterface
      *
      * @throws TransactionException If no database connection established
      */
-    private function ensureTransaction(): void
+    private function ensureTransaction(bool $toBegin = false): void
     {
         if (!$this->transaction) {
             throw new TransactionException('Cannot manage transactions: no database connection established.');
+        }
+        if ($toBegin && $this->transaction->leftOnALostLink($this->driver)) {
+            $this->recoverConnection();
         }
     }
 
