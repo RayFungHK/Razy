@@ -22,6 +22,7 @@ use Razy\Util\PathUtil;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use ReflectionClass;
+use Serializable;
 use Throwable;
 
 /**
@@ -541,7 +542,7 @@ final class BootCompiler
         $class = \get_class($mw);
         $ctor = (new ReflectionClass($class))->getConstructor();
         $why = $ctor !== null && $ctor->getNumberOfRequiredParameters() > 0 ? 'requires constructor arguments (replay rebuilds with none)' : null;
-        $why ??= \method_exists($mw, '__serialize') || \method_exists($mw, '__sleep') || $mw instanceof \Serializable ? 'carries state that its own serialization may hide' : null;
+        $why ??= \method_exists($mw, '__serialize') || \method_exists($mw, '__sleep') || $mw instanceof Serializable ? 'carries state that its own serialization may hide' : null;
         try {
             $why ??= \serialize($mw) === \serialize(new $class()) ? null : 'carries state that `new ' . $class . '()` does not rebuild';
         } catch (Throwable) {
