@@ -24,6 +24,9 @@ Now:
   `commit()` that failed, the server may already have committed: check before you run the transaction again.
 - **A transaction begun on the PDO itself** does not recover on that instance: connect again, or call
   `Database::resetInstances()`.
+- **After a `commit()` refused on a live link** (a deferred constraint, a Galera conflict) PDO may still hold the
+  transaction: later statements run inside it and `beginTransaction()` fails. Call `getDBAdapter()->rollBack()`. If the
+  link is lost before that, the instance does not recover: connect again. Before this change the next statement reconnected.
 - **A persistent instance (`'persistent' => true`) that shares the lost link** with another instance's transaction does
   not recover either: connect it again.
 - **In worker mode** an instance whose transaction was never ended keeps failing in later requests. End the transaction
