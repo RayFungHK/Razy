@@ -299,6 +299,10 @@ class Domain
     /**
      * Build a new Distributor, run full lifecycle, cache it, and dispatch.
      *
+     * The cache takes it only when its lifecycle finished, however the route then
+     * ended (an XHR answer, a redirect and a 404 leave by exception). A boot that
+     * failed, or a setup request answered before it, is built again next time.
+     *
      * @param string $distCode Distributor code
      * @param string $tag Distributor tag
      * @param string $urlPath URL path prefix
@@ -316,18 +320,22 @@ class Domain
         string $urlQuery,
         string $cacheKey,
     ): bool {
-        $this->distributor = new Distributor($distCode, $tag, $this, $urlPath, $urlQuery);
-        $this->distributor->initialize();
+        $distributor = $this->distributor = new Distributor($distCode, $tag, $this, $urlPath, $urlQuery);
+        $distributor->initialize();
 
-        // Cache with fingerprint for future change detection
-        $this->distributorCache[$cacheKey] = [
-            'distributor' => $this->distributor,
-            'fingerprint' => $this->distributor->getConfigFingerprint(),
-            'urlPath' => $urlPath,
-        ];
+        // Taken before the route runs, so a change on disk during it is still detected
+        $fingerprint = $distributor->getConfigFingerprint();
 
-        // First request for this distributor uses full matchRoute() (with session, awaits, etc.)
-        if (!$this->distributor->matchRoute()) {
+        try {
+            // First request for this distributor uses full matchRoute() (with session, awaits, etc.)
+            $matched = $distributor->matchRoute();
+        } finally {
+            if ($distributor->isCoreInitialized()) {
+                $this->distributorCache[$cacheKey] = ['distributor' => $distributor, 'fingerprint' => $fingerprint, 'urlPath' => $urlPath];
+            }
+        }
+
+        if (!$matched) {
             Error::show404();
         }
         return true;

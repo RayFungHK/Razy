@@ -55,7 +55,7 @@ $agent->group('v1', function (RouteGroup $v1): void {      // Agent.php:419-433
         { $admin->addLazyRoute('panel' => 'api/panel'); });
 });
 
-$agent->middleware($globalGuard);                           // module-global, Agent.php:387
+$agent->middleware($globalGuard);                           // module-global; a closure: in __onLoad (below)
 $agent->reserve('api')->addRoute(':w', 'api/edge');         // site-level '/api/*';
        // segment MUST be declared in dist.php 'reserve' (Agent.php:435-444).
        // Paths never include .php — ClosureLoader appends it (ClosureLoader.php:130)
@@ -72,6 +72,15 @@ $agent->addShadowRoute('legacy/thing', 'other/vendor_mod', 'thing/entry');
 Middleware runs in **three levels**: module-global → group → route
 (`readme.md` Routing; enforced ordering per `Agent.php:380-387`). Keep them stateless:
 workers reuse the process.
+
+A compiled boot (`'compiled_boot' => true`) does not re-run `__onInit`. Module middleware registered
+there is replayed as `new $class()`, so `php Razy.phar compile` refuses a closure, or an object that
+`new $class()` does not rebuild (constructor arguments, later configuration), in `__onInit`. Register
+those in `__onLoad`, which runs on every boot, together with `identity()`, `resolveRequest()`,
+`addAuthzAbility()`, `onAuthzDenied()` and `addHealthCheck()`: `compile` refuses these in `__onInit` too.
+`compile` runs on the command line and can refuse only what it sees there: a registration that
+`__onInit` makes only for web requests (under `if (WEB_MODE)`, say) passes the compile and is missing
+from the compiled boot. Make such a registration in `__onLoad`.
 
 ### Prefix routes, exact routes and the not-found answer (RZ-56)
 

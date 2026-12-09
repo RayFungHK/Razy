@@ -74,8 +74,8 @@ class Module implements ModuleInterface
     /** @var ModuleStatus Current lifecycle status of the module */
     private ModuleStatus $status = ModuleStatus::Pending;
 
-    /** RZ-56: onNotFound() was called in __onInit, which a compiled boot does not re-run */
-    private bool $notFoundInInit = false;
+    /** @var array<string, true> Agent calls made in __onInit that a compiled boot cannot replay: `compile` refuses each */
+    private array $initOnlyCalls = [];
 
     /** @var bool Whether the module has completed its first initialization */
     private bool $initialized = false;
@@ -208,8 +208,8 @@ class Module implements ModuleInterface
             }
         }
 
-        if ($this->notFoundInInit) {
-            $refusals[] = 'onNotFound() in __onInit (a compiled boot does not re-run it; register it in __onLoad)';
+        foreach (\array_keys($this->initOnlyCalls) as $call) {
+            $refusals[] = $call . '() in __onInit (a compiled boot does not re-run it; register it in __onLoad)';
         }
 
         return [
@@ -1107,13 +1107,11 @@ class Module implements ModuleInterface
         return $this;
     }
 
-    /**
-     * Define a dist-wide authorization ability (AUTHZ-RAIL). Delegates to
-     * the distributor's gate — same delegation shape as addLazyRoute().
-     */
+    /** Define a dist-wide authorization ability (AUTHZ-RAIL) on the distributor's gate. */
     public function addAuthzAbility(string $ability, Closure $check): static
     {
         $this->distributor->getAuthzGate()->define($ability, $check);
+        $this->noteInitOnly('addAuthzAbility');
 
         return $this;
     }
@@ -1127,40 +1125,35 @@ class Module implements ModuleInterface
         return $this->distributor->getAuthzIdentity();
     }
 
-    /**
-     * RZ-06: register the dist's principal resolver (one owning module).
-     */
+    /** RZ-06: register the dist's principal resolver (one owning module). */
     public function setIdentityResolver(Closure $resolver): static
     {
         $this->distributor->getAuthzIdentity()->setResolver($resolver, $this->getModuleInfo()->getCode());
+        $this->noteInitOnly('identity');
 
         return $this;
     }
 
-    /**
-     * RZ-12: the current request's context (what the dist's resolvers recorded).
-     */
+    /** RZ-12: the current request's context (what the dist's resolvers recorded). */
     public function getRequestContext(): Http\RequestContext
     {
         return $this->distributor->getRequestContext();
     }
 
-    /**
-     * RZ-13: add a readiness check to the dist's registry, named `<module code>:<name>`.
-     */
+    /** RZ-13: add a readiness check to the dist's registry, named `<module code>:<name>`. */
     public function addHealthCheck(string $name, Closure $check, bool $critical = true): static
     {
         $this->distributor->getHealthChecks()->register($this->getModuleInfo()->getCode() . ':' . $name, $check, $critical);
+        $this->noteInitOnly('addHealthCheck');
 
         return $this;
     }
 
-    /**
-     * RZ-12: add this module's resolver to the dist's request-resolver stage.
-     */
+    /** RZ-12: add this module's resolver to the dist's request-resolver stage. */
     public function addRequestResolver(Closure $resolver): static
     {
         $this->distributor->getRequestResolver()->add($resolver, $this->getModuleInfo()->getCode());
+        $this->noteInitOnly('resolveRequest');
 
         return $this;
     }
@@ -1169,17 +1162,16 @@ class Module implements ModuleInterface
     public function setNotFoundHandler(Closure $handler): static
     {
         $this->distributor->getNotFoundHandler()->set($handler, $this->getModuleInfo()->getCode());
-        $this->notFoundInInit = $this->notFoundInInit || $this->status === ModuleStatus::Initialing;
+        $this->noteInitOnly('onNotFound');
 
         return $this;
     }
 
-    /**
-     * RZ-06: replace how the dist renders authz refusals (one owning module).
-     */
+    /** RZ-06: replace how the dist renders authz refusals (one owning module). */
     public function setAuthzDenialRenderer(Closure $renderer): static
     {
         $this->distributor->getAuthzDenial()->setRenderer($renderer, $this->getModuleInfo()->getCode());
+        $this->noteInitOnly('onAuthzDenied');
 
         return $this;
     }
@@ -1273,6 +1265,14 @@ class Module implements ModuleInterface
     {
         $this->controller->__onDispose();
         return $this;
+    }
+
+    /** A closure registration no artifact carries: made in __onInit, a compiled boot would lack it, so dumpDeclarations() refuses it. */
+    private function noteInitOnly(string $agentCall): void
+    {
+        if ($this->status === ModuleStatus::Initialing) {
+            $this->initOnlyCalls[$agentCall] = true;
+        }
     }
 
     /**
