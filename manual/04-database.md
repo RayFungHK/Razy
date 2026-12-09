@@ -86,6 +86,17 @@ transaction, and settings, temporary tables and
 session locks reach the next request. Only the boolean `true` opts in. A persistent MySQL instance that
 reconnects after a lost link continues on a link of its own.
 
+**A lost link (RZ-DB-RETRY).** On MySQL errors 2006 and 2013, `execute()` reconnects and runs the statement once more, but
+only outside a transaction. Inside one you get the error, and so does every later statement until you end the
+transaction. Inside a savepoint `rollback()` throws the driver's `PDOException`; call it once per level. The outermost
+`rollback()` throws a `TransactionException`, because the server is gone; the next statement, or the next
+`beginTransaction()` / `transaction()`, reconnects. If you began the transaction on the PDO itself, connect again.
+So too after a `commit()` refused on a live link (a deferred constraint, a Galera conflict): PDO may still hold that
+transaction while `inTransaction()` is false. Later statements run inside it, and nothing begins until you call
+`getDBAdapter()->rollBack()`; if the link is lost first, connect again. PostgreSQL and SQLite never retry. A custom driver opts in
+by overriding `Driver::isConnectionLoss()`. After error 2013 the server may already have run the statement, so a write
+that must not happen twice belongs in a transaction.
+
 Under worker mode ([03 §5](03-routing-and-requests.md)) an instance kept in the registry or in a static property
 lives across requests, and so does its session. End every transaction and reset what you `SET`, or call
 `Database::resetInstances()` between requests.

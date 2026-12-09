@@ -22,6 +22,7 @@
 namespace Razy\Database;
 
 use PDO;
+use PDOException;
 use Razy\Exception\TransactionException;
 use Throwable;
 
@@ -42,6 +43,9 @@ class Transaction
 
     /** @var int Current transaction nesting depth (0 = no active transaction) */
     private int $level = 0;
+
+    /** @var Throwable|null Why the last COMMIT or ROLLBACK failed and left PDO reporting its transaction */
+    private ?Throwable $endFailure = null;
 
     /**
      * Transaction constructor.
@@ -65,6 +69,7 @@ class Transaction
         if ($this->level === 0) {
             try {
                 $this->pdo->beginTransaction();
+                $this->endFailure = null;
             } catch (Throwable $e) {
                 throw new TransactionException('Failed to begin transaction: ' . $e->getMessage(), 0, $e);
             }
@@ -95,6 +100,8 @@ class Transaction
             try {
                 $this->pdo->commit();
             } catch (Throwable $e) {
+                $this->endFailure = $e;
+
                 throw new TransactionException('Failed to commit transaction: ' . $e->getMessage(), 0, $e);
             }
         } else {
@@ -122,6 +129,8 @@ class Transaction
             try {
                 $this->pdo->rollBack();
             } catch (Throwable $e) {
+                $this->endFailure = $e;
+
                 throw new TransactionException('Failed to rollback transaction: ' . $e->getMessage(), 0, $e);
             }
         } else {
@@ -168,6 +177,22 @@ class Transaction
     public function active(): bool
     {
         return $this->level > 0;
+    }
+
+    /**
+     * Whether PDO still reports a transaction that died with its link: its COMMIT or
+     * ROLLBACK failed because the link was lost, so the server holds none of it and
+     * PDO refuses to begin another there. A failure on a live link is not that: the
+     * transaction may still be open, and is left alone (RZ-DB-RETRY).
+     *
+     * @internal Used by Database
+     */
+    public function diedWithItsLink(?Driver $driver): bool
+    {
+        return $this->level === 0
+            && $this->endFailure instanceof PDOException
+            && (bool) $driver?->isConnectionLoss($this->endFailure)
+            && $this->pdo->inTransaction();
     }
 
     /**

@@ -43,6 +43,8 @@ class SQLite extends Driver
      */
     public function connect(array $config): bool
     {
+        $this->lastConnectConfig = $config;
+
         try {
             // SQLite uses a file path instead of host/database
             $this->databasePath = $config['database'] ?? $config['path'] ?? ':memory:';

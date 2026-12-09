@@ -15,6 +15,7 @@
 namespace Razy\Database;
 
 use PDO;
+use PDOException;
 
 /**
  * Abstract Database Driver.
@@ -44,13 +45,26 @@ abstract class Driver
      * Re-establish a dropped connection (server closed an idle persistent link;
      * the pool hands back the dead handle). Default: run connect() again with
      * the recorded config — correct for non-persistent drivers; persistent
-     * drivers override to force a fresh (non-pooled) link.
+     * drivers override to force a fresh (non-pooled) link. A driver whose connect()
+     * records no config has nothing to go back to: never connect to its defaults.
      *
      * @return bool True if the connection lives again
      */
     public function reconnect(): bool
     {
-        return $this->connect($this->lastConnectConfig);
+        return $this->lastConnectConfig !== [] && $this->connect($this->lastConnectConfig);
+    }
+
+    /**
+     * RZ-DB-RETRY: whether the error means that the link is gone, so that a
+     * statement outside a transaction may run again after reconnect().
+     *
+     * Decide by the driver's error code (errorInfo[1]), never by the message: it
+     * can quote a value from the statement. By default no error does.
+     */
+    public function isConnectionLoss(PDOException $e): bool
+    {
+        return false;
     }
 
     /**

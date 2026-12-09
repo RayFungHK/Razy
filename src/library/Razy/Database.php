@@ -16,6 +16,7 @@ namespace Razy;
 
 use Exception;
 use PDO;
+use PDOException;
 use Razy\Contract\DatabaseInterface;
 use Razy\Database\Driver;
 use Razy\Database\Driver\MySQL;
@@ -462,6 +463,7 @@ class Database implements DatabaseInterface
         $sql = $compiled['sql'];
         $params = $compiled['params'];
         $driverType = $this->getDriverType();
+        $insideTransaction = $this->isInsideTransaction();
 
         try {
             // Use statement pool for cached prepare (LRU eviction), fallback to direct prepare
@@ -474,7 +476,9 @@ class Database implements DatabaseInterface
                 $this->affected_rows = $pdoStatement->rowCount();
             }
         } catch (Exception $e) {
-            if ($this->isConnectionLoss($e) && $this->recoverConnection()) {
+            // RZ-DB-RETRY: the transaction died with its link. Run again on a new
+            // one, this statement would commit on its own.
+            if (!$insideTransaction && $e instanceof PDOException && $this->driver?->isConnectionLoss($e) && $this->recoverConnection()) {
                 // One honest retry on the resurrected link (pool purged inside).
                 try {
                     $pdoStatement = $this->statementPool
@@ -868,7 +872,7 @@ class Database implements DatabaseInterface
      */
     public function beginTransaction(): void
     {
-        $this->ensureTransaction();
+        $this->ensureTransaction(true);
         $this->transaction->begin();
     }
 
@@ -924,7 +928,7 @@ class Database implements DatabaseInterface
      */
     public function transaction(callable $callback): mixed
     {
-        $this->ensureTransaction();
+        $this->ensureTransaction(true);
 
         $this->transaction->begin();
 
@@ -961,21 +965,14 @@ class Database implements DatabaseInterface
     }
 
     /**
-     * Does this exception mean "the server closed the link" (MySQL 2006/2013,
-     * PDO HY000 transport errors) rather than a bad query?
+     * Whether a statement would run inside a transaction: this object's own, or one
+     * opened on the PDO directly. PDO still reports a transaction that died with its
+     * link, so one this object has already ended does not count (RZ-DB-RETRY).
      */
-    private function isConnectionLoss(Exception $e): bool
+    private function isInsideTransaction(): bool
     {
-        $message = $e->getMessage();
-
-        if (\str_contains($message, '2006') || \str_contains($message, '2013')) {
-            return true;
-        }
-
-        return \str_contains($message, 'gone away')
-            || \str_contains($message, 'Lost connection')
-            || \str_contains($message, 'server has gone')
-            || (\str_contains($message, 'General error: 20') && \str_contains($message, 'MySQL'));
+        return $this->inTransaction()
+            || ($this->adapter?->inTransaction() && !$this->transaction?->diedWithItsLink($this->driver));
     }
 
     /**
@@ -1009,10 +1006,13 @@ class Database implements DatabaseInterface
      *
      * @throws TransactionException If no database connection established
      */
-    private function ensureTransaction(): void
+    private function ensureTransaction(bool $toBegin = false): void
     {
         if (!$this->transaction) {
             throw new TransactionException('Cannot manage transactions: no database connection established.');
+        }
+        if ($toBegin && $this->transaction->diedWithItsLink($this->driver) && !$this->recoverConnection()) {
+            throw new TransactionException('Cannot begin: the database link is lost and a new one could not be opened.');
         }
     }
 
