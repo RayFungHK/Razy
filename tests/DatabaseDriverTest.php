@@ -109,7 +109,7 @@ class DatabaseDriverTest extends TestCase
         }
         $opts = $this->mysql->getConnectionOptions();
         $this->assertSame(PDO::ERRMODE_EXCEPTION, $opts[PDO::ATTR_ERRMODE]);
-        $this->assertTrue($opts[PDO::ATTR_PERSISTENT]);
+        $this->assertFalse($opts[PDO::ATTR_PERSISTENT]);
         $this->assertSame(5, $opts[PDO::ATTR_TIMEOUT]);
         // Same constant the driver file resolves (see MySQL.php — \Pdo\Mysql is
         // 8.4+ AND extension-registered; below that the legacy PDO:: constant
@@ -133,7 +133,7 @@ class DatabaseDriverTest extends TestCase
     {
         $opts = $this->pgsql->getConnectionOptions();
         $this->assertSame(PDO::ERRMODE_EXCEPTION, $opts[PDO::ATTR_ERRMODE]);
-        $this->assertTrue($opts[PDO::ATTR_PERSISTENT]);
+        $this->assertFalse($opts[PDO::ATTR_PERSISTENT]);
         $this->assertSame(5, $opts[PDO::ATTR_TIMEOUT]);
     }
 

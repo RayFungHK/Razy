@@ -66,7 +66,7 @@ class PostgreSQL extends Driver
             $password = $config['password'] ?? '';
             $dsn = self::buildDsn($config);
 
-            $this->adapter = new PDO($dsn, $username, $password, $this->getConnectionOptions());
+            $this->adapter = new PDO($dsn, $username, $password, $this->resolveConnectionOptions($config));
             $this->connected = true;
 
             // Set client encoding
@@ -86,7 +86,7 @@ class PostgreSQL extends Driver
     public function getConnectionOptions(): array
     {
         return [
-            PDO::ATTR_PERSISTENT => true,
+            PDO::ATTR_PERSISTENT => false,
             PDO::ATTR_TIMEOUT => 5,
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         ];

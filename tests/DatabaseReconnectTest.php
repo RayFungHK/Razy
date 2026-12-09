@@ -11,7 +11,10 @@
 
 namespace Razy\Tests;
 
+use PDO;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Razy\Database;
 
 /**
  * The dropped-persistent-link recovery contract (live-caught by the benchmark
@@ -21,9 +24,39 @@ use PHPUnit\Framework\TestCase;
  * The full path is proven by fault-injection against real MySQL (KILL the link,
  * next query must recover on a fresh one); CI's matrix has no MySQL, so the
  * wiring is pinned here at source — positive form, per house convention.
+ *
+ * RZ-DB-SESSION: the server session behind each link. These run against a real
+ * Postgres when RAZY_TEST_PGSQL_HOST is set (CI's postgres-integration job; a
+ * skip there is a failure).
  */
 final class DatabaseReconnectTest extends TestCase
 {
+    /**
+     * The two supported ways for components to work in one transaction.
+     *
+     * @return array<string, array{string, bool}>
+     */
+    public static function sharedSessionProvider(): array
+    {
+        return [
+            'the same registered name' => ['rz_session_caller', false],
+            'another name, both persistent' => ['rz_session_component', true],
+        ];
+    }
+
+    /**
+     * @return array<string, array{mixed, bool}>
+     */
+    public static function persistentProvider(): array
+    {
+        return [
+            'true opts in' => [true, true],
+            'false' => [false, false],
+            'the string false is not an opt-in' => ['false', false],
+            'only the boolean opts in' => [1, false],
+        ];
+    }
+
     public function testExecuteRetriesOnceOnConnectionLoss(): void
     {
         $source = (string) \str_replace("\r\n", "\n", (string) \file_get_contents(
@@ -71,5 +104,170 @@ final class DatabaseReconnectTest extends TestCase
             $source,
             'connect() must record its config as fuel for reconnect()'
         );
+    }
+
+    public function testOneInstanceCannotEndAnothersTransaction(): void
+    {
+        $owner = $this->pgsql();
+        $other = $this->pgsql();
+        $table = 'rz_session_' . \bin2hex(\random_bytes(4));
+        $owner->getDBAdapter()->exec("CREATE TABLE {$table} (id int)");
+
+        try {
+            $owner->beginTransaction();
+            $owner->getDBAdapter()->exec("INSERT INTO {$table} VALUES (1)");
+            $other->getDBAdapter()->exec('ROLLBACK');
+            $this->assertTrue($owner->getDBAdapter()->inTransaction(), 'the other instance ended this transaction');
+
+            $other->beginTransaction();
+            $other->getDBAdapter()->exec("INSERT INTO {$table} VALUES (2)");
+            $owner->commit();
+            $other->rollback();
+
+            $this->assertEquals([1], $this->ids($owner, $table), 'each instance commits and rolls back only its own rows');
+        } finally {
+            $owner->getDBAdapter()->exec('ROLLBACK');
+            $owner->getDBAdapter()->exec("DROP TABLE IF EXISTS {$table}");
+        }
+    }
+
+    public function testReleasingOneInstanceKeepsAnothersTransactionOpen(): void
+    {
+        $owner = $this->pgsql();
+        $other = $this->pgsql();
+        $owner->beginTransaction();
+        unset($other);
+
+        $this->assertTrue($owner->getDBAdapter()->inTransaction());
+        $owner->rollback();
+    }
+
+    public function testSettingsAndAdvisoryLocksStayWithTheirInstance(): void
+    {
+        $owner = $this->pgsql();
+        $other = $this->pgsql();
+        $default = $this->scalar($other, 'SHOW TIME ZONE');
+        $key = \random_int(1, 2147483647);
+
+        $owner->setTimezone('Pacific/Chatham');
+        $this->scalar($owner, "SELECT pg_advisory_lock({$key})");
+
+        $this->assertSame($default, $this->scalar($other, 'SHOW TIME ZONE'));
+        $this->assertFalse($this->scalar($other, "SELECT pg_try_advisory_lock({$key})"), 'a lock must exclude the other instance');
+    }
+
+    public function testNothingIsCarriedToTheNextConnection(): void
+    {
+        $first = $this->pgsql();
+        $default = $this->scalar($first, 'SHOW TIME ZONE');
+        $pid = $this->scalar($first, 'SELECT pg_backend_pid()');
+        $first->setTimezone('Pacific/Chatham');
+        unset($first);
+
+        $next = $this->pgsql();
+        $this->assertNotSame($pid, $this->scalar($next, 'SELECT pg_backend_pid()'));
+        $this->assertSame($default, $this->scalar($next, 'SHOW TIME ZONE'));
+    }
+
+    #[DataProvider('sharedSessionProvider')]
+    public function testAComponentWritesInsideTheCallersTransaction(string $name, bool $persistent): void
+    {
+        $this->inCallersTransaction($name, $persistent, function (Database $caller, PDO $component, string $table): void {
+            $this->assertTrue($component->inTransaction());
+            $component->exec("INSERT INTO {$table} VALUES (2)");
+            $caller->rollback();
+
+            $this->assertSame([], $this->ids($caller, $table), "the component's row belongs to the caller's transaction");
+        });
+    }
+
+    #[DataProvider('sharedSessionProvider')]
+    public function testAComponentNestsASavepointInTheCallersTransaction(string $name, bool $persistent): void
+    {
+        $this->inCallersTransaction($name, $persistent, function (Database $caller, PDO $component, string $table): void {
+            $component->exec('SAVEPOINT component');
+            $component->exec("INSERT INTO {$table} VALUES (2)");
+            $component->exec('ROLLBACK TO SAVEPOINT component');
+            $component->exec("INSERT INTO {$table} VALUES (3)");
+            $component->exec('RELEASE SAVEPOINT component');
+            $caller->commit();
+
+            $this->assertEquals([1, 3], $this->ids($caller, $table));
+        });
+    }
+
+    #[DataProvider('persistentProvider')]
+    public function testPersistentConfigSharesTheSessionOnlyWhenTrue(mixed $persistent, bool $shared): void
+    {
+        $one = $this->pgsql(['persistent' => $persistent]);
+        $two = $this->pgsql(['persistent' => $persistent]);
+
+        $this->assertSame($shared, $this->scalar($one, 'SELECT pg_backend_pid()') === $this->scalar($two, 'SELECT pg_backend_pid()'));
+    }
+
+    /**
+     * @param array<string, mixed> $config
+     */
+    private function pgsql(array $config = []): Database
+    {
+        $host = \getenv('RAZY_TEST_PGSQL_HOST');
+        if (!$host) {
+            $this->markTestSkipped('RAZY_TEST_PGSQL_HOST not set');
+        }
+        $db = new Database();
+        $this->assertTrue($db->connectWithDriver('pgsql', $config + [
+            'host' => $host,
+            'port' => (int) (\getenv('RAZY_TEST_PGSQL_PORT') ?: 5432),
+            'database' => \getenv('RAZY_TEST_PGSQL_DB') ?: 'razy_test',
+            'username' => \getenv('RAZY_TEST_PGSQL_USER') ?: 'razy',
+            'password' => \getenv('RAZY_TEST_PGSQL_PASSWORD') ?: 'razy',
+        ]), 'Postgres connection');
+
+        return $db;
+    }
+
+    /**
+     * Opens the caller's transaction with row 1 in it, then resolves the component's connection by name.
+     *
+     * @param callable(Database, PDO, string): void $work
+     */
+    private function inCallersTransaction(string $name, bool $persistent, callable $work): void
+    {
+        $this->pgsql(); // skips without a server
+        $url = \sprintf(
+            'pgsql://%s:%s@%s:%d/%s',
+            \rawurlencode(\getenv('RAZY_TEST_PGSQL_USER') ?: 'razy'),
+            \rawurlencode(\getenv('RAZY_TEST_PGSQL_PASSWORD') ?: 'razy'),
+            \getenv('RAZY_TEST_PGSQL_HOST'),
+            (int) (\getenv('RAZY_TEST_PGSQL_PORT') ?: 5432),
+            \getenv('RAZY_TEST_PGSQL_DB') ?: 'razy_test',
+        );
+        $resolve = static fn (string $as): Database => Database::getSharedInstance($as) ?? Database::fromUrl($url, $as, $persistent);
+        $table = 'rz_session_' . \bin2hex(\random_bytes(4));
+        $caller = $resolve('rz_session_caller');
+        $caller->getDBAdapter()->exec("CREATE TABLE {$table} (id int)");
+
+        try {
+            $caller->beginTransaction();
+            $caller->getDBAdapter()->exec("INSERT INTO {$table} VALUES (1)");
+            $work($caller, $resolve($name)->getDBAdapter(), $table);
+        } finally {
+            $caller->getDBAdapter()->exec('ROLLBACK');
+            $caller->getDBAdapter()->exec("DROP TABLE IF EXISTS {$table}");
+            Database::resetInstances();
+        }
+    }
+
+    /**
+     * @return list<mixed>
+     */
+    private function ids(Database $db, string $table): array
+    {
+        return $db->getDBAdapter()->query("SELECT id FROM {$table} ORDER BY id")->fetchAll(PDO::FETCH_COLUMN);
+    }
+
+    private function scalar(Database $db, string $sql): mixed
+    {
+        return $db->getDBAdapter()->query($sql)->fetchColumn();
     }
 }

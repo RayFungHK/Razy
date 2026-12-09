@@ -213,21 +213,21 @@ class Database implements DatabaseInterface
     /**
      * RZ-08: create and connect a Database from a connection URL.
      *
-     * Accepts `postgresql://`, `postgres://`, `pgsql://`, `mysql://`, `mariadb://`,
-     * `sqlite:///abs/path` and `sqlite::memory:` (see parseUrl()). On success the
-     * instance is registered under `$name`, so getSharedInstance($name) returns it.
+     * Accepts `postgresql://`, `postgres://`, `pgsql://`, `mysql://`, `mariadb://`, `sqlite:///abs/path` and
+     * `sqlite::memory:` (see parseUrl()). Opens a new server session and registers it for getSharedInstance($name).
      *
      * @param string $url Connection URL, e.g. `Env::string('DATABASE_URL')`
      * @param string $name Instance name for getSharedInstance()
+     * @param bool $persistent Share the session, see Driver::resolveConnectionOptions()
      *
      * @throws ConfigurationException If the URL is malformed
      * @throws ConnectionException If the connection fails (the message never contains the password)
      */
-    public static function fromUrl(string $url, string $name = 'main'): self
+    public static function fromUrl(string $url, string $name = 'main', bool $persistent = false): self
     {
         [$driver, $config] = self::parseUrl($url);
         $db = new self($name);
-        if (!$db->connectWithDriver($driver, $config)) {
+        if (!$db->connectWithDriver($driver, $config + ($persistent ? ['persistent' => true] : []))) {
             $where = $driver === self::DRIVER_SQLITE
                 ? (string) $config['database']
                 : ($config['host'] ?? '') . (isset($config['port']) ? ':' . $config['port'] : '') . '/' . ($config['database'] ?? '');
@@ -372,7 +372,7 @@ class Database implements DatabaseInterface
      * Connect to database using a driver.
      *
      * @param string $driverType Driver type: mysql, pgsql, sqlite
-     * @param array $config Connection configuration
+     * @param array $config Connection configuration; `persistent` => true shares the server session (Driver::resolveConnectionOptions())
      *
      * @return bool
      */

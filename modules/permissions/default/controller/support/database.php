@@ -26,8 +26,9 @@
  * - api('razit')->getDB() live-object passing — RZ-008-adjacent (§4.2 row 2).
  *
  * A fresh new Database() per call is intentional: "treat the static registry
- * as legacy" (manual/04:48); MySQL reconnects cheaply via persistent PDO
- * (manual/04:55-57), file/sqlite opens are local. 'sqlite :memory:' therefore
+ * as legacy" (manual/04 §1). On mysql / pgsql each call opens its own server
+ * session; 'persistent' => true in 'connection' avoids that cost and shares the
+ * session (manual/04 §1). File/sqlite opens are local. 'sqlite :memory:' therefore
  * only makes sense per-call (no persistence across calls) — stated, not faked.
  */
 
