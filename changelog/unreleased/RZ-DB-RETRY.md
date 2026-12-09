@@ -20,9 +20,14 @@ Now:
 ## What you may notice
 - **After a lost link inside a transaction** every later statement fails too, until you end the transaction. `rollback()` or
   `commit()` throws a `TransactionException`, because the server is gone, and the next statement reconnects. Run the whole
-  transaction again. Inside `Database::transaction()` the exception you get is that `TransactionException`.
+  transaction again. Inside `Database::transaction()` the exception you get is that `TransactionException`. If it was
+  `commit()` that failed, the server may already have committed: check before you run the transaction again.
 - **A transaction begun on the PDO itself** does not recover on that instance: connect again, or call
   `Database::resetInstances()`.
+- **A persistent instance (`'persistent' => true`) that shares the lost link** with another instance's transaction does
+  not recover either: connect it again.
+- **In worker mode** an instance whose transaction was never ended keeps failing in later requests. End the transaction
+  in a `finally`, or call `Database::resetInstances()` between requests.
 - **A custom driver** gets no retry unless it overrides `isConnectionLoss()`.
 
 ## Added
