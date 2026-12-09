@@ -604,6 +604,49 @@ final class DatabaseReconnectTest extends TestCase
         });
     }
 
+    /**
+     * A COMMIT refused on a live link leaves its transaction open. What the caller then does
+     * with the PDO is its own: neither a begin nor a retry may treat it as dead.
+     */
+    public function testACommitRefusedOnALiveLinkNeverCostsALaterPdoTransaction(): void
+    {
+        $this->onALosableLink(function (Database $db, LosableDriver $driver, PDO $watch): void {
+            $pdo = $db->getDBAdapter();
+            $pdo->exec('PRAGMA foreign_keys = ON');
+            $pdo->exec('CREATE TABLE p (id int PRIMARY KEY)');
+            $pdo->exec('CREATE TABLE c (pid int REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED)');
+            $db->beginTransaction();
+            $pdo->exec('INSERT INTO c VALUES (9)');
+
+            try {
+                $db->commit();
+                $this->fail('the commit breaks the foreign key');
+            } catch (TransactionException) {
+            }
+            $pdo->rollBack();
+            $pdo->beginTransaction();
+            $pdo->exec('INSERT INTO t VALUES (6)');
+
+            try {
+                $db->beginTransaction();
+                $this->fail('PDO already holds a transaction');
+            } catch (TransactionException) {
+            }
+            $this->assertTrue($pdo->inTransaction());
+            $driver->lose();
+
+            try {
+                $db->prepare('INSERT INTO t VALUES (7)')->query();
+                $this->fail('the write left its transaction');
+            } catch (QueryException) {
+            }
+            $this->assertSame(0, $driver->reconnects);
+            $driver->getAdapter()->lost = false;
+            $pdo->commit();
+            $this->assertEquals([6], $watch->query('SELECT id FROM t')->fetchAll(PDO::FETCH_COLUMN));
+        });
+    }
+
     private function assertDuplicateKeyIsReported(Database $db, string $table, int $id): void
     {
         $db->beginTransaction();

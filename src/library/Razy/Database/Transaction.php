@@ -44,8 +44,8 @@ class Transaction
     /** @var int Current transaction nesting depth (0 = no active transaction) */
     private int $level = 0;
 
-    /** @var bool Whether PDO still reports the last transaction, ended here by a COMMIT or ROLLBACK that failed */
-    private bool $endedWithoutServer = false;
+    /** @var Throwable|null Why the last COMMIT or ROLLBACK failed and left PDO reporting its transaction */
+    private ?Throwable $endFailure = null;
 
     /**
      * Transaction constructor.
@@ -69,7 +69,7 @@ class Transaction
         if ($this->level === 0) {
             try {
                 $this->pdo->beginTransaction();
-                $this->endedWithoutServer = false;
+                $this->endFailure = null;
             } catch (Throwable $e) {
                 throw new TransactionException('Failed to begin transaction: ' . $e->getMessage(), 0, $e);
             }
@@ -100,7 +100,7 @@ class Transaction
             try {
                 $this->pdo->commit();
             } catch (Throwable $e) {
-                $this->endedWithoutServer = $this->pdo->inTransaction();
+                $this->endFailure = $e;
 
                 throw new TransactionException('Failed to commit transaction: ' . $e->getMessage(), 0, $e);
             }
@@ -129,7 +129,7 @@ class Transaction
             try {
                 $this->pdo->rollBack();
             } catch (Throwable $e) {
-                $this->endedWithoutServer = $this->pdo->inTransaction();
+                $this->endFailure = $e;
 
                 throw new TransactionException('Failed to rollback transaction: ' . $e->getMessage(), 0, $e);
             }
@@ -180,36 +180,19 @@ class Transaction
     }
 
     /**
-     * Whether PDO still reports the last transaction although it was ended here:
-     * its COMMIT or ROLLBACK failed, as it does on a lost link.
+     * Whether PDO still reports a transaction that died with its link: its COMMIT or
+     * ROLLBACK failed because the link was lost, so the server holds none of it and
+     * PDO refuses to begin another there. A failure on a live link is not that: the
+     * transaction may still be open, and is left alone (RZ-DB-RETRY).
      *
-     * @internal Used by Database::execute()
+     * @internal Used by Database
      */
-    public function endedWithoutServer(): bool
+    public function diedWithItsLink(?Driver $driver): bool
     {
-        return $this->endedWithoutServer;
-    }
-
-    /**
-     * Before a new transaction: a COMMIT or ROLLBACK that failed leaves PDO reporting
-     * the ended one, and PDO refuses to begin another. Ends it, or answers true when
-     * the link is lost and only a new one can (RZ-DB-RETRY).
-     *
-     * @internal Used by Database::ensureTransaction()
-     */
-    public function leftOnALostLink(?Driver $driver): bool
-    {
-        if ($this->level > 0 || !$this->endedWithoutServer || !$this->pdo->inTransaction()) {
-            return false;
-        }
-
-        try {
-            $this->pdo->rollBack();
-        } catch (PDOException $e) {
-            return (bool) $driver?->isConnectionLoss($e);
-        }
-
-        return false;
+        return $this->level === 0
+            && $this->endFailure instanceof PDOException
+            && (bool) $driver?->isConnectionLoss($this->endFailure)
+            && $this->pdo->inTransaction();
     }
 
     /**

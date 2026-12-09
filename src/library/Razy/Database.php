@@ -972,7 +972,7 @@ class Database implements DatabaseInterface
     private function isInsideTransaction(): bool
     {
         return $this->inTransaction()
-            || ($this->adapter?->inTransaction() && !$this->transaction?->endedWithoutServer());
+            || ($this->adapter?->inTransaction() && !$this->transaction?->diedWithItsLink($this->driver));
     }
 
     /**
@@ -1011,7 +1011,7 @@ class Database implements DatabaseInterface
         if (!$this->transaction) {
             throw new TransactionException('Cannot manage transactions: no database connection established.');
         }
-        if ($toBegin && $this->transaction->leftOnALostLink($this->driver) && !$this->recoverConnection()) {
+        if ($toBegin && $this->transaction->diedWithItsLink($this->driver) && !$this->recoverConnection()) {
             throw new TransactionException('Cannot begin: the database link is lost and a new one could not be opened.');
         }
     }
