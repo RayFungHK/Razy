@@ -161,8 +161,8 @@ class Agent
      * params...) and returns bool — it reads the MODULE's own session/
      * permission shape, so the framework never crosses a module boundary
      * (RZ-017 intact). Routes reference the ability by name:
-     * `(new Route('users'))->can('user.manage')`. Undefined names fail
-     * CLOSED at request time; register in __onInit (register, never act).
+     * `(new Route('users'))->can('user.manage')`. Undefined names fail CLOSED at request
+     * time. Register in __onInit, or in __onLoad when the dist uses compiled_boot (`compile` refuses it in __onInit).
      *
      * @param string $ability ability name (e.g. "user.manage")
      * @param callable $check fn(array $context): bool
@@ -186,7 +186,7 @@ class Agent
      * for signed out. With a resolver registered, a signed-out request on a
      * `Route::can()` route is refused 401 (an HTML GET redirects to dist.php
      * `'authz' => ['login_url' => '/login']`), and ability predicates receive
-     * `$context['principal']`. One module per dist owns the resolver.
+     * `$context['principal']`. One module per dist owns the resolver (in __onLoad when the dist uses compiled_boot).
      *
      * @param callable $resolver fn(array $context): ?\Razy\Authz\Principal
      */
@@ -242,7 +242,7 @@ class Agent
 
     /**
      * RZ-06: replace how this dist answers authz refusals (401 and 403).
-     * The renderer receives a Refusal and writes the response itself.
+     * The renderer receives a Refusal and writes the response itself (register in __onLoad under compiled_boot).
      *
      * @param callable $renderer fn(\Razy\Authz\Refusal $refusal): void
      *
@@ -503,14 +503,16 @@ class Agent
      * Register middleware for all routes of the current module.
      *
      * Module-level middleware runs after global middleware but before
-     * route-level middleware. Call this in __onInit or __onLoad.
+     * route-level middleware. Call this in __onLoad, or in __onInit for a class
+     * built as `new X()` and not configured afterwards: a compiled boot does
+     * not re-run __onInit, so `compile` refuses what else it sees there (web-only: __onLoad).
      *
      * Example:
      * ```php
-     * // In __onInit:
+     * // In __onInit or __onLoad:
      * $agent->middleware(new AuthMiddleware(), new CorsMiddleware());
      *
-     * // Or with closures:
+     * // Or with closures, in __onLoad:
      * $agent->middleware(function(array $ctx, Closure $next) {
      *     // pre-processing
      *     $result = $next($ctx);

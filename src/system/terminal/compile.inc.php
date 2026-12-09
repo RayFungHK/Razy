@@ -73,6 +73,15 @@ return function () {
         exit(1);
     }
 
+    // The boots below must be full ones: with RAZY_COMPILE_TRUST=1 an older artifact would replay
+    // into the new dump. A refused compile then also leaves none in use: the app takes the full boot.
+    $retire = function (string $artifact): void {
+        if (\is_file($artifact) && !\unlink($artifact)) {
+            $this->writeLineLogging("{@c:red}[REFUSED]{@reset} could not remove the previous artifact: {$artifact}", true);
+            exit(1);
+        }
+    };
+
     // ---- standalone application arm: same laws, folder-keyed artifact ----
     if (isset($options['standalone'])) {
         // The artifact is keyed by the folder path AS RUNTIME SEES IT —
@@ -96,6 +105,8 @@ return function () {
             $this->writeLineLogging("{@c:red}[REFUSED]{@reset} {$folder} does not look like a standalone app folder (module.php / controller/App.php missing)", true);
             exit(1);
         }
+
+        $retire(BootCompiler::standaloneArtifactPath($folder));
 
         try {
             $sa = new Standalone($folder);
@@ -196,8 +207,11 @@ return function () {
     }
 
     // --- Compile: boot twice, compare dumps, refuse loudly, write once ---
+    $retire(BootCompiler::artifactPath($distCode, (string) $tag)); // also when the constructor throws
     try {
         $distributor = new Distributor($distCode, $tag);
+        // The artifact is filed under dist.php's 'dist', which need not be the folder name.
+        $retire(BootCompiler::artifactPath($distributor->getCode(), $distributor->getTag()));
         $distributor->initialize();
         $dumpA = BootCompiler::dump($distributor);
     } catch (Throwable $e) {
@@ -247,7 +261,7 @@ return function () {
     };
 
     if ($sig($legacyRoutes) !== $sig($replayRoutes)) {
-        BootCompiler::clear($distCode); // never leave a misfiring artifact behind
+        BootCompiler::clear($distributor->getCode()); // never leave a misfiring artifact behind
         $this->writeLineLogging('{@c:red}[REFUSED]{@reset} compiled replay diverged from the legacy boot — artifact discarded.', true);
         $this->writeLineLogging('  legacy routes: ' . \count($legacyRoutes) . '   replay routes: ' . \count($replayRoutes), true);
         exit(1);

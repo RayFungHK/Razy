@@ -242,8 +242,15 @@ class AssetsTest extends TestCase
         $src = (string) \file_get_contents(SYSTEM_ROOT . '/src/library/Razy/Distributor.php');
         $this->assertStringContainsString('Assets::fromConfig($config, $distCode)', $src);
         $this->assertStringContainsString('Assets::setCurrent($this->assets);', $src);
-        $this->assertSame(3, \substr_count($src, '$this->assets->serve($this->urlQuery)'), 'matchRoute() (before the session; after the lifecycle in a worker) and dispatch()');
-        $this->assertLessThan(\strpos($src, '$this->setSession();', \strpos($src, 'public function matchRoute')), \strpos($src, '!$worker && $this->assets->serve($this->urlQuery)'));
+        $this->assertSame(1, \substr_count($src, '$this->assets->serve($this->urlQuery)'), 'dispatch()');
+        $this->assertSame(1, \substr_count($src, '$this->answeredAroundLifecycle()'), 'matchRoute()');
+
+        // matchRoute(): before the session; after the lifecycle in a worker
+        $lifecycle = (string) \file_get_contents(SYSTEM_ROOT . '/src/library/Razy/Distributor/LifecycleTrait.php');
+        $this->assertMatchesRegularExpression(
+            '/\$answered = fn \(\): bool => \$this->assets->serve\(\$this->urlQuery\).*!\$worker && \$answered\(\).*\$this->setSession\(\);\s+\$this->completeLifecycle\(\);\s+return \$worker && \$answered\(\);/s',
+            $lifecycle,
+        );
 
         $main = (string) \file_get_contents(SYSTEM_ROOT . '/src/main.php');
         $this->assertStringContainsString('Asset\Assets::setCurrent(null);', $main, 'worker mode resets per request');
