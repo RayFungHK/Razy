@@ -17,6 +17,7 @@
 
 namespace Razy;
 
+use Closure;
 use InvalidArgumentException;
 use Razy\Exception\SyntaxException;
 
@@ -67,30 +68,7 @@ class SimpleSyntax
             $parser = $parser(...);
         }
 
-        return ($parseExpr = function ($clips) use ($parser, $delimiter, $negativeLookahead, &$parseExpr, $notCaptureDelimiter) {
-            $extracted = [];
-            foreach ($clips as $clip) {
-                if (\is_array($clip)) {
-                    $extracted[] = $parseExpr($clip);
-                } else {
-                    $splits = \preg_split('/(?:(?<q>[\'"`])(?:\\\.(*SKIP)|(?!\k<q>).)*\k<q>|\[(?:\\\.(*SKIP)|[^\[\]])*]|\((?:\\\.(*SKIP)|[^()])*\)|\\\.|(\w+\((?:[^()]|(?-1))*\)))(*SKIP)(*FAIL)|\s*([' . \preg_quote($delimiter, '/') . ']' . (($negativeLookahead) ? '(?![' . \preg_quote($negativeLookahead, '/') . '])' : '') . ')\s*/', $clip, -1, ($notCaptureDelimiter) ? PREG_SPLIT_NO_EMPTY : PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY);
-                    if (false === $splits) {
-                        throw new InvalidArgumentException('The delimiter or the ignored lookahead characters is invalid.');
-                    }
-
-                    // Apply the optional user-defined parser to each split token
-                    if ($parser) {
-                        foreach ($splits as &$split) {
-                            $split = $parser($split);
-                        }
-                    }
-
-                    $extracted = \array_merge($extracted, $splits);
-                }
-            }
-
-            return $extracted;
-        })($clips);
+        return self::splitClips($clips, $delimiter, $negativeLookahead, $parser, $notCaptureDelimiter);
     }
 
     /**
@@ -155,6 +133,36 @@ class SimpleSyntax
         };
 
         return $closure($text);
+    }
+
+    /**
+     * Split every clip by the delimiter, group by group. A method, not a closure that
+     * refers to itself: that cycle would keep whatever $parser captured (RZ-DB-SESSION).
+     */
+    private static function splitClips(array $clips, string $delimiter, string $negativeLookahead, ?Closure $parser, bool $notCaptureDelimiter): array
+    {
+        $extracted = [];
+        foreach ($clips as $clip) {
+            if (\is_array($clip)) {
+                $extracted[] = self::splitClips($clip, $delimiter, $negativeLookahead, $parser, $notCaptureDelimiter);
+            } else {
+                $splits = \preg_split('/(?:(?<q>[\'"`])(?:\\\.(*SKIP)|(?!\k<q>).)*\k<q>|\[(?:\\\.(*SKIP)|[^\[\]])*]|\((?:\\\.(*SKIP)|[^()])*\)|\\\.|(\w+\((?:[^()]|(?-1))*\)))(*SKIP)(*FAIL)|\s*([' . \preg_quote($delimiter, '/') . ']' . (($negativeLookahead) ? '(?![' . \preg_quote($negativeLookahead, '/') . '])' : '') . ')\s*/', $clip, -1, ($notCaptureDelimiter) ? PREG_SPLIT_NO_EMPTY : PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY);
+                if (false === $splits) {
+                    throw new InvalidArgumentException('The delimiter or the ignored lookahead characters is invalid.');
+                }
+
+                // Apply the optional user-defined parser to each split token
+                if ($parser) {
+                    foreach ($splits as &$split) {
+                        $split = $parser($split);
+                    }
+                }
+
+                $extracted = \array_merge($extracted, $splits);
+            }
+        }
+
+        return $extracted;
     }
 
     /**

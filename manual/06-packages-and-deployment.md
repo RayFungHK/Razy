@@ -189,8 +189,9 @@ plus package-scoped RPC helpers `registerPackageAPI` / `callPackageAPI` /
 (`benchmark/docker/Caddyfile.razy`, 23 lines — quoted verbatim)
 
 Worker-mode rules for your code are in [03 §5](03-routing-and-requests.md) (boot-once,
-be-stateless, `WORKER_MAX_REQUESTS`). Persistent MySQL PDO is the driver default — fine in
-workers, just close your per-request transactions.
+be-stateless, `WORKER_MAX_REQUESTS`). PDO links are not persistent by default,
+but an instance kept across requests keeps its session: end every transaction
+([04 §1](04-database.md)).
 
 ### The Docker reality table (plainly)
 

@@ -75,7 +75,7 @@ class UpdateSyntaxBuilder implements SyntaxBuilderInterface
      *
      * Moved from Statement::getUpdateSyntax().
      *
-     * @param array $updateSyntax The parsed update expression tokens
+     * @param array $extracted The parsed update expression tokens
      * @param string $column The column name being updated
      * @param Statement $statement The statement instance for value resolution
      * @param callable(string): string $quote The driver's identifier quoter
@@ -84,7 +84,7 @@ class UpdateSyntaxBuilder implements SyntaxBuilderInterface
      *
      * @throws Error If the update syntax is invalid
      */
-    private function buildUpdateExpression(array $updateSyntax, string $column, Statement $statement, callable $quote): string
+    private function buildUpdateExpression(array $extracted, string $column, Statement $statement, callable $quote): string
     {
         $driver = $statement->getDatabase()->getDriver();
 
@@ -97,64 +97,57 @@ class UpdateSyntaxBuilder implements SyntaxBuilderInterface
             return 'CONCAT(' . \implode(', ', $parts) . ')';
         };
 
-        // Recursive parser that processes operand tokens and builds SQL expressions
-        $parser = function (array &$extracted) use (&$parser, $column, $concat, $statement, $quote) {
-            $parsed = [];
-            $operand = '';
-            while (null !== ($clip = \array_shift($extracted))) {
-                if (\is_array($clip)) {
-                    // Nested sub-expression: recurse and handle concatenation operator
+        $parsed = [];
+        $operand = '';
+        while (null !== ($clip = \array_shift($extracted))) {
+            if (\is_array($clip)) {
+                // Nested sub-expression: recurse and handle concatenation operator
+                if ('&' === $operand) {
+                    $parts = \array_merge($parsed, [$this->buildUpdateExpression($clip, $column, $statement, $quote)]);
+                    $parsed = [$concat($parts)];
+                } else {
+                    $parsed[] = '(' . $this->buildUpdateExpression($clip, $column, $statement, $quote) . ')';
+                }
+            } else {
+                if (!\preg_match('/^[+\-*\/&]$/', $clip)) {
+                    $matches = null;
+                    if (\preg_match('/^`([^`]+)`$/D', $clip, $matches)) {
+                        // A backtick column reference (also how Statement::update() writes the
+                        // shorthand's own column, `col++` / `col+=x`); "text" is always a value
+                        $clip = $quote($matches[1]);
+                    } elseif ('?' === $clip || \preg_match('/^:(\w+)$/', $clip, $matches)) {
+                        $clip = $statement->getValueAsStatement(('?' === $clip) ? $column : $matches[1]);
+                    } elseif (null !== ($text = WhereSyntax::decodeQuoted($clip))) {
+                        $clip = $statement->sqlValue($text);
+                    } elseif (!WhereSyntax::isRawSafeOperand($clip)) {
+                        // RZ-41: any other token used to be pasted into SET as written
+                        // (`name=(SELECT ...)`); only the Where operand shapes may stay raw.
+                        throw new InvalidOperandException($clip);
+                    }
+
                     if ('&' === $operand) {
-                        $parts = \array_merge($parsed, [$parser($clip)]);
+                        $parts = \array_merge($parsed, [$clip]);
                         $parsed = [$concat($parts)];
                     } else {
-                        $parsed[] = '(' . $parser($clip) . ')';
+                        $parsed[] = $clip;
                     }
                 } else {
-                    if (!\preg_match('/^[+\-*\/&]$/', $clip)) {
-                        $matches = null;
-                        if (\preg_match('/^`([^`]+)`$/D', $clip, $matches)) {
-                            // A backtick column reference (also how Statement::update() writes the
-                            // shorthand's own column, `col++` / `col+=x`); "text" is always a value
-                            $clip = $quote($matches[1]);
-                        } elseif ('?' === $clip || \preg_match('/^:(\w+)$/', $clip, $matches)) {
-                            $clip = $statement->getValueAsStatement(('?' === $clip) ? $column : $matches[1]);
-                        } elseif (null !== ($text = WhereSyntax::decodeQuoted($clip))) {
-                            $clip = $statement->sqlValue($text);
-                        } elseif (!WhereSyntax::isRawSafeOperand($clip)) {
-                            // RZ-41: any other token used to be pasted into SET as written
-                            // (`name=(SELECT ...)`); only the Where operand shapes may stay raw.
-                            throw new InvalidOperandException($clip);
-                        }
-
-                        if ('&' === $operand) {
-                            $parts = \array_merge($parsed, [$clip]);
-                            $parsed = [$concat($parts)];
-                        } else {
-                            $parsed[] = $clip;
-                        }
-                    } else {
-                        throw new QueryException('Cannot generate the update statement because the Update Simple Syntax is not correct.');
-                    }
-                }
-
-                $operand = \array_shift($extracted);
-                if (null !== $operand) {
-                    if (!\is_string($operand) || !\preg_match('/^[+\-*\/&]$/', $operand)) {
-                        throw new QueryException('Cannot generate the update statement because the Update Simple Syntax is not correct.');
-                    }
-
-                    if ('&' !== $operand) {
-                        $parsed[] = $operand;
-                    }
+                    throw new QueryException('Cannot generate the update statement because the Update Simple Syntax is not correct.');
                 }
             }
 
-            return \implode(' ', $parsed);
-        };
+            $operand = \array_shift($extracted);
+            if (null !== $operand) {
+                if (!\is_string($operand) || !\preg_match('/^[+\-*\/&]$/', $operand)) {
+                    throw new QueryException('Cannot generate the update statement because the Update Simple Syntax is not correct.');
+                }
 
-        $extracted = $updateSyntax;
+                if ('&' !== $operand) {
+                    $parsed[] = $operand;
+                }
+            }
+        }
 
-        return $parser($extracted);
+        return \implode(' ', $parsed);
     }
 }

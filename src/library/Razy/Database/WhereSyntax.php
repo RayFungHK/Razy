@@ -11,6 +11,7 @@
 
 namespace Razy\Database;
 
+use Razy\Database\Statement\RefersToStatement;
 use Razy\Exception\InvalidOperandException;
 use Razy\Exception\QueryException;
 use Razy\SimpleSyntax;
@@ -29,6 +30,8 @@ use Throwable;
  */
 class WhereSyntax
 {
+    use RefersToStatement;
+
     /** @var string Regex to split expressions by comparison/custom operators while respecting quotes and escapes */
     public const REGEX_SPLIT_OPERAND = '/(?:\\\.|\((?:\\\.(*SKIP)|[^()])*\)|(?<q>[\'"`])(?:\\\.(*SKIP)|(?!\k<q>).)*\k<q>)(*SKIP)(*FAIL)|\s*([|*^$!#:@~&]?=|><|<>|(?<![\->])[><]=?)\s*/';
 
@@ -72,15 +75,6 @@ class WhereSyntax
 
     /** @var string Raw syntax string, preserved for callable re-parsing */
     private string $syntax = '';
-
-    /**
-     * WhereSyntax constructor.
-     *
-     * @param Statement $statement
-     */
-    public function __construct(private readonly Statement $statement)
-    {
-    }
 
     /**
      * Verify and optionally prefix-qualify a Where Simple Syntax string.
@@ -198,52 +192,7 @@ class WhereSyntax
      */
     public function getSyntax(): string
     {
-        // Recursive parser that walks the token tree and builds SQL
-        $parser = function (array &$extracted) use (&$parser) {
-            $parsed = [];
-            $negative = false;
-            while (null !== ($clip = \array_shift($extracted))) {
-                if (\is_array($clip)) {
-                    // Parenthesized sub-expression: recurse and optionally negate. An empty group is an
-                    // error: it used to end the loop and drop the rest of the condition
-                    if (!$clip) {
-                        throw new QueryException('Invalid Where syntax: empty parentheses.');
-                    }
-                    $parsed[] = (($negative) ? '!' : '') . '(' . $parser($clip) . ')';
-                    $negative = false;
-                } else {
-                    if (\preg_match('/^!+$/', $clip)) {
-                        $negative = (bool) (\strlen($clip) % 2);
-                    } else {
-                        if (',' !== $clip && '|' !== $clip) {
-                            if ('!' == $clip[0]) {
-                                $negative = true;
-                                $clip = \substr($clip, 1);
-                            }
-                            $parsed[] = $this->parseExpr($clip, $negative);
-                            $negative = false;
-                        } else {
-                            throw new QueryException('Invalid Where syntax');
-                        }
-                    }
-                }
-
-                $operand = \array_shift($extracted);
-                if (null !== $operand) {
-                    // A group glued to an expression (`NOW()(...)`) arrives here as an array
-                    if (!\is_string($operand) || !\preg_match('/^[,|]$/', $operand)) {
-                        throw new QueryException('Invalid Where syntax');
-                    }
-                    $parsed[] = self::OPERAND_TYPE[$operand];
-                }
-            }
-
-            return \implode(' ', $parsed);
-        };
-
-        $extracted = $this->extracted;
-
-        return $parser($extracted);
+        return $this->buildCondition($this->extracted);
     }
 
     /**
@@ -276,11 +225,57 @@ class WhereSyntax
     }
 
     /**
+     * Walk the token tree and build SQL.
+     */
+    private function buildCondition(array $extracted): string
+    {
+        $parsed = [];
+        $negative = false;
+        while (null !== ($clip = \array_shift($extracted))) {
+            if (\is_array($clip)) {
+                // Parenthesized sub-expression: recurse and optionally negate. An empty group is an
+                // error: it used to end the loop and drop the rest of the condition
+                if (!$clip) {
+                    throw new QueryException('Invalid Where syntax: empty parentheses.');
+                }
+                $parsed[] = (($negative) ? '!' : '') . '(' . $this->buildCondition($clip) . ')';
+                $negative = false;
+            } else {
+                if (\preg_match('/^!+$/', $clip)) {
+                    $negative = (bool) (\strlen($clip) % 2);
+                } else {
+                    if (',' !== $clip && '|' !== $clip) {
+                        if ('!' == $clip[0]) {
+                            $negative = true;
+                            $clip = \substr($clip, 1);
+                        }
+                        $parsed[] = $this->parseExpr($clip, $negative);
+                        $negative = false;
+                    } else {
+                        throw new QueryException('Invalid Where syntax');
+                    }
+                }
+            }
+
+            $operand = \array_shift($extracted);
+            if (null !== $operand) {
+                // A group glued to an expression (`NOW()(...)`) arrives here as an array
+                if (!\is_string($operand) || !\preg_match('/^[,|]$/', $operand)) {
+                    throw new QueryException('Invalid Where syntax');
+                }
+                $parsed[] = self::OPERAND_TYPE[$operand];
+            }
+        }
+
+        return \implode(' ', $parsed);
+    }
+
+    /**
      * Quote an identifier using the current driver's quoting style.
      */
     private function qi(string $name): string
     {
-        $driver = $this->statement->getDatabase()->getDriver();
+        $driver = $this->statement()->getDatabase()->getDriver();
 
         return $driver ? $driver->quoteIdentifier($name) : '`' . $name . '`';
     }
@@ -347,7 +342,7 @@ class WhereSyntax
             if ('auto' === $rightOperand['type']) {
                 // Auto-reference '?': resolve value from the left column's parameter
                 if ('column' === $leftOperand['type']) {
-                    $value = $this->statement->getValue($leftOperand['column_name']);
+                    $value = $this->statement()->getValue($leftOperand['column_name']);
                     if (null === $value) {
                         $rightOperand = [
                             'type' => 'null',
@@ -367,7 +362,7 @@ class WhereSyntax
                     throw new QueryException('You cannot refer the non-column operand as a parameter.');
                 }
             } elseif ('parameter' === $rightOperand['type']) {
-                $value = $this->statement->getValue($rightOperand['name']);
+                $value = $this->statement()->getValue($rightOperand['name']);
                 if ($value instanceof Statement) {
                     $rightOperand['expr'] = '(' . $value->getSyntax() . ')';
                 } else {
@@ -421,7 +416,7 @@ class WhereSyntax
                     if (\str_contains($matches[7], $matches[6]) || \str_contains($matches[7], '\\') || \str_contains($matches[7], "\0")) {
                         throw new InvalidOperandException($expr);
                     }
-                    $jsonPath = $matches[5] . $this->statement->literal('$' . $matches[7]);
+                    $jsonPath = $matches[5] . $this->statement()->literal('$' . $matches[7]);
                 }
 
                 return [
@@ -439,7 +434,7 @@ class WhereSyntax
             }
             // Named parameter reference :name
             if (\preg_match('/^:(\w+)$/', $expr, $matches)) {
-                $value = $this->statement->getValue($matches[1]);
+                $value = $this->statement()->getValue($matches[1]);
                 if (null === $value) {
                     return [
                         'type' => 'null',
@@ -451,7 +446,7 @@ class WhereSyntax
                     'type' => 'parameter',
                     'name' => $matches[1],
                     'value' => $value,
-                    'expr' => (\is_scalar($value)) ? $this->statement->sqlValue(\is_bool($value) ? $value : (string) $value) : null,
+                    'expr' => (\is_scalar($value)) ? $this->statement()->sqlValue(\is_bool($value) ? $value : (string) $value) : null,
                 ];
             }
             // Quoted string literal, bound as a value (see decodeQuoted())
@@ -459,7 +454,7 @@ class WhereSyntax
                 return [
                     'type' => 'text',
                     'text' => $text,
-                    'expr' => $this->statement->sqlValue($text),
+                    'expr' => $this->statement()->sqlValue($text),
                 ];
             }
 
@@ -629,7 +624,7 @@ class WhereSyntax
             $comparison = 'LIKE';
             $rightExpr = ('column' != $right['type']) ? $this->likeOperandExpr($right, $operator) : $right['expr'];
             // MySQL and Postgres escape LIKE patterns with a backslash by default; SQLite has no default
-            if ('column' != $right['type'] && 'sqlite' === $this->statement->getDatabase()->getDriverType()) {
+            if ('column' != $right['type'] && 'sqlite' === $this->statement()->getDatabase()->getDriverType()) {
                 $rightExpr .= " ESCAPE '\\'";
             }
         }
@@ -681,7 +676,7 @@ class WhereSyntax
             return $operand['expr'];
         }
 
-        return $this->statement->sqlValue($this->patternText($operand));
+        return $this->statement()->sqlValue($this->patternText($operand));
     }
 
     /**
@@ -735,7 +730,7 @@ class WhereSyntax
             $isArray = true;
             $rightText = Statement::encodeJson($right['value']);
         }
-        $rightExpr = $this->statement->sqlValue($rightText);
+        $rightExpr = $this->statement()->sqlValue($rightText);
 
         if ($isArray) {
             // Use JSON_OVERLAPS for array matching (MySQL 8.0+)
@@ -802,7 +797,7 @@ class WhereSyntax
         if ('~=' === $operator) {
             if ('text' == $right['type'] || ('parameter' == $right['type'] && \is_scalar($right['value']))) {
                 $rawValue = $right['text'] ?? $right['value'];
-                $rightExpr = $this->statement->sqlValue('"' . \str_replace(['\\', '"'], ['\\\\', '\"'], (string) $rawValue) . '"');
+                $rightExpr = $this->statement()->sqlValue('"' . \str_replace(['\\', '"'], ['\\\\', '\"'], (string) $rawValue) . '"');
                 $operand = 'JSON_CONTAINS(' . $leftExpr . ', ' . $rightExpr . ') = 1';
             } else {
                 $operand = 'JSON_CONTAINS(' . $leftExpr . ', ' . $this->castAsJSON($right, true) . ') = 1';
@@ -901,7 +896,7 @@ class WhereSyntax
      */
     private function jsonValue(mixed $value): string
     {
-        return $this->statement->sqlValue(Statement::encodeJson($value));
+        return $this->statement()->sqlValue(Statement::encodeJson($value));
     }
 
     /**
@@ -915,7 +910,7 @@ class WhereSyntax
     private function scalarExpr(mixed $value): string|float
     {
         if (\is_string($value) || \is_bool($value)) {
-            return $this->statement->sqlValue($value);
+            return $this->statement()->sqlValue($value);
         }
 
         return (float) $value;
@@ -934,7 +929,7 @@ class WhereSyntax
             return (string) $value;
         }
 
-        return $this->statement->sqlValue(\is_bool($value) ? $value : (string) $value);
+        return $this->statement()->sqlValue(\is_bool($value) ? $value : (string) $value);
     }
 
     /**
@@ -1003,6 +998,6 @@ class WhereSyntax
             $value = '%' . $value;
         }
 
-        return $this->statement->sqlValue($value);
+        return $this->statement()->sqlValue($value);
     }
 }

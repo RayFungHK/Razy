@@ -43,7 +43,7 @@ class MySQL extends Driver
         $this->lastConnectConfig = $config;
 
         try {
-            $this->adapter = new PDO($this->buildDsn($config), $config['username'] ?? '', $config['password'] ?? '', $this->getConnectionOptions());
+            $this->adapter = new PDO($this->buildDsn($config), $config['username'] ?? '', $config['password'] ?? '', $this->resolveConnectionOptions($config));
             $this->connected = true;
 
             return true;
@@ -55,10 +55,11 @@ class MySQL extends Driver
     }
 
     /**
-     * A persistent connection idle past wait_timeout dies server-side while the
-     * pool hands the dead handle back — every later query dies with MySQL 2006
-     * ("gone away") and nothing in the stack could recover (a worker process
-     * outlives the idle link; live-caught by the benchmark worker 2026-09).
+     * A connection idle past wait_timeout dies server-side while this object, or
+     * PDO's pool when `persistent` is on, keeps the dead handle — every later
+     * query dies with MySQL 2006 ("gone away") and nothing in the stack could
+     * recover (a worker process outlives the idle link; live-caught by the
+     * benchmark worker 2026-09).
      * Ping honestly; on death, force a FRESH non-persistent link for this
      * request. PDO's pool may hand back another dead persistent link if we
      * asked for persistent again — one-shot fresh is the recovery that works.
@@ -85,7 +86,7 @@ class MySQL extends Driver
     public function getConnectionOptions(): array
     {
         return [
-            PDO::ATTR_PERSISTENT => true,
+            PDO::ATTR_PERSISTENT => false,
             PDO::ATTR_TIMEOUT => 5,
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
             // Report matched rows instead of changed rows for UPDATE operations.

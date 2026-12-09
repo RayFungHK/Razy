@@ -48,6 +48,9 @@
     <div class="callout callout-info">
       <strong>Driver Constants:</strong> <code>Database::DRIVER_MYSQL</code>, <code>Database::DRIVER_PGSQL</code>, <code>Database::DRIVER_SQLITE</code>
     </div>
+    <div class="callout callout-info">
+      <strong>Sessions:</strong> each connected instance has its own server session. To work in one transaction, share the instance (<code>Database::getSharedInstance()</code>). <code>'persistent' =&gt; true</code> (MySQL, PostgreSQL) opts in to a persistent link, which every such instance with the same DSN and credentials in the process shares.
+    </div>
 
     <!--  -->
     <h2 id="select">SELECT Queries</h2>

@@ -189,4 +189,27 @@ abstract class Driver
     {
         return (int) $this->adapter?->lastInsertId();
     }
+
+    /**
+     * RZ-DB-SESSION: getConnectionOptions() with the config's `persistent` flag applied.
+     *
+     * Off by default: each instance has its own server session, closed with it.
+     * A persistent link is one session for every instance in the PHP process with
+     * the same DSN and credentials: they share transactions, settings and locks,
+     * and settings and locks reach the next request. Only a boolean counts, so the
+     * string 'false' from an environment variable is no opt-in.
+     *
+     * @param array<string, mixed> $config
+     *
+     * @return array<int, mixed>
+     */
+    protected function resolveConnectionOptions(array $config): array
+    {
+        $options = $this->getConnectionOptions();
+        if (\is_bool($config['persistent'] ?? null)) {
+            $options[PDO::ATTR_PERSISTENT] = $config['persistent'];
+        }
+
+        return $options;
+    }
 }

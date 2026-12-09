@@ -22,6 +22,7 @@ use Razy\Database\Statement\UpdateSyntaxBuilder;
 use Razy\Exception\QueryException;
 use Razy\PluginTrait;
 use Throwable;
+use WeakReference;
 
 /**
  * Class Statement.
@@ -105,7 +106,7 @@ class Statement
             $this->type = StatementType::Raw;
         }
         $this->selectColumns = ['*'];
-        $this->executor = new StatementExecutor($this->database, $this);
+        $this->executor = new StatementExecutor($this->database, WeakReference::create($this));
         $this->resultSet = new LazyResultSet($this->executor);
     }
 
@@ -215,7 +216,7 @@ class Statement
         $plugin = self::GetPlugin($builderName);
         if ($plugin) {
             try {
-                return $this->builderPlugin = $plugin['entity'](...$arguments)->init($this);
+                return $this->builderPlugin = $plugin['entity'](...$arguments)->ownedBy($this);
             } catch (Throwable) {
                 throw new QueryException('Failed to create builder: ' . $builderName);
             }
@@ -252,7 +253,7 @@ class Statement
     public function from(string|callable $syntax): self
     {
         if (!$this->tableJoinSyntax) {
-            $this->tableJoinSyntax = new TableJoinSyntax($this);
+            $this->tableJoinSyntax = new TableJoinSyntax(WeakReference::create($this));
         }
 
         if (\is_callable($syntax)) {
@@ -624,7 +625,7 @@ class Statement
      */
     public function getExecutor(): StatementExecutor
     {
-        return $this->executor;
+        return new StatementExecutor($this->database, $this);
     }
 
     /**
@@ -634,7 +635,7 @@ class Statement
      */
     public function getResultSet(): LazyResultSet
     {
-        return $this->resultSet;
+        return $this->resultSet->sharedWith($this->getExecutor());
     }
 
     /**
@@ -856,7 +857,7 @@ class Statement
                 $standardizedColumn .= ('>' === $ordering) ? ' DESC' : ' ASC';
                 $this->orderby[] = $standardizedColumn;
             } else {
-                $orderSyntax = new WhereSyntax($this);
+                $orderSyntax = new WhereSyntax(WeakReference::create($this));
                 $this->orderby[] = [
                     'syntax' => $orderSyntax,
                     'column' => $column,
@@ -953,7 +954,7 @@ class Statement
 
         if (\count($parameters)) {
             $this->columns = \array_keys($parameters);
-            $this->whereSyntax = new WhereSyntax($this);
+            $this->whereSyntax = new WhereSyntax(WeakReference::create($this));
 
             // Auto-build WHERE conditions: use |= (IN) for arrays, = for scalars
             if ('' === $whereSyntax) { // "0" is a condition, not "build one from the params" (RZ-47)
@@ -1051,7 +1052,7 @@ class Statement
     public function where(string|callable $syntax): self
     {
         if (!$this->whereSyntax) {
-            $this->whereSyntax = new WhereSyntax($this);
+            $this->whereSyntax = new WhereSyntax(WeakReference::create($this));
         }
 
         if (\is_callable($syntax)) {

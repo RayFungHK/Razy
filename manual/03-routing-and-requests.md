@@ -290,10 +290,9 @@ Module guidance:
   `COMPARISON-REPORT.md:20-36`) but **not your statics**.
 - No cross-request caches keyed by request data (RZ-008). If you need caching, use the
   Cache service (PSR-16 adapters: File/Redis/Null in `src/library/Razy/Cache/`).
-- `Database` keeps a persistent PDO by default in the MySQL driver
-  (`Database/Driver/MySQL.php` `getConnectionOptions()` returns `PDO::ATTR_PERSISTENT =>
-  true`) — connections survive requests; wrap per-request work in transactions
-  ([04](04-database.md)).
+- A `Database` kept in the registry or a static property keeps its server session across
+  requests, with an open transaction and every `SET` value. End transactions, or call
+  `Database::resetInstances()` between requests ([04 §1](04-database.md)).
 - `WORKER_MAX_REQUESTS` bounds process lifetime (`benchmark/results/BENCHMARK-REPORT.md`
   worker fixes: worker loop with max-requests support) — leak-tolerant deploys should still
   set it.

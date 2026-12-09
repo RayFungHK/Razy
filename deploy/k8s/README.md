@@ -197,7 +197,7 @@ endpoint deliberately does not boot"). Consequences:
 Worker mode makes this *worse-looking but better-behaved*: connections persist
 across requests (`results/COMPARISON-REPORT.md:31`, `Database::resetInstances()`
 skipped), so demand is bounded at `pods × FRANKENPHP_NUM_THREADS` ≈ 20 × 2 = **40**
-persistent connections — trivial for `max_connections=500`
+connections for each `Database` instance a thread keeps (one session per instance, manual/04 §1) — trivial for `max_connections=500`
 (`benchmark/docker-compose.yml:37`). The real needs are different:
 
 * ~**11k queries/s** at 15k read-dominant TPS (75% of requests touch the DB) on

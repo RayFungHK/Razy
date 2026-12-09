@@ -12,7 +12,9 @@
 namespace Razy\Database;
 
 use Razy\Database;
+use Razy\Database\Statement\RefersToStatement;
 use Throwable;
+use WeakReference;
 
 /**
  * Handles the execution of SQL statements built by Statement.
@@ -25,13 +27,15 @@ use Throwable;
  */
 class StatementExecutor
 {
+    use RefersToStatement;
+
     /**
      * @param Database $database The database connection instance
-     * @param Statement $statement The statement to execute
+     * @param Statement|WeakReference<Statement> $statement The statement to execute
      */
     public function __construct(
         private readonly Database $database,
-        private readonly Statement $statement,
+        private readonly Statement|WeakReference $statement,
     ) {
     }
 
@@ -48,10 +52,10 @@ class StatementExecutor
     public function query(array $parameters = []): Query
     {
         if (\count($parameters)) {
-            $this->statement->mergeParameters($parameters);
+            $this->statement()->mergeParameters($parameters);
         }
 
-        return $this->database->execute($this->statement);
+        return $this->database->execute($this->statement());
     }
 
     /**
@@ -68,10 +72,10 @@ class StatementExecutor
     public function createViewTable(string $viewTableName, array $parameters = []): bool
     {
         if (\count($parameters)) {
-            $this->statement->mergeParameters($parameters);
+            $this->statement()->mergeParameters($parameters);
         }
 
-        return $this->database->createViewTable($this->statement, $viewTableName);
+        return $this->database->createViewTable($this->statement(), $viewTableName);
     }
 
     /**
@@ -91,6 +95,6 @@ class StatementExecutor
      */
     public function getStatement(): Statement
     {
-        return $this->statement;
+        return $this->statement();
     }
 }
