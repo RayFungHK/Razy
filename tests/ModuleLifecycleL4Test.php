@@ -231,8 +231,9 @@ final class ModuleLifecycleL4Test extends TestCase
 
         // standard channel: intercepted BEFORE session and lifecycle
         $interceptAt = \strpos($source, '$this->handleWizardRequest($this->urlQuery)');
-        $sessionAt = \strpos($source, '$this->setSession();');
+        $sessionAt = \strpos($source, '$this->answeredAroundLifecycle()'); // opens the session, then runs the lifecycle
         self::assertNotFalse($interceptAt);
+        self::assertNotFalse($sessionAt);
         self::assertLessThan($sessionAt, $interceptAt, 'the setup door pre-dates session and route table');
 
         // worker channel carries its own intercept (dispatch fast path)

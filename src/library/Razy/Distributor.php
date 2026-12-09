@@ -28,6 +28,7 @@ use Razy\Contract\SessionInterface;
 use Razy\Csrf\CsrfDoor;
 use Razy\Database\MigrationManager;
 use Razy\Database\ModuleDatabaseConnector;
+use Razy\Distributor\LifecycleTrait;
 use Razy\Distributor\ModuleRegistry;
 use Razy\Distributor\ModuleScanner;
 use Razy\Distributor\ModuleVersionGuard;
@@ -68,6 +69,8 @@ use WeakReference;
  */
 class Distributor implements DistributorInterface
 {
+    use LifecycleTrait;
+
     /** @var string The distribution code from dist.php configuration */
     private string $code = '';
 
@@ -131,9 +134,6 @@ class Distributor implements DistributorInterface
 
     /** @var SessionInterface|null RZ-05: the dist's one session, built on first use */
     private ?SessionInterface $session = null;
-
-    /** @var bool Whether the full module lifecycle has completed (matchRoute ran) */
-    private bool $coreInitialized = false;
 
     private ?Closure $autoloader = null;
 
@@ -474,24 +474,7 @@ class Distributor implements DistributorInterface
             return $this;
         }
 
-        // Preparation Stage, __onLoad event
-        $this->registry->setQueue(\array_filter($this->registry->getQueue(), function (Module $module) {
-            // Remove modules that fail the preparation/load phase
-            if (!$module->prepare()) {
-                return false;
-            }
-            return true;
-        }));
-
-        // Validation Stage, __onRequire event
-        $this->registry->setQueue(\array_filter($this->registry->getQueue(), function (Module $module) {
-            // Remove modules that fail validation (e.g., missing dependencies)
-            if (!$module->validate()) {
-                return false;
-            }
-
-            return true;
-        }));
+        $this->loadModules();
 
         return $this;
     }
@@ -579,55 +562,17 @@ class Distributor implements DistributorInterface
             return true;
         }
 
-        // RZ-09: a module's web asset, before the session and the route table.
-        // A worker's first request must finish the lifecycle (dispatch() needs
-        // it), so there the asset is answered after notifyReady() below.
-        $worker = \defined('WORKER_MODE') && WORKER_MODE;
-        if (!$worker && $this->assets->serve($this->urlQuery)) {
-            return true;
-        }
-
-        // RZ-13: readiness probe, before the session (a probe must not open one).
-        if (!$worker && $this->answeredReadiness()) {
-            return true;
-        }
-
-        $this->setSession();
-
-        // Execute all await functions and notify ready
-        $this->registry->processAwaits();
-
-        // Warn about unresolved await callbacks so developers know a dependency is missing
-        foreach ($this->registry->getUnresolvedAwaits() as $entry) {
-            \trigger_error(
-                'Razy: Unresolved await — the following module(s) were never loaded: '
-                . \implode(', ', $entry['missing']),
-                E_USER_WARNING,
-            );
-        }
-
-        $this->registry->notifyReady();
-
-        if ($worker && ($this->assets->serve($this->urlQuery) || $this->answeredReadiness())) {
-            $this->coreInitialized = true;
-
+        if ($this->answeredAroundLifecycle()) {
             return true;
         }
 
         // RZ-12: the resolver stage may answer (404, redirect) before any route runs.
         if ($this->answeredByResolvers()) {
-            $this->coreInitialized = true;
-
             return true;
         }
 
-        $result = $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
+        return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
             || $this->getNotFoundHandler()->respond($this->getRequestContext());
-
-        // Core initialized (full lifecycle done): this gates the dispatch() fast path.
-        $this->coreInitialized = true;
-
-        return $result;
     }
 
     /**
@@ -650,21 +595,7 @@ class Distributor implements DistributorInterface
             return false;
         }
 
-        // Guard: worker-only fast path — prevents bypassing the full module
-        // lifecycle (initialize → matchRoute) which registers routes and
-        // middleware. Without this, an attacker could call dispatch() directly
-        // to inject routes or hijack module closures.
-        if (!\defined('WORKER_MODE') || !WORKER_MODE) {
-            throw new ConfigurationException(
-                'Distributor::dispatch() is restricted to worker mode. Use matchRoute() for standard requests.',
-            );
-        }
-
-        if (!$this->coreInitialized) {
-            throw new ConfigurationException(
-                'Core not initialized. The full module lifecycle (matchRoute) must complete before worker dispatch.',
-            );
-        }
+        $this->assertDispatchable('Distributor::dispatch');
 
         $this->urlQuery = PathUtil::tidy($urlQuery, false, '/');
         if (!$this->urlQuery || !\str_starts_with($this->urlQuery, '/')) {
