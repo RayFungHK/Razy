@@ -73,6 +73,15 @@ return function () {
         exit(1);
     }
 
+    // The boots below must be full ones: with RAZY_COMPILE_TRUST=1 an older artifact would replay
+    // into the new dump. A refused compile then also leaves none in use: the app takes the full boot.
+    $retire = function (string $artifact): void {
+        if (\is_file($artifact) && !\unlink($artifact)) {
+            $this->writeLineLogging("{@c:red}[REFUSED]{@reset} could not remove the previous artifact: {$artifact}", true);
+            exit(1);
+        }
+    };
+
     // ---- standalone application arm: same laws, folder-keyed artifact ----
     if (isset($options['standalone'])) {
         // The artifact is keyed by the folder path AS RUNTIME SEES IT —
@@ -96,6 +105,8 @@ return function () {
             $this->writeLineLogging("{@c:red}[REFUSED]{@reset} {$folder} does not look like a standalone app folder (module.php / controller/App.php missing)", true);
             exit(1);
         }
+
+        $retire(BootCompiler::standaloneArtifactPath($folder));
 
         try {
             $sa = new Standalone($folder);
@@ -196,6 +207,7 @@ return function () {
     }
 
     // --- Compile: boot twice, compare dumps, refuse loudly, write once ---
+    $retire(BootCompiler::artifactPath($distCode, (string) $tag));
     try {
         $distributor = new Distributor($distCode, $tag);
         $distributor->initialize();

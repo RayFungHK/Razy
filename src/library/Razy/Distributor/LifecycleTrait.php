@@ -46,6 +46,7 @@ trait LifecycleTrait
      */
     private function loadModules(): void
     {
+        $this->router->closeInitStage();
         $this->registry->setQueue(\array_filter($this->registry->getQueue(), static fn (Module $module): bool => $module->prepare()));
         $this->registry->setQueue(\array_filter($this->registry->getQueue(), static fn (Module $module): bool => $module->validate()));
     }

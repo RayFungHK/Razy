@@ -57,7 +57,10 @@ captures that assembly once and the runtime replays it verbatim.
   listeners/observers/middleware/handlers, `await()` runtime callbacks, shadow
   routes (cross-module target references), non-serializable `contain()` payloads
   or module.php values, and middleware that `new $class()` cannot rebuild
-  (reflection-probed at compile, zero side effects).
+  (reflection-probed at compile, zero side effects). Module middleware is judged
+  only when `__onInit` registered it: what `__onLoad` registers runs live on every
+  boot, so it may be anything and is not in the artifact. `compile` removes the
+  previous artifact first, so a refused compile means the full boot.
 - **The freshness**: the artifact stamps schema id, framework version, and a
   fingerprint = md5 over (mtime+size) of EVERY `.php` under the dist folder and
   its `config/<dist>` folder. A mismatch at boot = one `error_log` line and the

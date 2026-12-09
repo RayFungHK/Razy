@@ -503,14 +503,16 @@ class Agent
      * Register middleware for all routes of the current module.
      *
      * Module-level middleware runs after global middleware but before
-     * route-level middleware. Call this in __onInit or __onLoad.
+     * route-level middleware. Call this in __onLoad, or in __onInit for a class
+     * that needs no constructor arguments: a compiled boot does not re-run
+     * __onInit, so `compile` refuses a closure registered there.
      *
      * Example:
      * ```php
-     * // In __onInit:
+     * // In __onInit or __onLoad:
      * $agent->middleware(new AuthMiddleware(), new CorsMiddleware());
      *
-     * // Or with closures:
+     * // Or with closures, in __onLoad:
      * $agent->middleware(function(array $ctx, Closure $next) {
      *     // pre-processing
      *     $result = $next($ctx);
