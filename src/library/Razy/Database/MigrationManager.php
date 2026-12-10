@@ -16,6 +16,7 @@
 
 namespace Razy\Database;
 
+use InvalidArgumentException;
 use Razy\Database;
 use Razy\Exception\DatabaseException;
 use Throwable;
@@ -79,6 +80,9 @@ class MigrationManager
     /** @var string Regex pattern for valid migration filenames */
     public const MIGRATION_FILENAME_PATTERN = '/^\d{4}_\d{2}_\d{2}_\d{6}_\w+\.php$/';
 
+    /** @var int Default runner lock timeout in seconds */
+    public const DEFAULT_LOCK_TIMEOUT = 30;
+
     /** @var SchemaBuilder Schema builder instance for migration execution */
     private SchemaBuilder $schema;
 
@@ -88,6 +92,9 @@ class MigrationManager
     /** @var bool Whether the tracking table has been verified/created */
     private bool $trackingTableReady = false;
 
+    /** @var int Seconds to wait for the driver-aware runner lock */
+    private int $lockTimeout = self::DEFAULT_LOCK_TIMEOUT;
+
     /**
      * MigrationManager constructor.
      *
@@ -95,9 +102,16 @@ class MigrationManager
      * @param string $scope Owner identity (module code) recorded on every
      *                      applied row and filtered on every read. Default ''
      *                      = legacy behaviour (pre-M0 single-owner tables).
+     * @param int $lockTimeout Non-negative runner lock wait timeout in seconds
+     *
+     * @throws InvalidArgumentException If $lockTimeout is negative
      */
-    public function __construct(private readonly Database $database, private readonly string $scope = '')
-    {
+    public function __construct(
+        private readonly Database $database,
+        private readonly string $scope = '',
+        int $lockTimeout = self::DEFAULT_LOCK_TIMEOUT,
+    ) {
+        $this->setLockTimeout($lockTimeout);
         $this->schema = new SchemaBuilder($database);
     }
 
@@ -107,6 +121,30 @@ class MigrationManager
     public function getScope(): string
     {
         return $this->scope;
+    }
+
+    /**
+     * Set the runner lock timeout in seconds (0 = fail immediately if locked).
+     *
+     * @throws InvalidArgumentException If $seconds is negative
+     */
+    public function setLockTimeout(int $seconds): static
+    {
+        if ($seconds < 0) {
+            throw new InvalidArgumentException("Lock timeout must be a non-negative integer, got {$seconds}.");
+        }
+
+        $this->lockTimeout = $seconds;
+
+        return $this;
+    }
+
+    /**
+     * Get the runner lock timeout in seconds.
+     */
+    public function getLockTimeout(): int
+    {
+        return $this->lockTimeout;
     }
 
     /**
@@ -406,192 +444,133 @@ class MigrationManager
      */
     public function migrate(bool $force = false): array
     {
-        $this->ensureTrackingTable();
+        return $this->withRunnerLock(function () use ($force): array {
+            $this->ensureTrackingTable();
 
-        // M4 fast path. The manifest is the combined hash of every discovered
-        // FILE (name + content sha256) as left behind by a COMPLETED migrate()
-        // of this scope. A match proves: nothing pending, and every applied
-        // file's content is exactly what the previous pass verified — the
-        // applied-rows SELECT and the verification loop are both skippable.
-        // rollback()/reset() invalidate the row, so rolled-back work always
-        // resurfaces; force never reads or writes the manifest (an operator
-        // escaping drift must not normalize that drift into a fast path).
-        $manifest = $force ? null : $this->manifestHash();
+            // M4 fast path: a matching manifest proves nothing pending and no drift.
+            // force never reads or writes the manifest.
+            $manifest = $force ? null : $this->manifestHash();
 
-        if ($manifest !== null && $this->manifestMatches($manifest)) {
-            return [];
-        }
-
-        if (!$force) {
-            $drift = $this->verifyChecksums();
-
-            if ($drift !== []) {
-                $detail = \implode('; ', $drift);
-
-                throw new DatabaseException(
-                    "Applied migrations drifted from their files (scope '{$this->scope}'): {$detail}. "
-                    . 'Editing an applied migration rewrites shared history - restore the file, or '
-                    . 'migrate(force: true) as an explicit operator decision.',
-                );
+            if ($manifest !== null && $this->manifestMatches($manifest)) {
+                return [];
             }
-        }
 
-        $pending = $this->getPending();
-        if (empty($pending)) {
+            if (!$force) {
+                $drift = $this->verifyChecksums();
+
+                if ($drift !== []) {
+                    $detail = \implode('; ', $drift);
+
+                    throw new DatabaseException(
+                        "Applied migrations drifted from their files (scope '{$this->scope}'): {$detail}. "
+                        . 'Editing an applied migration rewrites shared history - restore the file, or '
+                        . 'migrate(force: true) as an explicit operator decision.',
+                    );
+                }
+            }
+
+            $pending = $this->getPending();
+            if (empty($pending)) {
+                if ($manifest !== null) {
+                    $this->storeManifest($manifest);
+                }
+
+                return [];
+            }
+
+            $batch = $this->getNextBatchNumber();
+            $this->database->clearStatementPool();
+            $executed = [];
+
+            foreach ($pending as $name => $path) {
+                $migration = $this->resolveMigration($path);
+                $migration->up($this->schema);
+                $this->recordMigration($name, $batch, (string) \hash_file('sha256', $path));
+                $executed[] = $name;
+            }
+
             if ($manifest !== null) {
                 $this->storeManifest($manifest);
             }
 
-            return [];
-        }
-
-        $batch = $this->getNextBatchNumber();
-
-        // Clear the statement pool to release any SQLite cursors
-        // that may lock the database during DDL execution.
-        $this->database->clearStatementPool();
-
-        $executed = [];
-
-        foreach ($pending as $name => $path) {
-            $migration = $this->resolveMigration($path);
-            $migration->up($this->schema);
-            $this->recordMigration($name, $batch, (string) \hash_file('sha256', $path));
-            $executed[] = $name;
-        }
-
-        // Every pending item applied in this call and the files are the ones
-        // just hashed -> future no-op calls can take the fast path.
-        if ($manifest !== null) {
-            $this->storeManifest($manifest);
-        }
-
-        return $executed;
+            return $executed;
+        });
     }
 
     /**
-     * Rollback the last batch of migrations, or multiple batches.
-     *
-     * Migrations are rolled back in reverse order within each batch.
+     * Rollback the last batch of migrations, or multiple batches (reverse order).
      *
      * @param int $steps Number of batches to rollback (default: 1)
      *
      * @return string[] Names of migrations that were rolled back
      *
-     * @throws DatabaseException If a migration file cannot be resolved
+     * @throws DatabaseException If the runner lock cannot be acquired or a migration file cannot be resolved
      * @throws Throwable If a migration's down() method throws
      */
     public function rollback(int $steps = 1): array
     {
-        $this->ensureTrackingTable();
-        $this->clearManifest(); // M4: rolled-back work must resurface as pending
+        return $this->withRunnerLock(function () use ($steps): array {
+            $this->ensureTrackingTable();
+            $this->clearManifest();
 
-        if ($steps < 1) {
-            return [];
-        }
+            if ($steps < 1) {
+                return [];
+            }
 
-        $quoted = $this->quotedTableName();
-        $quotedScope = $this->database->getDBAdapter()->quote($this->scope);
-
-        // Get the distinct batch numbers to rollback (most recent first,
-        // THIS SCOPE ONLY — pre-M0 this selected across every module sharing
-        // the table and its missing-file skip then deleted other modules'
-        // rows; MIGRATION-GOVERNANCE.md E4).
-        $query = $this->database->execute(
-            $this->database->prepare(
+            $quoted = $this->quotedTableName();
+            $quotedScope = $this->database->getDBAdapter()->quote($this->scope);
+            $query = $this->database->execute($this->database->prepare(
                 "SELECT DISTINCT batch FROM {$quoted} WHERE scope = {$quotedScope} ORDER BY batch DESC",
-            ),
-        );
-        $batches = \array_column($query->fetchAll(), 'batch');
-        $batchesToRollback = \array_slice($batches, 0, $steps);
+            ));
+            $batchesToRollback = \array_slice(\array_column($query->fetchAll(), 'batch'), 0, $steps);
 
-        if (empty($batchesToRollback)) {
-            return [];
-        }
+            if (empty($batchesToRollback)) {
+                return [];
+            }
 
-        // Collect all migration names first before executing any DDL
-        $migrationsToRollback = [];
-        foreach ($batchesToRollback as $batch) {
-            $query = $this->database->execute(
-                $this->database->prepare(
+            $migrationsToRollback = [];
+            foreach ($batchesToRollback as $batch) {
+                $query = $this->database->execute($this->database->prepare(
                     "SELECT migration FROM {$quoted} WHERE batch = {$batch} AND scope = {$quotedScope} ORDER BY id DESC",
-                ),
-            );
-            foreach ($query->fetchAll() as $row) {
-                $migrationsToRollback[] = $row['migration'];
-            }
-        }
-
-        // Clear statement pool to release SQLite cursor locks before DDL
-        $this->database->clearStatementPool();
-
-        $rolledBack = [];
-        foreach ($migrationsToRollback as $name) {
-            $path = $this->findMigrationFile($name);
-
-            if ($path !== null) {
-                $migration = $this->resolveMigration($path);
-                $migration->down($this->schema);
+                ));
+                foreach ($query->fetchAll() as $row) {
+                    $migrationsToRollback[] = (string) $row['migration'];
+                }
             }
 
-            $this->removeMigrationRecord($name);
-            $rolledBack[] = $name;
-        }
-
-        return $rolledBack;
+            return $this->rollbackMigrations($migrationsToRollback);
+        });
     }
 
     /**
-     * Reset all migrations (rollback everything).
-     *
-     * Rolls back all applied migrations in reverse order.
+     * Reset all migrations (rollback everything in reverse order).
      *
      * @return string[] Names of migrations that were rolled back
      *
-     * @throws DatabaseException If a migration file cannot be resolved
+     * @throws DatabaseException If the runner lock cannot be acquired or a migration file cannot be resolved
      * @throws Throwable If a migration's down() method throws
      */
     public function reset(): array
     {
-        $this->ensureTrackingTable();
-        $this->clearManifest(); // M4: same invalidation discipline as rollback()
+        return $this->withRunnerLock(function (): array {
+            $this->ensureTrackingTable();
+            $this->clearManifest();
 
-        $quoted = $this->quotedTableName();
-        $quotedScope = $this->database->getDBAdapter()->quote($this->scope);
-
-        // Get all applied migrations in reverse order (this scope)
-        $query = $this->database->execute(
-            $this->database->prepare(
+            $quoted = $this->quotedTableName();
+            $quotedScope = $this->database->getDBAdapter()->quote($this->scope);
+            $rows = $this->database->execute($this->database->prepare(
                 "SELECT migration FROM {$quoted} WHERE scope = {$quotedScope} ORDER BY id DESC",
-            ),
-        );
-        $rows = $query->fetchAll();
+            ))->fetchAll();
 
-        if (empty($rows)) {
-            return [];
-        }
-
-        // Collect migration names before executing DDL
-        $migrationsToReset = \array_column($rows, 'migration');
-
-        // Clear statement pool to release SQLite cursor locks before DDL
-        $this->database->clearStatementPool();
-
-        $rolledBack = [];
-
-        foreach ($migrationsToReset as $name) {
-            $path = $this->findMigrationFile($name);
-
-            if ($path !== null) {
-                $migration = $this->resolveMigration($path);
-                $migration->down($this->schema);
+            if (empty($rows)) {
+                return [];
             }
 
-            $this->removeMigrationRecord($name);
-            $rolledBack[] = $name;
-        }
+            /** @var list<string> $names */
+            $names = \array_map(static fn (array $r): string => (string) $r['migration'], $rows);
 
-        return $rolledBack;
+            return $this->rollbackMigrations($names);
+        });
     }
 
     /**
@@ -668,6 +647,52 @@ class MigrationManager
     }
 
     /**
+     * Execute $fn while holding a driver-aware runner lock scoped to this
+     * manager's tracking table and ownership scope.
+     *
+     * @template T
+     *
+     * @param callable(): T $fn
+     *
+     * @return T
+     */
+    private function withRunnerLock(callable $fn): mixed
+    {
+        return MigrationLock::run(
+            $this->database,
+            $this->qualifiedTableName(),
+            $this->scope,
+            $this->lockTimeout,
+            $fn,
+        );
+    }
+
+    /**
+     * @param list<string> $names
+     *
+     * @return string[]
+     */
+    private function rollbackMigrations(array $names): array
+    {
+        $this->database->clearStatementPool();
+        $rolledBack = [];
+
+        foreach ($names as $name) {
+            $path = $this->findMigrationFile($name);
+
+            if ($path !== null) {
+                $migration = $this->resolveMigration($path);
+                $migration->down($this->schema);
+            }
+
+            $this->removeMigrationRecord($name);
+            $rolledBack[] = $name;
+        }
+
+        return $rolledBack;
+    }
+
+    /**
      * Physical column names of the tracking table, per driver catalog.
      *
      * @return list<string>
@@ -693,67 +718,50 @@ class MigrationManager
 
     /**
      * Get the next batch number.
-     *
-     * @return int
      */
     private function getNextBatchNumber(): int
     {
         $quoted = $this->quotedTableName();
-
-        $query = $this->database->execute(
-            $this->database->prepare(
-                "SELECT MAX(batch) as max_batch FROM {$quoted}",
-            ),
-        );
-        $row = $query->fetch();
+        $row = $this->database->execute($this->database->prepare("SELECT MAX(batch) as max_batch FROM {$quoted}"))->fetch();
 
         return ($row && $row['max_batch'] !== null) ? ((int) $row['max_batch'] + 1) : 1;
     }
 
     /**
      * Record a migration as applied in the tracking table.
-     *
-     * @param string $name Migration name
-     * @param int $batch Batch number
-     * @param string $checksum sha256 of the migration file bytes ('' = unknown)
      */
     private function recordMigration(string $name, int $batch, string $checksum = ''): void
     {
+        $pdo = $this->database->getDBAdapter();
         $quoted = $this->quotedTableName();
-        $quotedName = $this->database->getDBAdapter()->quote($name);
-        $quotedScope = $this->database->getDBAdapter()->quote($this->scope);
-        $quotedChecksum = $this->database->getDBAdapter()->quote($checksum);
-
-        $this->database->execute(
-            $this->database->prepare(
-                "INSERT INTO {$quoted} (migration, batch, scope, checksum) VALUES ({$quotedName}, {$batch}, {$quotedScope}, {$quotedChecksum})",
-            ),
+        $sql = \sprintf(
+            'INSERT INTO %s (migration, batch, scope, checksum) VALUES (%s, %d, %s, %s)',
+            $quoted,
+            $pdo->quote($name),
+            $batch,
+            $pdo->quote($this->scope),
+            $pdo->quote($checksum),
         );
+        $this->database->execute($this->database->prepare($sql));
     }
 
     /**
-     * Remove a migration record from the tracking table (this scope only —
-     * pre-M0 a name deleted every module's row with it, E4 again).
-     *
-     * @param string $name Migration name
+     * Remove a migration record from the tracking table (this scope only).
      */
     private function removeMigrationRecord(string $name): void
     {
-        $quoted = $this->quotedTableName();
-        $quotedName = $this->database->getDBAdapter()->quote($name);
-        $quotedScope = $this->database->getDBAdapter()->quote($this->scope);
-
-        $this->database->execute(
-            $this->database->prepare(
-                "DELETE FROM {$quoted} WHERE migration = {$quotedName} AND scope = {$quotedScope}",
-            ),
+        $pdo = $this->database->getDBAdapter();
+        $sql = \sprintf(
+            'DELETE FROM %s WHERE migration = %s AND scope = %s',
+            $this->quotedTableName(),
+            $pdo->quote($name),
+            $pdo->quote($this->scope),
         );
+        $this->database->execute($this->database->prepare($sql));
     }
 
     /**
      * Get the fully qualified tracking table name (with prefix).
-     *
-     * @return string
      */
     private function qualifiedTableName(): string
     {
@@ -761,10 +769,7 @@ class MigrationManager
     }
 
     /**
-     * Fast-path manifest helpers (M4). The manifest covers FILES only
-     * (name + content hash); applied-state correctness comes from the write
-     * discipline: it is stored only after a pass that left zero pending, and
-     * invalidated by every rollback/reset.
+     * Fast-path manifest hash covering discovered files (name + content sha256).
      */
     private function manifestHash(): ?string
     {
@@ -772,38 +777,26 @@ class MigrationManager
 
         foreach ($this->discover() as $name => $path) {
             $hash = \hash_file('sha256', $path);
-
             if ($hash === false) {
-                return null; // file vanished between scan and hash: no proof, take the full path
+                return null;
             }
-
             $parts[] = $name . ':' . $hash;
         }
 
-        if ($parts === []) {
-            return null; // nothing discovered: nothing to prove
-        }
-
-        return \hash('sha256', \implode("\n", $parts));
+        return $parts === [] ? null : \hash('sha256', \implode("\n", $parts));
     }
 
     private function manifestMatches(string $manifest): bool
     {
-        $query = $this->database->execute(
-            $this->database->prepare(
-                'SELECT manifest FROM ' . $this->quotedManifestName()
-                . ' WHERE scope = ' . $this->database->getDBAdapter()->quote($this->scope),
-            ),
-        );
-        $row = $query->fetch();
+        $sql = 'SELECT manifest FROM ' . $this->quotedManifestName()
+            . ' WHERE scope = ' . $this->database->getDBAdapter()->quote($this->scope);
+        $row = $this->database->execute($this->database->prepare($sql))->fetch();
 
         return \is_array($row) && ($row['manifest'] ?? '') === $manifest;
     }
 
     /**
-     * Upsert the scope's manifest — driver-branched on purpose: a single
-     * "portable upsert" does not exist (sqlite/pgsql ON CONFLICT vs MySQL
-     * ON DUPLICATE KEY).
+     * Upsert the scope's manifest (driver-specific syntax).
      */
     private function storeManifest(string $manifest): void
     {
@@ -813,12 +806,9 @@ class MigrationManager
         $driverType = $this->database->getDriverType() ?? 'sqlite';
 
         $sql = match ($driverType) {
-            'mysql', 'mariadb' => "INSERT INTO {$table} (scope, manifest) VALUES ({$qScope}, {$qHash}) "
-                . 'ON DUPLICATE KEY UPDATE manifest = VALUES(manifest)',
-            'pgsql' => "INSERT INTO {$table} (\"scope\", \"manifest\") VALUES ({$qScope}, {$qHash}) "
-                . 'ON CONFLICT ("scope") DO UPDATE SET "manifest" = EXCLUDED."manifest"',
-            default => "INSERT INTO {$table} (\"scope\", \"manifest\") VALUES ({$qScope}, {$qHash}) "
-                . 'ON CONFLICT ("scope") DO UPDATE SET "manifest" = excluded."manifest"',
+            'mysql', 'mariadb' => "INSERT INTO {$table} (scope, manifest) VALUES ({$qScope}, {$qHash}) ON DUPLICATE KEY UPDATE manifest = VALUES(manifest)",
+            'pgsql' => "INSERT INTO {$table} (\"scope\", \"manifest\") VALUES ({$qScope}, {$qHash}) ON CONFLICT (\"scope\") DO UPDATE SET \"manifest\" = EXCLUDED.\"manifest\"",
+            default => "INSERT INTO {$table} (\"scope\", \"manifest\") VALUES ({$qScope}, {$qHash}) ON CONFLICT (\"scope\") DO UPDATE SET \"manifest\" = excluded.\"manifest\"",
         };
 
         $this->database->execute($this->database->prepare($sql));
@@ -826,17 +816,11 @@ class MigrationManager
 
     private function clearManifest(): void
     {
-        $this->database->execute(
-            $this->database->prepare(
-                'DELETE FROM ' . $this->quotedManifestName()
-                . ' WHERE scope = ' . $this->database->getDBAdapter()->quote($this->scope),
-            ),
-        );
+        $sql = 'DELETE FROM ' . $this->quotedManifestName()
+            . ' WHERE scope = ' . $this->database->getDBAdapter()->quote($this->scope);
+        $this->database->execute($this->database->prepare($sql));
     }
 
-    /**
-     * Get the fully qualified manifest table name (with prefix, unquoted).
-     */
     private function qualifiedManifestName(): string
     {
         return $this->database->getPrefix() . self::MANIFEST_TABLE;
@@ -844,31 +828,19 @@ class MigrationManager
 
     private function quotedManifestName(): string
     {
-        $name = $this->qualifiedManifestName();
-        $driver = $this->database->getDriverType() ?? 'sqlite';
-
-        return match ($driver) {
-            'mysql', 'mariadb' => "`{$name}`",
-            default => '"' . $name . '"',
-        };
+        return $this->quoteIdentifier($this->qualifiedManifestName());
     }
 
-    /**
-     * Get the fully qualified and driver-quoted tracking table name.
-     *
-     * MySQL/MariaDB use backticks, PostgreSQL/SQLite use double quotes.
-     *
-     * @return string
-     */
     private function quotedTableName(): string
     {
-        $name = $this->qualifiedTableName();
+        return $this->quoteIdentifier($this->qualifiedTableName());
+    }
+
+    private function quoteIdentifier(string $name): string
+    {
         $driver = $this->database->getDriverType() ?? 'sqlite';
 
-        return match ($driver) {
-            'mysql', 'mariadb' => "`{$name}`",
-            default => '"' . $name . '"',
-        };
+        return ($driver === 'mysql' || $driver === 'mariadb') ? "`{$name}`" : '"' . $name . '"';
     }
 
     /**
