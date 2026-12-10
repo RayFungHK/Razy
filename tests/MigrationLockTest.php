@@ -610,20 +610,69 @@ class MigrationLockTest extends TestCase
             }
         }
 
-        // 2. file:/path, file:///path, file://localhost/path all resolve to the same canonical file.
+        // 2. file:/path, file:///path, file://localhost/path, and SQLite last-mode / untrimmed-key
+        //    queries that actually open the file all resolve to the same canonical file.
         $plainReal = \realpath($trickyPath);
         foreach ([
             $trickyPath,
             'file:' . $trickyPath,
             'file://' . $trickyPath,
             'file://localhost' . $trickyPath,
+            'file:' . $trickyPath . '?mode=memory&mode=rw',
+            'file:' . $trickyPath . '?mode=memory&mode=rwc',
+            'file:' . $trickyPath . '?mode=memory&mode=ro',
+            'file:' . $trickyPath . '?mode =memory',
+            'file:' . $trickyPath . '?mode = memory',
+            'file:' . $trickyPath . "?mode\t=memory",
         ] as $variant) {
             $variantDb = $this->fileDb($variant);
             $this->assertSame($plainReal, MigrationLock::resolveSqliteFilePath($variantDb), "URI variant failed: {$variant}");
         }
 
+        // 2b. Cross-process flock exclusion holds between plain path and mode=memory&mode=rw / mode =memory.
+        $proc2 = \proc_open([PHP_BINARY, $workerScript, $trickyPath], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes2);
+        $this->assertIsResource($proc2);
+        try {
+            $ready2 = $this->readLineWithTimeout($pipes2[1], 10.0);
+            $this->assertSame('LOCKED', \trim((string) $ready2));
+
+            foreach ([
+                'file:' . $trickyPath . '?mode=memory&mode=rw',
+                'file:' . $trickyPath . '?mode =memory',
+            ] as $trickyUri) {
+                $uriDb = $this->fileDb($trickyUri);
+                try {
+                    MigrationLock::run($uriDb, 'razy_migrations', 'vendor/tricky', 0, static function (): void {
+                    });
+                    $this->fail("Expected cross-process flock contention for {$trickyUri}");
+                } catch (DatabaseException $e) {
+                    $this->assertStringContainsString('migration lock', \strtolower($e->getMessage()));
+                }
+            }
+
+            \fwrite($pipes2[0], "GO\n");
+            \fclose($pipes2[0]);
+            $pipes2[0] = null;
+            $done2 = $this->readLineWithTimeout($pipes2[1], 10.0);
+            $this->assertSame('DONE', \trim((string) $done2));
+            \fclose($pipes2[1]);
+            \fclose($pipes2[2]);
+            \proc_close($proc2);
+            $proc2 = null;
+        } finally {
+            if (\is_resource($proc2)) {
+                @\proc_terminate($proc2);
+                @\proc_close($proc2);
+            }
+        }
+
         // 3. Genuine in-memory URIs resolve to null.
-        foreach ([':memory:', 'file::memory:', 'file:memdb1?mode=memory&cache=shared'] as $memVariant) {
+        foreach ([
+            ':memory:',
+            'file::memory:',
+            'file:memdb1?mode=memory&cache=shared',
+            'file:' . $trickyPath . '?mode=rw&mode=memory',
+        ] as $memVariant) {
             $memDb = $this->fileDb($memVariant);
             $this->assertNull(MigrationLock::resolveSqliteFilePath($memDb), "Memory URI misclassified: {$memVariant}");
         }

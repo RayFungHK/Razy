@@ -108,9 +108,7 @@ final class MigrationLock
     }
 
     /**
-     * Resolve the canonical filesystem path for a file-backed SQLite database,
-     * or null for in-memory (`:memory:`, `file::memory:`, or URI query `mode=memory`).
-     * Plain filesystem paths containing `mode=memory` are NEVER misclassified as in-memory.
+     * Resolve the canonical filesystem path for a file-backed SQLite database, or null for in-memory.
      */
     public static function resolveSqliteFilePath(Database $database): ?string
     {
@@ -119,24 +117,23 @@ final class MigrationLock
             return null;
         }
 
+        // Ask SQLite itself first so URI query rules can never disagree with the opened file.
+        $pdo = $database->getDBAdapter();
+        if ($pdo instanceof PDO) {
+            $pragmaPath = self::sqliteMainFileFromPragma($pdo);
+            if ($pragmaPath !== false) {
+                return $pragmaPath === '' ? null : self::canonicalizePath($pragmaPath);
+            }
+        }
+
         $raw = \trim($driver->getDatabasePath());
         if ($raw === '' || \strcasecmp($raw, ':memory:') === 0) {
             return null;
         }
 
         $path = \strncasecmp($raw, 'file:', 5) === 0 ? self::parseSqliteUriPath(\substr($raw, 5)) : $raw;
-        if ($path === null) {
-            return null;
-        }
 
-        $real = \realpath($path);
-        if ($real !== false) {
-            return $real;
-        }
-
-        $dir = \realpath(\dirname($path));
-
-        return $dir !== false ? $dir . DIRECTORY_SEPARATOR . \basename($path) : $path;
+        return $path === null ? null : self::canonicalizePath($path);
     }
 
     /**
@@ -319,6 +316,39 @@ final class MigrationLock
         }
     }
 
+    /** Read 'main' DB file from SQLite PRAGMA database_list ('' = memory, false = unavailable). */
+    private static function sqliteMainFileFromPragma(PDO $pdo): string|false
+    {
+        try {
+            $stmt = $pdo->query('PRAGMA database_list');
+            if ($stmt === false) {
+                return false;
+            }
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            $stmt->closeCursor();
+            foreach ($rows as $row) {
+                if (($row['name'] ?? null) === 'main' && \is_string($row['file'] ?? null)) {
+                    return $row['file'];
+                }
+            }
+        } catch (Throwable) {
+            return false;
+        }
+
+        return false;
+    }
+
+    private static function canonicalizePath(string $path): string
+    {
+        $real = \realpath($path);
+        if ($real !== false) {
+            return $real;
+        }
+        $dir = \realpath(\dirname($path));
+
+        return $dir !== false ? $dir . DIRECTORY_SEPARATOR . \basename($path) : $path;
+    }
+
     private static function parseSqliteUriPath(string $uriBody): ?string
     {
         $hashPos = \strpos($uriBody, '#');
@@ -330,11 +360,15 @@ final class MigrationLock
         if ($qPos !== false) {
             $query = \substr($uriBody, $qPos + 1);
             $uriBody = \substr($uriBody, 0, $qPos);
+            $lastMode = null;
             foreach (\explode('&', $query) as $param) {
                 $kv = \explode('=', $param, 2);
-                if (\count($kv) === 2 && \strcasecmp(\trim($kv[0]), 'mode') === 0 && \strcasecmp(\trim($kv[1]), 'memory') === 0) {
-                    return null;
+                if (\count($kv) === 2 && \rawurldecode($kv[0]) === 'mode') {
+                    $lastMode = \rawurldecode($kv[1]);
                 }
+            }
+            if ($lastMode === 'memory') {
+                return null;
             }
         }
 
