@@ -18,6 +18,7 @@ use Razy\Exception\DatabaseException;
 use Razy\Exception\QueryException;
 use ReflectionProperty;
 use RuntimeException;
+use Throwable;
 
 /**
  * RZ-MIGRATE-LOCK: driver-aware runner locking in MigrationManager.
@@ -390,13 +391,157 @@ class MigrationLockTest extends TestCase
         $this->assertMatchesRegularExpression('/^[A-Za-z0-9_]+$/', $mA);
         $this->assertNotSame($mA, $mB);
         $this->assertNotSame($mA, $mP);
+        $namedDatabase = MigrationLock::mysqlKey('razy_migrations', 'vendor/a', 'inventory');
+        $this->assertNotSame($mA, $namedDatabase);
+        $this->assertSame($namedDatabase, MigrationLock::mysqlKey('razy_migrations', 'vendor/a', 'Inventory'));
+        $this->assertNotSame($namedDatabase, MigrationLock::mysqlKey('razy_migrations', 'vendor/a', 'warehouse'));
 
         $sA = MigrationLock::sqliteLockPath('/tmp/app.sqlite', 'razy_migrations', 'vendor/a');
         $sB = MigrationLock::sqliteLockPath('/tmp/app.sqlite', 'razy_migrations', 'vendor/b');
         $sP = MigrationLock::sqliteLockPath('/tmp/app.sqlite', 'pref_razy_migrations', 'vendor/a');
-        $this->assertStringEndsWith('.razy-migrate.lock', $sA);
+        $this->assertStringEndsWith('.lock', $sA);
         $this->assertNotSame($sA, $sB);
         $this->assertNotSame($sA, $sP);
+        $this->assertSame($sA, MigrationLock::sqliteLockPath('/tmp/app.sqlite', 'RAZY_MIGRATIONS', 'vendor/a'));
+        $this->assertNotSame($sA, MigrationLock::sqliteLockPath('/tmp/app.sqlite', 'razy_migrations', 'vendor/A'));
+    }
+
+    public function testCallerTransactionsRefuseLocksBeforeTouchingSqlOrFiles(): void
+    {
+        $directory = $this->makeTempDir('sqlite_transaction');
+        $fileDb = $this->fileDb($directory . '/migration.sqlite');
+        $pdo = $fileDb->getDBAdapter();
+
+        $fileDb->beginTransaction();
+        try {
+            $this->assertLockRefused($fileDb, 'while a database transaction is active');
+        } finally {
+            $fileDb->rollback();
+        }
+
+        $pdo->beginTransaction();
+        try {
+            $this->assertFalse($fileDb->inTransaction());
+            $this->assertLockRefused($fileDb, 'while a database transaction is active');
+        } finally {
+            $pdo->rollBack();
+        }
+        $this->assertSame([], \glob($directory . '/.razy-migrate-*.lock'));
+
+        foreach (['pgsql', 'mysql'] as $driverType) {
+            $serverPdo = new RecordingLockPdo([1]);
+            $serverPdo->transactionActive = true;
+            $this->assertLockRefused($this->databaseWithFakeDriver($driverType, $serverPdo), 'while a database transaction is active');
+            $this->assertSame([], $serverPdo->queries);
+        }
+    }
+
+    public function testServerLocksRejectSamePdoReentryAndAllowOtherTargets(): void
+    {
+        foreach (['pgsql', 'mysql'] as $driverType) {
+            $pdo = new RecordingLockPdo([1, 1, 1, 1]);
+            $db = $this->databaseWithFakeDriver($driverType, $pdo);
+            $samePdo = $this->databaseWithFakeDriver($driverType, $pdo);
+
+            MigrationLock::run($db, 'RAZY_MIGRATIONS', 'vendor/scope', 0, function () use ($pdo, $samePdo): void {
+                $beforeReentry = $pdo->queries;
+                $this->assertLockRefused($samePdo, 'Cannot reenter migration lock');
+                $this->assertSame($beforeReentry, $pdo->queries);
+
+                $this->assertSame('other scope', MigrationLock::run($samePdo, 'RAZY_MIGRATIONS', 'vendor/Scope', 0, static fn () => 'other scope'));
+                $this->assertSame('other table', MigrationLock::run($samePdo, 'other_migrations', 'vendor/scope', 0, static fn () => 'other table'));
+            });
+
+            $this->assertSame('released', MigrationLock::run($db, 'RAZY_MIGRATIONS', 'vendor/scope', 0, static fn () => 'released'));
+        }
+    }
+
+    public function testSqliteCustomDriverUsesPragmaAndFailsClosedWithoutIt(): void
+    {
+        $path = $this->makeTempDir('sqlite_custom') . '/custom.sqlite';
+        $pdo = new PDO('sqlite:' . $path);
+        $db = $this->databaseWithFakeDriver('sqlite', $pdo);
+
+        $this->assertSame(\realpath($path), MigrationLock::resolveSqliteFilePath($db));
+        MigrationLock::run($db, 'razy_migrations', 'vendor/scope', 0, function () use ($path): void {
+            $this->assertFileExists(MigrationLock::sqliteLockPath(\realpath($path), 'razy_migrations', 'vendor/scope'));
+        });
+
+        $unidentified = $this->databaseWithFakeDriver('sqlite', new RecordingLockPdo([]));
+        $this->assertLockRefused($unidentified, 'Cannot determine the SQLite database path');
+    }
+
+    public function testSqliteLockFilenameStaysShortWithLongDatabaseBasename(): void
+    {
+        // The checkout path stays short on Windows, where the temp directory can exceed MAX_PATH.
+        $directory = DIRECTORY_SEPARATOR === '\\' ? SYSTEM_ROOT : $this->makeTempDir('sqlite_long_name');
+        $suffix = \bin2hex(\random_bytes(6)) . '.sqlite';
+        $dbPath = $directory . DIRECTORY_SEPARATOR . \str_repeat('x', 230 - \strlen($suffix)) . $suffix;
+        $lockPath = null;
+        try {
+            $db = $this->fileDb($dbPath);
+            $resolved = MigrationLock::resolveSqliteFilePath($db);
+            $this->assertSame(230, \strlen(\basename($resolved)));
+            $lockPath = MigrationLock::sqliteLockPath($resolved, 'RAZY_MIGRATIONS', 'vendor/scope');
+
+            MigrationLock::run($db, 'razy_migrations', 'vendor/scope', 0, function () use ($lockPath, $resolved): void {
+                $this->assertSame(\dirname($resolved), \dirname($lockPath));
+                $this->assertMatchesRegularExpression('/^\.razy-migrate-[a-f0-9]{32}\.lock$/D', \basename($lockPath));
+                $this->assertFileExists($lockPath);
+            });
+        } finally {
+            unset($db);
+            if ($lockPath !== null) {
+                \unlink($lockPath);
+            }
+            if (\is_file($dbPath)) {
+                \unlink($dbPath);
+            }
+        }
+    }
+
+    public function testSharedSqliteMemoryUrisContendAcrossConnectionsAndPrivateOnesDoNot(): void
+    {
+        $identity = 'mem_' . \bin2hex(\random_bytes(6));
+        $a = $this->fileDb("file:{$identity}?mode=memory&cache=private&cache=shared");
+        $b = $this->fileDb("file:{$identity}?mode=memory&c%61che=shar%65d");
+        $private = $this->fileDb("file:{$identity}?mode=memory&cache=shared&cache=private");
+        $different = $this->fileDb("file:{$identity}_other?mode=memory&cache=shared");
+        $b->getDBAdapter()->exec('CREATE TABLE only_in_shared_memory (id INTEGER)');
+        $this->assertSame('only_in_shared_memory', $a->getDBAdapter()->query("SELECT name FROM sqlite_master WHERE name = 'only_in_shared_memory'")->fetchColumn());
+
+        MigrationLock::run($a, 'RAZY_MIGRATIONS', 'vendor/scope', 0, function () use ($b, $private, $different): void {
+            $this->assertLockRefused($b, 'within 0s');
+            $this->assertSame('private URI', MigrationLock::run($private, 'razy_migrations', 'vendor/scope', 0, static fn () => 'private URI'));
+            $this->assertSame('different URI', MigrationLock::run($different, 'razy_migrations', 'vendor/scope', 0, static fn () => 'different URI'));
+            $this->assertSame('other scope', MigrationLock::run($b, 'razy_migrations', 'vendor/Scope', 0, static fn () => 'other scope'));
+        });
+
+        $this->assertSame('released', MigrationLock::run($b, 'razy_migrations', 'vendor/scope', 0, static fn () => 'released'));
+        MigrationLock::run($this->memoryDb(), 'razy_migrations', 'vendor/scope', 0, function (): void {
+            $this->assertSame('fresh memory', MigrationLock::run($this->memoryDb(), 'razy_migrations', 'vendor/scope', 0, static fn () => 'fresh memory'));
+        });
+    }
+
+    public function testPostgresPollingDoesNotRetryAfterADelayedAttemptConsumesDeadline(): void
+    {
+        $attempts = 0;
+
+        try {
+            MigrationLock::poll(static function () use (&$attempts): bool {
+                if (++$attempts === 1) {
+                    \usleep(1_050_000);
+
+                    return false;
+                }
+
+                return true;
+            }, 'vendor/scope', 1);
+            $this->fail('A late retry acquired the migration lock');
+        } catch (DatabaseException $e) {
+            $this->assertStringContainsString('within 1s', $e->getMessage());
+            $this->assertSame(1, $attempts);
+        }
     }
 
     // ── PostgreSQL SQL & timeout behavior (driver double) ─────────
@@ -416,10 +561,10 @@ class MigrationLockTest extends TestCase
         });
 
         $this->assertTrue($ran);
-        $this->assertSame('SELECT pg_try_advisory_lock(?, ?)', $pdo->queries[0]['sql']);
+        $this->assertSame('SELECT pg_try_advisory_lock(CAST(? AS integer), CAST(? AS integer))', $pdo->queries[0]['sql']);
         $this->assertSame([1 => $k1, 2 => $k2], $pdo->queries[0]['bindings']);
-        $this->assertSame('SELECT pg_try_advisory_lock(?, ?)', $pdo->queries[1]['sql']);
-        $this->assertSame('SELECT pg_advisory_unlock(?, ?)', $pdo->queries[2]['sql']);
+        $this->assertSame('SELECT pg_try_advisory_lock(CAST(? AS integer), CAST(? AS integer))', $pdo->queries[1]['sql']);
+        $this->assertSame('SELECT pg_advisory_unlock(CAST(? AS integer), CAST(? AS integer))', $pdo->queries[2]['sql']);
         $this->assertSame([1 => $k1, 2 => $k2], $pdo->queries[2]['bindings']);
 
         foreach ($pdo->queries as $q) {
@@ -455,29 +600,30 @@ class MigrationLockTest extends TestCase
             $this->assertSame('primary failure', $e->getMessage());
         }
         $this->assertCount(2, $pdoThrow->queries);
-        $this->assertSame('SELECT pg_advisory_unlock(?, ?)', $pdoThrow->queries[1]['sql']);
+        $this->assertSame('SELECT pg_advisory_unlock(CAST(? AS integer), CAST(? AS integer))', $pdoThrow->queries[1]['sql']);
     }
 
     // ── MySQL / MariaDB SQL & timeout behavior (driver double) ────
 
     public function testMysqlAndMariadbGetLockAndReleaseLockBehavior(): void
     {
-        $expectedKey = MigrationLock::mysqlKey('razy_migrations', 'vendor/my');
+        $expectedKey = MigrationLock::mysqlKey('razy_migrations', 'vendor/my', 'Inventory');
 
         foreach (['mysql', 'mariadb'] as $driverType) {
             // 1. Acquire returns 1 -> runs -> RELEASE_LOCK called in finally.
             $pdo = new RecordingLockPdo([]);
             $pdo->setTryLockQueue([1]);
+            $pdo->databaseName = 'Inventory';
             $db = $this->databaseWithFakeDriver($driverType, $pdo);
 
             $result = MigrationLock::run($db, 'razy_migrations', 'vendor/my', 12, static fn (): string => 'ok');
 
             $this->assertSame('ok', $result);
-            $this->assertCount(2, $pdo->queries);
-            $this->assertSame('SELECT GET_LOCK(?, ?)', $pdo->queries[0]['sql']);
-            $this->assertSame([1 => $expectedKey, 2 => 12], $pdo->queries[0]['bindings']);
-            $this->assertSame('SELECT RELEASE_LOCK(?)', $pdo->queries[1]['sql']);
-            $this->assertSame([1 => $expectedKey], $pdo->queries[1]['bindings']);
+            $this->assertSame([
+                ['sql' => 'SELECT DATABASE()', 'bindings' => []],
+                ['sql' => 'SELECT GET_LOCK(?, ?)', 'bindings' => [1 => $expectedKey, 2 => 12]],
+                ['sql' => 'SELECT RELEASE_LOCK(?)', 'bindings' => [1 => $expectedKey]],
+            ], $pdo->queries);
 
             // 2. GET_LOCK returns 0 (timeout) or null (server error) -> DatabaseException, no RELEASE_LOCK.
             foreach ([
@@ -495,7 +641,7 @@ class MigrationLockTest extends TestCase
                 } catch (DatabaseException $e) {
                     $this->assertSame($expectedMsg, $e->getMessage());
                 }
-                $this->assertCount(1, $pdoFail->queries, 'must not call RELEASE_LOCK when GET_LOCK did not return 1');
+                $this->assertCount(2, $pdoFail->queries, 'must not call RELEASE_LOCK when GET_LOCK did not return 1');
             }
 
             // 3. Critical section throws -> RELEASE_LOCK still called, original exception unmasked.
@@ -511,9 +657,99 @@ class MigrationLockTest extends TestCase
             } catch (RuntimeException $e) {
                 $this->assertSame('mysql up boom', $e->getMessage());
             }
-            $this->assertCount(2, $pdoErr->queries);
-            $this->assertSame('SELECT RELEASE_LOCK(?)', $pdoErr->queries[1]['sql']);
+            $this->assertCount(3, $pdoErr->queries);
+            $this->assertSame(MigrationLock::mysqlKey('razy_migrations', 'vendor/my'), $pdoErr->queries[1]['bindings'][1]);
+            $this->assertSame('SELECT RELEASE_LOCK(?)', $pdoErr->queries[2]['sql']);
         }
+    }
+
+    public function testServerUnlockFailuresPropagateAfterSuccessAndPreservePrimaryExceptions(): void
+    {
+        foreach (['pgsql', 'mysql'] as $driverType) {
+            foreach ([false, 0, null, 'error'] as $unlockResult) {
+                $pdo = new RecordingLockPdo([1, 1, 1]);
+                $pdo->unlockResult = $unlockResult;
+                $pdo->throwOnUnlock = $unlockResult === 'error';
+                $db = $this->databaseWithFakeDriver($driverType, $pdo);
+
+                try {
+                    MigrationLock::run($db, 'razy_migrations', 'vendor/scope', 0, static fn () => 'body succeeded');
+                    $this->fail('A failed unlock was reported as success');
+                } catch (DatabaseException $e) {
+                    $this->assertStringContainsString('Could not release migration lock', $e->getMessage());
+                }
+
+                $primary = new RuntimeException('primary migration failure');
+                try {
+                    MigrationLock::run($db, 'razy_migrations', 'vendor/scope', 0, static fn () => throw $primary);
+                    $this->fail('The migration failure did not propagate');
+                } catch (RuntimeException $e) {
+                    $this->assertSame($primary, $e);
+                }
+
+                $pdo->unlockResult = $driverType === 'pgsql' ? 't' : '1';
+                $pdo->throwOnUnlock = false;
+                $this->assertSame('released', MigrationLock::run($db, 'razy_migrations', 'vendor/scope', 0, static fn () => 'released'));
+            }
+        }
+    }
+
+    public function testLostServerConnectionBeforeAcquisitionRecoversAndBindsLockToNewPdo(): void
+    {
+        foreach (['pgsql' => ['08006', 7, 'connection failure'], 'mysql' => ['HY000', 2006, 'server has gone away']] as $driverType => $errorInfo) {
+            $lost = new PDOException('simulated lost connection');
+            $lost->errorInfo = $errorInfo;
+            $oldPdo = new RecordingLockPdo([$lost]);
+            $newPdo = new RecordingLockPdo([1]);
+            $oldPdo->databaseName = 'old_inventory';
+            $newPdo->databaseName = 'new_inventory';
+            $db = $this->databaseWithFakeDriver($driverType, $oldPdo);
+            $driver = $db->getDriver();
+            $driver->reconnectAdapter = $newPdo;
+            FakeLockDriver::$reconnectCalls = 0;
+            $oldPool = $db->getStatementPool();
+            $oldTransaction = $db->getTransaction();
+
+            MigrationLock::run($db, 'razy_migrations', 'vendor/scope', 0, function () use ($db, $driver, $newPdo, $oldPool, $oldTransaction): void {
+                $this->assertSame($newPdo, $db->getDBAdapter());
+                $this->assertSame($newPdo, $driver->getAdapter());
+                $this->assertTrue($driver->isReconnectSuppressed());
+                $this->assertNotSame($oldPool, $db->getStatementPool());
+                $this->assertNotSame($oldTransaction, $db->getTransaction());
+                $beforeReentry = $newPdo->queries;
+                $this->assertLockRefused($db, 'Cannot reenter migration lock');
+                $this->assertSame($beforeReentry, $newPdo->queries);
+            });
+
+            $this->assertSame(1, FakeLockDriver::$reconnectCalls);
+            if ($driverType === 'mysql') {
+                $this->assertCount(2, $oldPdo->queries);
+                $this->assertSame('SELECT RELEASE_LOCK(?)', $newPdo->queries[2]['sql']);
+                $newKey = MigrationLock::mysqlKey('razy_migrations', 'vendor/scope', 'new_inventory');
+                $this->assertSame([$newKey, 0], \array_values($newPdo->queries[1]['bindings']));
+                $this->assertSame([$newKey], \array_values($newPdo->queries[2]['bindings']));
+            } else {
+                $this->assertCount(1, $oldPdo->queries);
+                $this->assertSame('SELECT pg_advisory_unlock(CAST(? AS integer), CAST(? AS integer))', $newPdo->queries[1]['sql']);
+            }
+        }
+    }
+
+    public function testFailedAcquisitionDoesNotReconnectTwice(): void
+    {
+        $lost = new PDOException('simulated lost connection');
+        $lost->errorInfo = ['HY000', 2006, 'server has gone away'];
+        $oldPdo = new RecordingLockPdo([$lost]);
+        $newPdo = new RecordingLockPdo([$lost, 1]);
+        $db = $this->databaseWithFakeDriver('mysql', $oldPdo);
+        $db->getDriver()->reconnectAdapter = $newPdo;
+        FakeLockDriver::$reconnectCalls = 0;
+
+        $this->assertLockRefused($db, 'Failed to acquire mysql migration lock');
+        $this->assertSame(1, FakeLockDriver::$reconnectCalls);
+        $this->assertCount(2, $oldPdo->queries);
+        $this->assertCount(2, $newPdo->queries);
+        $this->assertSame('can retry', MigrationLock::run($db, 'razy_migrations', 'vendor/scope', 0, static fn () => 'can retry'));
     }
 
     public function testMysqlReconnectIsSuppressedWhileRunnerLockIsHeldAndSessionSwapThrows(): void
@@ -558,12 +794,157 @@ class MigrationLockTest extends TestCase
         $workDir = $this->makeTempDir('sqlite_uri_edge');
         $trickyPath = $workDir . '/mode=memory.sqlite';
         $db = $this->fileDb($trickyPath);
+        $plainReal = \realpath($trickyPath);
+        $this->assertSame($plainReal, MigrationLock::resolveSqliteFilePath($db));
 
-        // 1. Real file whose name contains `mode=memory` MUST resolve to its file path and use cross-process flock().
-        $resolved = MigrationLock::resolveSqliteFilePath($db);
-        $this->assertSame(\realpath($trickyPath), $resolved);
+        $uriPath = \str_replace('\\', '/', $trickyPath);
+        if (\preg_match('~^[A-Za-z]:/~', $uriPath)) {
+            $uriPath = '/' . $uriPath;
+        }
+        $fileUris = [
+            'file:' . $uriPath,
+            'file://' . $uriPath,
+            'file://localhost' . $uriPath,
+            'file:' . $uriPath . '?mode=memory&mode=rw',
+            'file:' . $uriPath . '?mode=memory&mode=rwc',
+            'file:' . $uriPath . '?mode=memory&mode=ro',
+            'file:' . $uriPath . '?mode =memory',
+            'file:' . $uriPath . '?mode = memory',
+            'file:' . $uriPath . "?mode\t=memory",
+        ];
 
-        $workerScript = $workDir . '/hold_tricky.php';
+        $adapter = new ReflectionProperty(Database::class, 'adapter');
+        foreach ($fileUris as $uri) {
+            $uriDb = $this->fileDb($uri);
+            $this->assertSame($plainReal, MigrationLock::resolveSqliteFilePath($uriDb), "URI variant failed: {$uri}");
+            $adapter->setValue($uriDb, new RecordingLockPdo([]));
+            $this->assertSame($plainReal, MigrationLock::resolveSqliteFilePath($uriDb), "URI fallback failed: {$uri}");
+        }
+
+        $this->assertSqliteUriFlockContention($workDir, $trickyPath, [$trickyPath, ...$fileUris]);
+
+        foreach ([
+            ':memory:',
+            'file::memory:',
+            'file:memdb1?mode=memory&cache=shared',
+            'file:' . $uriPath . '?mode=rw&mode=memory',
+        ] as $uri) {
+            $this->assertNull(MigrationLock::resolveSqliteFilePath($this->fileDb($uri)), "Memory URI misclassified: {$uri}");
+        }
+    }
+
+    // ── Real PostgreSQL dual-connection test (when PG is configured) ─
+
+    public function testPostgresRealDualConnectionAdvisoryLockContentionAndRelease(): void
+    {
+        [$db1, $db2] = $this->nativePostgresConnections();
+        $pdo = $db1->getDBAdapter();
+        $suffix = \bin2hex(\random_bytes(4));
+        $scopeA = 'lock/pg_a_' . $suffix;
+        $scopeB = 'lock/pg_b_' . $suffix;
+        $tableA = 'razy_lock_pga_' . $suffix;
+        $tableB = 'razy_lock_pgb_' . $suffix;
+
+        [$dirA1, $dirA2, $dirB] = $this->preparePostgresFixtures($db2, $scopeA, $scopeB, $tableA, $tableB);
+
+        $primaryFailure = null;
+        try {
+            $mgr1 = new MigrationManager($db1, $scopeA, lockTimeout: 0);
+            $mgr1->addPath($dirA1);
+            $this->assertSame(['2026_12_10_030000_PgFirst'], $mgr1->migrate());
+
+            // While session 1 held the advisory lock, session 2 on the SAME scope was blocked...
+            $this->assertIsString($GLOBALS['__razy_pg_contend_err']);
+            $this->assertStringContainsString('migration lock', \strtolower($GLOBALS['__razy_pg_contend_err']));
+            // ...while session 2 on a DIFFERENT scope succeeded immediately.
+            $this->assertSame(['2026_12_10_030002_PgOther'], $GLOBALS['__razy_pg_other_applied']);
+
+            // Now that session 1 released the advisory lock in finally, session 2 succeeds cleanly.
+            $mgr2After = new MigrationManager($db2, $scopeA, lockTimeout: 0);
+            $mgr2After->addPath($dirA1);
+            $mgr2After->addPath($dirA2);
+            $this->assertSame(['2026_12_10_030001_PgSecond'], $mgr2After->migrate());
+        } catch (Throwable $e) {
+            $primaryFailure = $e;
+
+            throw $e;
+        } finally {
+            $this->clearPostgresFixtureGlobals();
+            try {
+                $this->cleanPostgresFixtures($pdo, [$tableA, "{$tableA}_2", $tableB], $scopeA, $scopeB);
+            } catch (PDOException $e) {
+                if ($primaryFailure === null) {
+                    throw $e;
+                }
+            }
+        }
+    }
+
+    // ── CLI --lock-timeout validation & wiring ────────────────────
+
+    public function testCliRejectsInvalidLockTimeoutValues(): void
+    {
+        $invalidArgs = [
+            '--lock-timeout=-1',
+            '--lock-timeout=abc',
+            '--lock-timeout=1.5',
+            '--lock-timeout=',
+            '--lock-timeout',
+            '--lock-timeout=00099999999999999999999',
+        ];
+
+        foreach ($invalidArgs as $flag) {
+            [$exitCode, $output] = $this->runMigrateCli(['nonexistent_dist', $flag]);
+            $this->assertNotSame(0, $exitCode, "Expected non-zero exit for {$flag}");
+            $this->assertStringContainsString('[ERROR]', $output, "Expected [ERROR] output for {$flag}");
+            $this->assertStringContainsString('--lock-timeout', $output, "Expected --lock-timeout mention for {$flag}");
+        }
+    }
+
+    public function testCliAcceptsZeroPaddedTimeoutAsZero(): void
+    {
+        $zero = $this->runMigrateCli(['nonexistent_dist', '--lock-timeout=0']);
+        $padded = $this->runMigrateCli(['nonexistent_dist', '--lock-timeout=00']);
+
+        $this->assertSame($zero, $padded);
+        $this->assertStringContainsString('Distributor folder not found', $padded[1]);
+    }
+
+    public function testReadLineTimeoutDoesNotBlockOnAPartialFlush(): void
+    {
+        $script = 'echo "READY\npartial"; flush(); usleep(1500000);';
+        $proc = \proc_open([PHP_BINARY, '-r', $script], [1 => ['pipe', 'w']], $pipes);
+        $this->assertIsResource($proc);
+        try {
+            $this->assertSame('READY', \trim((string) $this->readLineWithTimeout($pipes[1], 5)));
+            $start = \hrtime(true);
+            $this->assertNull($this->readLineWithTimeout($pipes[1], 0.05));
+            $this->assertLessThan(500_000_000, \hrtime(true) - $start);
+        } finally {
+            \proc_terminate($proc);
+            \fclose($pipes[1]);
+            \proc_close($proc);
+        }
+    }
+
+    public function testCliDocumentsAndWiresLockTimeoutOnlyOnWritePaths(): void
+    {
+        $src = (string) \file_get_contents(SYSTEM_ROOT . '/src/system/terminal/migrate.inc.php');
+
+        $this->assertStringContainsString('--lock-timeout=<seconds>', $src);
+        $this->assertStringContainsString('$manager->setLockTimeout($lockTimeout);', $src);
+
+        $statusPos = \strpos($src, 'if ($statusOnly)');
+        $setTimeoutPos = \strpos($src, '$manager->setLockTimeout($lockTimeout);');
+        $this->assertIsInt($statusPos);
+        $this->assertIsInt($setTimeoutPos);
+        $this->assertGreaterThan($statusPos, $setTimeoutPos, '--status must return before write-path lock configuration');
+    }
+
+    /** @param list<string> $paths */
+    private function assertSqliteUriFlockContention(string $workDir, string $lockTarget, array $paths): void
+    {
+        $worker = $workDir . '/hold_tricky.php';
         $autoload = \var_export(SYSTEM_ROOT . '/vendor/autoload.php', true);
         $workerCode = <<<PHP
             <?php
@@ -571,116 +952,35 @@ class MigrationLockTest extends TestCase
             require {$autoload};
             \$db = new \\Razy\\Database('child_tricky');
             \$db->connectWithDriver('sqlite', ['database' => \$argv[1]]);
-            \\Razy\\Database\\MigrationLock::run(\$db, 'razy_migrations', 'vendor/tricky', 5, static function (): void {
+            \\Razy\\Database\\MigrationLock::run(\$db, 'razy_migrations', 'vendor/scope', 5, static function (): void {
                 echo "LOCKED\\n";
-                if (\\function_exists('flush')) { \\flush(); }
+                \\flush();
                 \\fgets(STDIN);
             });
             echo "DONE\\n";
             PHP;
-        \file_put_contents($workerScript, $workerCode);
+        \file_put_contents($worker, $workerCode);
 
-        $proc = \proc_open([PHP_BINARY, $workerScript, $trickyPath], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        $proc = \proc_open([PHP_BINARY, $worker, $lockTarget], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
         $this->assertIsResource($proc);
         try {
-            $ready = $this->readLineWithTimeout($pipes[1], 10.0);
-            $this->assertSame('LOCKED', \trim((string) $ready));
-
-            try {
-                MigrationLock::run($db, 'razy_migrations', 'vendor/tricky', 0, static function (): void {
-                });
-                $this->fail('Expected cross-process flock contention on mode=memory.sqlite');
-            } catch (DatabaseException $e) {
-                $this->assertStringContainsString('migration lock', \strtolower($e->getMessage()));
+            $this->assertSame('LOCKED', \trim((string) $this->readLineWithTimeout($pipes[1], 10)));
+            foreach ($paths as $path) {
+                $this->assertLockRefused($this->fileDb($path), 'within 0s');
             }
 
             \fwrite($pipes[0], "GO\n");
-            \fclose($pipes[0]);
-            $pipes[0] = null;
-            $done = $this->readLineWithTimeout($pipes[1], 10.0);
-            $this->assertSame('DONE', \trim((string) $done));
-            \fclose($pipes[1]);
-            \fclose($pipes[2]);
+            $this->assertSame('DONE', \trim((string) $this->readLineWithTimeout($pipes[1], 10)));
+        } finally {
+            foreach ($pipes as $pipe) {
+                \fclose($pipe);
+            }
             \proc_close($proc);
-            $proc = null;
-        } finally {
-            if (\is_resource($proc)) {
-                @\proc_terminate($proc);
-                @\proc_close($proc);
-            }
-        }
-
-        // 2. file:/path, file:///path, file://localhost/path, and SQLite last-mode / untrimmed-key
-        //    queries that actually open the file all resolve to the same canonical file.
-        $plainReal = \realpath($trickyPath);
-        foreach ([
-            $trickyPath,
-            'file:' . $trickyPath,
-            'file://' . $trickyPath,
-            'file://localhost' . $trickyPath,
-            'file:' . $trickyPath . '?mode=memory&mode=rw',
-            'file:' . $trickyPath . '?mode=memory&mode=rwc',
-            'file:' . $trickyPath . '?mode=memory&mode=ro',
-            'file:' . $trickyPath . '?mode =memory',
-            'file:' . $trickyPath . '?mode = memory',
-            'file:' . $trickyPath . "?mode\t=memory",
-        ] as $variant) {
-            $variantDb = $this->fileDb($variant);
-            $this->assertSame($plainReal, MigrationLock::resolveSqliteFilePath($variantDb), "URI variant failed: {$variant}");
-        }
-
-        // 2b. Cross-process flock exclusion holds between plain path and mode=memory&mode=rw / mode =memory.
-        $proc2 = \proc_open([PHP_BINARY, $workerScript, $trickyPath], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes2);
-        $this->assertIsResource($proc2);
-        try {
-            $ready2 = $this->readLineWithTimeout($pipes2[1], 10.0);
-            $this->assertSame('LOCKED', \trim((string) $ready2));
-
-            foreach ([
-                'file:' . $trickyPath . '?mode=memory&mode=rw',
-                'file:' . $trickyPath . '?mode =memory',
-            ] as $trickyUri) {
-                $uriDb = $this->fileDb($trickyUri);
-                try {
-                    MigrationLock::run($uriDb, 'razy_migrations', 'vendor/tricky', 0, static function (): void {
-                    });
-                    $this->fail("Expected cross-process flock contention for {$trickyUri}");
-                } catch (DatabaseException $e) {
-                    $this->assertStringContainsString('migration lock', \strtolower($e->getMessage()));
-                }
-            }
-
-            \fwrite($pipes2[0], "GO\n");
-            \fclose($pipes2[0]);
-            $pipes2[0] = null;
-            $done2 = $this->readLineWithTimeout($pipes2[1], 10.0);
-            $this->assertSame('DONE', \trim((string) $done2));
-            \fclose($pipes2[1]);
-            \fclose($pipes2[2]);
-            \proc_close($proc2);
-            $proc2 = null;
-        } finally {
-            if (\is_resource($proc2)) {
-                @\proc_terminate($proc2);
-                @\proc_close($proc2);
-            }
-        }
-
-        // 3. Genuine in-memory URIs resolve to null.
-        foreach ([
-            ':memory:',
-            'file::memory:',
-            'file:memdb1?mode=memory&cache=shared',
-            'file:' . $trickyPath . '?mode=rw&mode=memory',
-        ] as $memVariant) {
-            $memDb = $this->fileDb($memVariant);
-            $this->assertNull(MigrationLock::resolveSqliteFilePath($memDb), "Memory URI misclassified: {$memVariant}");
         }
     }
 
-    // ── Real PostgreSQL dual-connection test (when PG is configured) ─
-
-    public function testPostgresRealDualConnectionAdvisoryLockContentionAndRelease(): void
+    /** @return array{Database, Database} */
+    private function nativePostgresConnections(): array
     {
         $host = \getenv('RAZY_TEST_PGSQL_HOST');
         if ($host === false || $host === '') {
@@ -700,12 +1000,15 @@ class MigrationLockTest extends TestCase
         $this->assertTrue($db1->connectWithDriver('pgsql', $config), 'failed to connect first PostgreSQL session');
         $this->assertTrue($db2->connectWithDriver('pgsql', $config), 'failed to connect second PostgreSQL session');
 
-        $suffix = \bin2hex(\random_bytes(4));
-        $scopeA = 'lock/pg_a_' . $suffix;
-        $scopeB = 'lock/pg_b_' . $suffix;
-        $tableA = 'razy_lock_pga_' . $suffix;
-        $tableB = 'razy_lock_pgb_' . $suffix;
+        $db1->getDBAdapter()->setAttribute(PDO::ATTR_EMULATE_PREPARES, false);
+        $db2->getDBAdapter()->setAttribute(PDO::ATTR_EMULATE_PREPARES, false);
 
+        return [$db1, $db2];
+    }
+
+    /** @return array{string, string, string} */
+    private function preparePostgresFixtures(Database $db2, string $scopeA, string $scopeB, string $tableA, string $tableB): array
+    {
         $workDir = $this->makeTempDir('pg_live');
         $dirA1 = $workDir . '/a1';
         $dirA2 = $workDir . '/a2';
@@ -752,80 +1055,52 @@ class MigrationLockTest extends TestCase
             '$schema->dropIfExists(\'' . $tableA . '\');',
         );
 
-        try {
-            $mgr1 = new MigrationManager($db1, $scopeA, lockTimeout: 0);
-            $mgr1->addPath($dirA1);
-            $this->assertSame(['2026_12_10_030000_PgFirst'], $mgr1->migrate());
+        return [$dirA1, $dirA2, $dirB];
+    }
 
-            // While session 1 held the advisory lock, session 2 on the SAME scope was blocked...
-            $this->assertIsString($GLOBALS['__razy_pg_contend_err']);
-            $this->assertStringContainsString('migration lock', \strtolower($GLOBALS['__razy_pg_contend_err']));
-            // ...while session 2 on a DIFFERENT scope succeeded immediately.
-            $this->assertSame(['2026_12_10_030002_PgOther'], $GLOBALS['__razy_pg_other_applied']);
+    private function clearPostgresFixtureGlobals(): void
+    {
+        unset(
+            $GLOBALS['__razy_pg_db2'],
+            $GLOBALS['__razy_pg_scope_a'],
+            $GLOBALS['__razy_pg_scope_b'],
+            $GLOBALS['__razy_pg_dir_a2'],
+            $GLOBALS['__razy_pg_dir_b'],
+            $GLOBALS['__razy_pg_contend_err'],
+            $GLOBALS['__razy_pg_other_applied'],
+        );
+    }
 
-            // Now that session 1 released the advisory lock in finally, session 2 succeeds cleanly.
-            $mgr2After = new MigrationManager($db2, $scopeA, lockTimeout: 0);
-            $mgr2After->addPath($dirA1);
-            $mgr2After->addPath($dirA2);
-            $this->assertSame(['2026_12_10_030001_PgSecond'], $mgr2After->migrate());
-        } finally {
-            unset(
-                $GLOBALS['__razy_pg_db2'],
-                $GLOBALS['__razy_pg_scope_a'],
-                $GLOBALS['__razy_pg_scope_b'],
-                $GLOBALS['__razy_pg_dir_a2'],
-                $GLOBALS['__razy_pg_dir_b'],
-                $GLOBALS['__razy_pg_contend_err'],
-                $GLOBALS['__razy_pg_other_applied'],
-            );
-
-            $pdo = $db1->getDBAdapter();
-            if ($pdo instanceof PDO) {
-                @$pdo->exec("DROP TABLE IF EXISTS \"{$tableA}\"");
-                @$pdo->exec("DROP TABLE IF EXISTS \"{$tableA}_2\"");
-                @$pdo->exec("DROP TABLE IF EXISTS \"{$tableB}\"");
-                @$pdo->exec('DELETE FROM "' . MigrationManager::TRACKING_TABLE . '" WHERE scope IN (' . $pdo->quote($scopeA) . ', ' . $pdo->quote($scopeB) . ')');
-                @$pdo->exec('DELETE FROM "' . MigrationManager::MANIFEST_TABLE . '" WHERE scope IN (' . $pdo->quote($scopeA) . ', ' . $pdo->quote($scopeB) . ')');
+    /** @param list<string> $tables */
+    private function cleanPostgresFixtures(PDO $pdo, array $tables, string $scopeA, string $scopeB): void
+    {
+        foreach ($tables as $table) {
+            $pdo->exec("DROP TABLE IF EXISTS \"{$table}\"");
+        }
+        $exists = $pdo->prepare('SELECT to_regclass(?)');
+        foreach ([MigrationManager::TRACKING_TABLE, MigrationManager::MANIFEST_TABLE] as $table) {
+            $exists->execute([$table]);
+            $registeredTable = $exists->fetchColumn();
+            $exists->closeCursor();
+            if (\is_string($registeredTable)) {
+                $pdo->prepare("DELETE FROM \"{$table}\" WHERE scope IN (?, ?)")->execute([$scopeA, $scopeB]);
             }
         }
     }
 
-    // ── CLI --lock-timeout validation & wiring ────────────────────
+    // ── Helpers ───────────────────────────────────────────────────
 
-    public function testCliRejectsInvalidLockTimeoutValues(): void
+    private function assertLockRefused(Database $db, string $message): void
     {
-        $invalidArgs = [
-            '--lock-timeout=-1',
-            '--lock-timeout=abc',
-            '--lock-timeout=1.5',
-            '--lock-timeout=',
-            '--lock-timeout',
-            '--lock-timeout=99999999999999999999',
-        ];
-
-        foreach ($invalidArgs as $flag) {
-            [$exitCode, $output] = $this->runMigrateCli(['nonexistent_dist', $flag]);
-            $this->assertNotSame(0, $exitCode, "Expected non-zero exit for {$flag}");
-            $this->assertStringContainsString('[ERROR]', $output, "Expected [ERROR] output for {$flag}");
-            $this->assertStringContainsString('--lock-timeout', $output, "Expected --lock-timeout mention for {$flag}");
+        try {
+            MigrationLock::run($db, 'razy_migrations', 'vendor/scope', 0, function (): void {
+                $this->fail('The critical section ran after lock refusal');
+            });
+            $this->fail('Expected the migration lock to be refused');
+        } catch (DatabaseException $e) {
+            $this->assertStringContainsString($message, $e->getMessage());
         }
     }
-
-    public function testCliDocumentsAndWiresLockTimeoutOnlyOnWritePaths(): void
-    {
-        $src = (string) \file_get_contents(SYSTEM_ROOT . '/src/system/terminal/migrate.inc.php');
-
-        $this->assertStringContainsString('--lock-timeout=<seconds>', $src);
-        $this->assertStringContainsString('$manager->setLockTimeout($lockTimeout);', $src);
-
-        $statusPos = \strpos($src, 'if ($statusOnly)');
-        $setTimeoutPos = \strpos($src, '$manager->setLockTimeout($lockTimeout);');
-        $this->assertIsInt($statusPos);
-        $this->assertIsInt($setTimeoutPos);
-        $this->assertGreaterThan($statusPos, $setTimeoutPos, '--status must return before write-path lock configuration');
-    }
-
-    // ── Helpers ───────────────────────────────────────────────────
 
     private function memoryDb(): Database
     {
@@ -875,28 +1150,26 @@ class MigrationLockTest extends TestCase
      */
     private function readLineWithTimeout($stream, float $timeoutSeconds): ?string
     {
-        $deadline = \microtime(true) + $timeoutSeconds;
+        \stream_set_blocking($stream, false);
+        $deadline = \hrtime(true) + $timeoutSeconds * 1_000_000_000;
         $buffer = '';
 
-        while (\microtime(true) < $deadline) {
-            $remaining = $deadline - \microtime(true);
-            $sec = (int) \floor($remaining);
-            $usec = (int) (($remaining - $sec) * 1_000_000);
+        while (($remaining = $deadline - \hrtime(true)) > 0) {
+            $micros = (int) \ceil($remaining / 1_000);
             $read = [$stream];
             $write = null;
             $except = null;
-
-            $ready = @\stream_select($read, $write, $except, \max(0, $sec), \max(0, $usec));
-            if ($ready === false || $ready === 0) {
+            if (!@\stream_select($read, $write, $except, \intdiv($micros, 1_000_000), $micros % 1_000_000)) {
                 continue;
             }
 
-            $chunk = \fgets($stream);
-            if ($chunk === false) {
+            // Read only through this line so a later read can consume the next one.
+            $chunk = \fread($stream, 1);
+            if ($chunk === false || ($chunk === '' && \feof($stream))) {
                 return $buffer !== '' ? $buffer : null;
             }
             $buffer .= $chunk;
-            if (\str_contains($buffer, "\n")) {
+            if ($chunk === "\n") {
                 return $buffer;
             }
         }
@@ -951,7 +1224,7 @@ class MigrationLockTest extends TestCase
         return [$exitCode, $stdout . $stderr];
     }
 
-    private function databaseWithFakeDriver(string $driverType, RecordingLockPdo $pdo): Database
+    private function databaseWithFakeDriver(string $driverType, PDO $pdo): Database
     {
         static $idx = 0;
         $alias = 'fake_lock_' . $driverType . '_' . (++$idx);
@@ -999,6 +1272,12 @@ final class RecordingLockPdo extends PDO
 
     public bool $throwOnUnlock = false;
 
+    public mixed $unlockResult = 1;
+
+    public bool $transactionActive = false;
+
+    public ?string $databaseName = null;
+
     public bool $throwConnectionLossOnNextNonLock = false;
 
     /** @var list<mixed> */
@@ -1025,9 +1304,20 @@ final class RecordingLockPdo extends PDO
         return new RecordingLockStatement($this, $query);
     }
 
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false
+    {
+        if ($query === 'PRAGMA database_list') {
+            return false;
+        }
+        $stmt = $this->prepare($query);
+        $stmt->execute();
+
+        return $stmt;
+    }
+
     public function inTransaction(): bool
     {
-        return false;
+        return $this->transactionActive;
     }
 
     /**
@@ -1038,12 +1328,15 @@ final class RecordingLockPdo extends PDO
         $this->queries[] = ['sql' => $sql, 'bindings' => $bindings];
 
         $upper = \strtoupper($sql);
+        if ($upper === 'SELECT DATABASE()') {
+            return $this->databaseName;
+        }
         if (\str_contains($upper, 'UNLOCK') || \str_contains($upper, 'RELEASE_LOCK')) {
             if ($this->throwOnUnlock) {
                 throw new RuntimeException('simulated unlock error');
             }
 
-            return 1;
+            return $this->unlockResult;
         }
 
         if ($this->throwConnectionLossOnNextNonLock && !\str_contains($upper, 'LOCK')) {
@@ -1055,7 +1348,12 @@ final class RecordingLockPdo extends PDO
         }
 
         if ($this->tryLockQueue !== []) {
-            return \array_shift($this->tryLockQueue);
+            $result = \array_shift($this->tryLockQueue);
+            if ($result instanceof PDOException) {
+                throw $result;
+            }
+
+            return $result;
         }
 
         return false;
@@ -1117,6 +1415,8 @@ final class FakeLockDriver extends Driver
 
     public static int $reconnectCalls = 0;
 
+    public ?PDO $reconnectAdapter = null;
+
     private string $type = 'pgsql';
 
     public function getType(): string
@@ -1126,13 +1426,17 @@ final class FakeLockDriver extends Driver
 
     public function isConnectionLoss(PDOException $e): bool
     {
-        return $this->type === 'mysql' && ($e->errorInfo[1] ?? null) === 2006;
+        return match ($this->type) {
+            'mysql' => ($e->errorInfo[1] ?? null) === 2006,
+            'pgsql' => ($e->errorInfo[0] ?? null) === '08006',
+            default => false,
+        };
     }
 
     public function reconnect(): bool
     {
         ++self::$reconnectCalls;
-        $this->adapter = new RecordingLockPdo([]);
+        $this->adapter = $this->reconnectAdapter ?? new RecordingLockPdo([]);
         $this->connected = true;
 
         return true;

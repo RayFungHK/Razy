@@ -19,7 +19,7 @@
  *                                                declaring 'migration' => 'deploy')
  *   php Razy.phar migrate <dist> <module_code>   Apply pending (one module,
  *                                                naming it IS the manual sign-off)
- *   php Razy.phar migrate <dist> --status        Read-only state (never writes)
+ *   php Razy.phar migrate <dist> --status        Show migration state without taking the runner lock
  *   php Razy.phar migrate <dist> <module_code> --rollback[=n]
  *                                                Rollback last n batches of ONE
  *                                                module (explicit module required —
@@ -86,7 +86,7 @@ return function () {
         $this->writeLineLogging('Usage:', true);
         $this->writeLineLogging('  {@c:cyan}php Razy.phar migrate <dist> [module_code] [--status|--rollback=n] [--force] [--lock-timeout=N]{@reset}', true);
         $this->writeLineLogging('', true);
-        $this->writeLineLogging('  {@c:green}--status{@reset}                  Show applied/pending/drift per module (read-only)', true);
+        $this->writeLineLogging('  {@c:green}--status{@reset}                  Show applied/pending/drift per module (skips runner lock)', true);
         $this->writeLineLogging('  {@c:green}--rollback[=n]{@reset}            Rollback n batches of ONE module (module code required)', true);
         $this->writeLineLogging('  {@c:green}--force{@reset}                   Proceed despite checksum drift (operator only)', true);
         $this->writeLineLogging('  {@c:green}--lock-timeout=<seconds>{@reset}  Seconds to wait for the runner lock (default: 30; 0 = fail fast)', true);
@@ -128,12 +128,14 @@ return function () {
     if (isset($options['lock-timeout'])) {
         $rawLockTimeout = $options['lock-timeout'];
 
-        if (!\is_string($rawLockTimeout) || !\preg_match('/^\d+$/', $rawLockTimeout)) {
+        if (!\is_string($rawLockTimeout) || !\preg_match('/^[0-9]+$/D', $rawLockTimeout)) {
             $this->writeLineLogging('{@c:red}[ERROR]{@reset} --lock-timeout expects a non-negative integer number of seconds', true);
             exit(1);
         }
 
-        $validatedLockTimeout = \filter_var($rawLockTimeout, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+        $normalized = \ltrim($rawLockTimeout, '0');
+        $normalized = $normalized === '' ? '0' : $normalized;
+        $validatedLockTimeout = \filter_var($normalized, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
         if ($validatedLockTimeout === false) {
             $this->writeLineLogging('{@c:red}[ERROR]{@reset} --lock-timeout expects a non-negative integer number of seconds', true);
             exit(1);

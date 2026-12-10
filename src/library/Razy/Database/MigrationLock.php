@@ -19,8 +19,9 @@ namespace Razy\Database;
 
 use Closure;
 use PDO;
+use PDOException;
+use PDOStatement;
 use Razy\Database;
-use Razy\Database\Driver\SQLite;
 use Razy\Exception\DatabaseException;
 use Throwable;
 
@@ -30,15 +31,16 @@ use Throwable;
  */
 final class MigrationLock
 {
-    /** @var int Bounded polling sleep interval in microseconds (50 ms) */
     private const POLL_INTERVAL_US = 50_000;
 
-    /** @var array<string, true> Active in-process locks for in-memory SQLite connections */
-    private static array $memoryLocks = [];
+    private const POSTGRES_SUCCESS = [true, 1, '1', 't'];
+
+    private const MYSQL_SUCCESS = [1, '1'];
+
+    /** @var array<string, true> Active server locks by PDO session and migration target */
+    private static array $activeRuns = [];
 
     /**
-     * Execute $fn while holding the driver-appropriate runner lock.
-     *
      * @template T
      *
      * @param callable(): T $fn
@@ -52,32 +54,17 @@ final class MigrationLock
         int $timeoutSeconds,
         callable $fn,
     ): mixed {
-        $acquiredPdo = $database->getDBAdapter();
-        [$release, $sessionBound] = self::acquire($database, $tableName, $scope, $timeoutSeconds);
+        $pdo = self::requireAvailableAdapter($database, $scope);
+        $driverType = \strtolower($database->getDriverType() ?? '');
 
-        try {
-            $driver = $database->getDriver();
-            $result = ($sessionBound && $driver !== null) ? $driver->withoutReconnect($fn) : $fn();
-
-            if ($sessionBound && $database->getDBAdapter() !== $acquiredPdo) {
-                throw new DatabaseException("Migration lock session was lost during execution for scope '{$scope}'.");
-            }
-
-            return $result;
-        } finally {
-            try {
-                $release();
-            } catch (Throwable) {
-                // Never mask an exception thrown by $fn; on a dropped session the server already freed the lock.
-            }
-        }
+        return match ($driverType) {
+            'pgsql', 'postgres', 'postgresql' => self::runServer($database, $pdo, 'pgsql', $tableName, $scope, $timeoutSeconds, $fn),
+            'mysql', 'mariadb' => self::runServer($database, $pdo, 'mysql', $tableName, $scope, $timeoutSeconds, $fn),
+            default => self::runLocked(SqliteMigrationLock::acquire($database, $pdo, $tableName, $scope, $timeoutSeconds), $fn, $scope),
+        };
     }
 
-    /**
-     * Deterministic signed int32 key pair for PostgreSQL `pg_try_advisory_lock(int4, int4)`.
-     *
-     * @return array{0: int, 1: int}
-     */
+    /** @return array{0: int, 1: int} Signed int32 keys for PostgreSQL advisory locks. */
     public static function postgresKeyPair(string $tableName, string $scope): array
     {
         $bytes = \hash('sha256', "razy:migration-lock:{$tableName}:{$scope}", true);
@@ -93,300 +80,239 @@ final class MigrationLock
         ];
     }
 
-    /** Deterministic <= 64-character ASCII key for MySQL/MariaDB `GET_LOCK(str, timeout)`. */
-    public static function mysqlKey(string $tableName, string $scope): string
+    /** Deterministic <= 64-character ASCII key for MySQL/MariaDB. */
+    public static function mysqlKey(string $tableName, string $scope, string $databaseName = ''): string
     {
-        return 'razy_mig_' . \substr(\hash('sha256', "{$tableName}:{$scope}"), 0, 48);
+        $target = $databaseName === '' ? "{$tableName}:{$scope}" : \strtolower($databaseName) . "\0{$tableName}\0{$scope}";
+
+        return 'razy_mig_' . \substr(\hash('sha256', $target), 0, 48);
     }
 
     /** Deterministic sibling lock file path for a file-backed SQLite database. */
     public static function sqliteLockPath(string $dbPath, string $tableName, string $scope): string
     {
-        $hash = \substr(\hash('sha256', "{$tableName}:{$scope}"), 0, 16);
-
-        return "{$dbPath}.{$hash}.razy-migrate.lock";
+        return SqliteMigrationLock::lockPath($dbPath, $tableName, $scope);
     }
 
-    /**
-     * Resolve the canonical filesystem path for a file-backed SQLite database, or null for in-memory.
-     */
+    /** Resolve the canonical SQLite filesystem path, or null for an in-memory database. */
     public static function resolveSqliteFilePath(Database $database): ?string
     {
-        $driver = $database->getDriver();
-        if (!$driver instanceof SQLite) {
-            return null;
-        }
-
-        // Ask SQLite itself first so URI query rules can never disagree with the opened file.
-        $pdo = $database->getDBAdapter();
-        if ($pdo instanceof PDO) {
-            $pragmaPath = self::sqliteMainFileFromPragma($pdo);
-            if ($pragmaPath !== false) {
-                return $pragmaPath === '' ? null : self::canonicalizePath($pragmaPath);
-            }
-        }
-
-        $raw = \trim($driver->getDatabasePath());
-        if ($raw === '' || \strcasecmp($raw, ':memory:') === 0) {
-            return null;
-        }
-
-        $path = \strncasecmp($raw, 'file:', 5) === 0 ? self::parseSqliteUriPath(\substr($raw, 5)) : $raw;
-
-        return $path === null ? null : self::canonicalizePath($path);
+        return SqliteMigrationLock::resolveFilePath($database);
     }
 
     /**
-     * @return array{0: Closure(): void, 1: bool}
+     * Always try immediately. Never retry after the monotonic deadline.
+     *
+     * @internal
+     *
+     * @param callable(): bool $attempt
      */
-    private static function acquire(
-        Database $database,
-        string $tableName,
-        string $scope,
-        int $timeoutSeconds,
-    ): array {
+    public static function poll(callable $attempt, string $scope, int $timeoutSeconds): void
+    {
+        $deadline = \hrtime(true) + $timeoutSeconds * 1_000_000_000;
+        do {
+            if ($attempt()) {
+                return;
+            }
+
+            $remaining = $deadline - \hrtime(true);
+            if ($remaining <= 0) {
+                break;
+            }
+
+            \usleep((int) \min(self::POLL_INTERVAL_US, \ceil($remaining / 1_000)));
+        } while (\hrtime(true) < $deadline);
+
+        throw self::timeout($scope, $timeoutSeconds);
+    }
+
+    /** @internal */
+    public static function timeout(string $scope, int $seconds): DatabaseException
+    {
+        return new DatabaseException("Could not acquire migration lock for scope '{$scope}' within {$seconds}s");
+    }
+
+    private static function requireAvailableAdapter(Database $database, string $scope): PDO
+    {
         $pdo = $database->getDBAdapter();
-        if (!$pdo instanceof PDO) {
+        if ($pdo === null) {
             throw new DatabaseException("Cannot acquire migration lock for scope '{$scope}': database is not connected.");
         }
+        if ($database->inTransaction() || $pdo->inTransaction()) {
+            throw new DatabaseException("Cannot acquire migration lock for scope '{$scope}' while a database transaction is active.");
+        }
 
-        $driverType = \strtolower($database->getDriverType() ?? 'sqlite');
-
-        return match ($driverType) {
-            'pgsql', 'postgres', 'postgresql' => [self::acquirePostgres($pdo, $tableName, $scope, $timeoutSeconds), true],
-            'mysql', 'mariadb' => [self::acquireMysql($pdo, $tableName, $scope, $timeoutSeconds), true],
-            default => [self::acquireSqlite($database, $pdo, $tableName, $scope, $timeoutSeconds), false],
-        };
+        return $pdo;
     }
 
-    /** @return Closure(): void */
-    private static function acquirePostgres(
-        PDO $pdo,
-        string $tableName,
-        string $scope,
-        int $timeoutSeconds,
-    ): Closure {
-        [$k1, $k2] = self::postgresKeyPair($tableName, $scope);
-        $deadline = \microtime(true) + $timeoutSeconds;
-
-        try {
-            $stmt = $pdo->prepare('SELECT pg_try_advisory_lock(?, ?)');
-            if ($stmt === false) {
-                throw new DatabaseException("Could not prepare PostgreSQL migration lock statement for scope '{$scope}'.");
-            }
-
-            while (true) {
-                $stmt->bindValue(1, $k1, PDO::PARAM_INT);
-                $stmt->bindValue(2, $k2, PDO::PARAM_INT);
-                $stmt->execute();
-                $acquired = $stmt->fetchColumn();
-                $stmt->closeCursor();
-
-                if (\in_array($acquired, [true, 1, '1', 't'], true)) {
-                    return static function () use ($pdo, $k1, $k2): void {
-                        $unlock = $pdo->prepare('SELECT pg_advisory_unlock(?, ?)');
-                        if ($unlock !== false) {
-                            $unlock->bindValue(1, $k1, PDO::PARAM_INT);
-                            $unlock->bindValue(2, $k2, PDO::PARAM_INT);
-                            $unlock->execute();
-                            $unlock->closeCursor();
-                        }
-                    };
-                }
-
-                $remaining = $deadline - \microtime(true);
-                if ($remaining <= 0) {
-                    throw new DatabaseException("Could not acquire migration lock for scope '{$scope}' within {$timeoutSeconds}s");
-                }
-
-                \usleep(\min(self::POLL_INTERVAL_US, \max(1, (int) ($remaining * 1_000_000))));
-            }
-        } catch (DatabaseException $e) {
-            throw $e;
-        } catch (Throwable $e) {
-            throw new DatabaseException("Failed to acquire PostgreSQL migration lock for scope '{$scope}': {$e->getMessage()}", 0, $e);
-        }
-    }
-
-    /** @return Closure(): void */
-    private static function acquireMysql(
-        PDO $pdo,
-        string $tableName,
-        string $scope,
-        int $timeoutSeconds,
-    ): Closure {
-        $key = self::mysqlKey($tableName, $scope);
-
-        try {
-            $stmt = $pdo->prepare('SELECT GET_LOCK(?, ?)');
-            if ($stmt === false) {
-                throw new DatabaseException("Could not prepare MySQL migration lock statement for scope '{$scope}'.");
-            }
-
-            $stmt->bindValue(1, $key, PDO::PARAM_STR);
-            $stmt->bindValue(2, $timeoutSeconds, PDO::PARAM_INT);
-            $stmt->execute();
-            $val = $stmt->fetchColumn();
-            $stmt->closeCursor();
-        } catch (DatabaseException $e) {
-            throw $e;
-        } catch (Throwable $e) {
-            throw new DatabaseException("Failed to acquire MySQL migration lock for scope '{$scope}': {$e->getMessage()}", 0, $e);
-        }
-
-        if ($val === null) {
-            throw new DatabaseException("MySQL server error while acquiring migration lock for scope '{$scope}'.");
-        }
-
-        if ($val === false || !\is_numeric($val) || (int) $val !== 1) {
-            throw new DatabaseException("Could not acquire migration lock for scope '{$scope}' within {$timeoutSeconds}s");
-        }
-
-        return static function () use ($pdo, $key): void {
-            $unlock = $pdo->prepare('SELECT RELEASE_LOCK(?)');
-            if ($unlock !== false) {
-                $unlock->bindValue(1, $key, PDO::PARAM_STR);
-                $unlock->execute();
-                $unlock->closeCursor();
-            }
-        };
-    }
-
-    /** @return Closure(): void */
-    private static function acquireSqlite(
+    /**
+     * @template T
+     *
+     * @param callable(): T $fn
+     *
+     * @return T
+     */
+    private static function runServer(
         Database $database,
         PDO $pdo,
+        string $driverType,
         string $tableName,
         string $scope,
         int $timeoutSeconds,
-    ): Closure {
-        $dbPath = self::resolveSqliteFilePath($database);
-        if ($dbPath !== null) {
-            return self::acquireSqliteFile($dbPath, $tableName, $scope, $timeoutSeconds);
+        callable $fn,
+        bool $canRecover = true,
+    ): mixed {
+        $runKey = \spl_object_id($pdo) . ':' . $driverType . ':' . \strtolower($tableName) . "\0" . $scope;
+        if (isset(self::$activeRuns[$runKey])) {
+            throw new DatabaseException("Cannot reenter migration lock for scope '{$scope}' on the same database session.");
         }
 
-        $key = \spl_object_id($pdo) . ':' . $tableName . ':' . $scope;
-        if (isset(self::$memoryLocks[$key])) {
-            throw new DatabaseException("Could not acquire migration lock for scope '{$scope}' within {$timeoutSeconds}s");
+        self::$activeRuns[$runKey] = true;
+        $driver = $database->getDriver();
+
+        try {
+            try {
+                $release = self::acquireServer($pdo, $driverType, $tableName, $scope, $timeoutSeconds);
+            } catch (DatabaseException $e) {
+                throw $e;
+            } catch (Throwable $e) {
+                if ($canRecover && $e instanceof PDOException && $database->recoverAfterConnectionLoss($e)) {
+                    unset(self::$activeRuns[$runKey]);
+
+                    return self::runServer($database, self::requireAvailableAdapter($database, $scope), $driverType, $tableName, $scope, $timeoutSeconds, $fn, false);
+                }
+
+                throw new DatabaseException("Failed to acquire {$driverType} migration lock for scope '{$scope}'.", 0, $e);
+            }
+
+            return self::runLocked($release, static function () use ($database, $pdo, $driver, $scope, $fn): mixed {
+                $result = $driver !== null ? $driver->withoutReconnect($fn) : $fn();
+                if ($database->getDBAdapter() !== $pdo) {
+                    throw new DatabaseException("Migration lock session was lost during execution for scope '{$scope}'.");
+                }
+
+                return $result;
+            }, $scope);
+        } finally {
+            unset(self::$activeRuns[$runKey]);
         }
+    }
 
-        self::$memoryLocks[$key] = true;
+    /**
+     * @template T
+     *
+     * @param Closure(): void $release
+     * @param callable(): T $fn
+     *
+     * @return T
+     */
+    private static function runLocked(Closure $release, callable $fn, string $scope): mixed
+    {
+        $bodyThrowable = null;
+        try {
+            return $fn();
+        } catch (Throwable $e) {
+            $bodyThrowable = $e;
 
-        return static function () use ($key): void {
-            unset(self::$memoryLocks[$key]);
-        };
+            throw $e;
+        } finally {
+            try {
+                $release();
+            } catch (Throwable $e) {
+                if ($bodyThrowable === null) {
+                    throw $e instanceof DatabaseException
+                        ? $e
+                        : new DatabaseException("Could not release migration lock for scope '{$scope}'.", 0, $e);
+                }
+            }
+        }
     }
 
     /** @return Closure(): void */
-    private static function acquireSqliteFile(
-        string $dbPath,
-        string $tableName,
-        string $scope,
-        int $timeoutSeconds,
-    ): Closure {
-        $lockPath = self::sqliteLockPath($dbPath, $tableName, $scope);
-        $fp = @\fopen($lockPath, 'c+');
-
-        if ($fp === false) {
-            throw new DatabaseException("Could not open migration lock file '{$lockPath}' for scope '{$scope}'.");
-        }
-        @\chmod($lockPath, 0o600);
-
-        $deadline = \microtime(true) + $timeoutSeconds;
-
-        while (true) {
-            if (\flock($fp, LOCK_EX | LOCK_NB)) {
-                return static function () use ($fp): void {
-                    try {
-                        @\flock($fp, LOCK_UN);
-                    } finally {
-                        @\fclose($fp);
+    private static function acquireServer(PDO $pdo, string $driverType, string $tableName, string $scope, int $timeoutSeconds): Closure
+    {
+        if ($driverType === 'pgsql') {
+            $key = self::postgresKeyPair($tableName, $scope);
+            $success = self::POSTGRES_SUCCESS;
+            $unlockSql = 'SELECT pg_advisory_unlock(CAST(? AS integer), CAST(? AS integer))';
+            $stmt = self::prepareLockStatement($pdo, 'SELECT pg_try_advisory_lock(CAST(? AS integer), CAST(? AS integer))', $key, $scope);
+            $firstAttempt = true;
+            self::poll(static function () use ($stmt, $scope, &$firstAttempt): bool {
+                try {
+                    return \in_array(self::executeLockStatement($stmt, $scope), self::POSTGRES_SUCCESS, true);
+                } catch (PDOException $e) {
+                    if ($firstAttempt) {
+                        throw $e;
                     }
-                };
+
+                    throw new DatabaseException("Failed while polling for PostgreSQL migration lock for scope '{$scope}'.", 0, $e);
+                } finally {
+                    $firstAttempt = false;
+                }
+            }, $scope, $timeoutSeconds);
+        } else {
+            $key = [self::mysqlKey($tableName, $scope, self::mysqlDatabaseName($pdo))];
+            $success = self::MYSQL_SUCCESS;
+            $unlockSql = 'SELECT RELEASE_LOCK(?)';
+            $stmt = self::prepareLockStatement($pdo, 'SELECT GET_LOCK(?, ?)', [...$key, $timeoutSeconds], $scope);
+            $acquired = self::executeLockStatement($stmt, $scope);
+            if ($acquired === null) {
+                throw new DatabaseException("MySQL server error while acquiring migration lock for scope '{$scope}'.");
             }
-
-            $remaining = $deadline - \microtime(true);
-            if ($remaining <= 0) {
-                @\fclose($fp);
-
-                throw new DatabaseException("Could not acquire migration lock for scope '{$scope}' within {$timeoutSeconds}s");
+            if (!\in_array($acquired, $success, true)) {
+                throw self::timeout($scope, $timeoutSeconds);
             }
-
-            \usleep(\min(self::POLL_INTERVAL_US, \max(1, (int) ($remaining * 1_000_000))));
         }
+
+        return static function () use ($pdo, $scope, $key, $success, $unlockSql): void {
+            $stmt = self::prepareLockStatement($pdo, $unlockSql, $key, $scope);
+            if (!\in_array(self::executeLockStatement($stmt, $scope), $success, true)) {
+                throw new DatabaseException("Could not release migration lock for scope '{$scope}'.");
+            }
+        };
     }
 
-    /** Read 'main' DB file from SQLite PRAGMA database_list ('' = memory, false = unavailable). */
-    private static function sqliteMainFileFromPragma(PDO $pdo): string|false
+    private static function mysqlDatabaseName(PDO $pdo): string
     {
+        $stmt = $pdo->query('SELECT DATABASE()');
+        if ($stmt === false) {
+            return '';
+        }
         try {
-            $stmt = $pdo->query('PRAGMA database_list');
-            if ($stmt === false) {
-                return false;
-            }
-            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            $name = $stmt->fetchColumn();
+
+            return \is_string($name) ? $name : '';
+        } finally {
             $stmt->closeCursor();
-            foreach ($rows as $row) {
-                if (($row['name'] ?? null) === 'main' && \is_string($row['file'] ?? null)) {
-                    return $row['file'];
-                }
-            }
-        } catch (Throwable) {
-            return false;
         }
-
-        return false;
     }
 
-    private static function canonicalizePath(string $path): string
+    /** @param list<int|string> $params */
+    private static function prepareLockStatement(PDO $pdo, string $sql, array $params, string $scope): PDOStatement
     {
-        $real = \realpath($path);
-        if ($real !== false) {
-            return $real;
+        $stmt = $pdo->prepare($sql);
+        if ($stmt === false) {
+            throw new DatabaseException("Could not prepare migration lock statement for scope '{$scope}'.");
         }
-        $dir = \realpath(\dirname($path));
+        foreach ($params as $index => $value) {
+            if (!$stmt->bindValue($index + 1, $value, \is_int($value) ? PDO::PARAM_INT : PDO::PARAM_STR)) {
+                throw new DatabaseException("Could not bind migration lock statement for scope '{$scope}'.");
+            }
+        }
 
-        return $dir !== false ? $dir . DIRECTORY_SEPARATOR . \basename($path) : $path;
+        return $stmt;
     }
 
-    private static function parseSqliteUriPath(string $uriBody): ?string
+    private static function executeLockStatement(PDOStatement $stmt, string $scope): mixed
     {
-        $hashPos = \strpos($uriBody, '#');
-        if ($hashPos !== false) {
-            $uriBody = \substr($uriBody, 0, $hashPos);
+        if (!$stmt->execute()) {
+            throw new DatabaseException("Could not execute migration lock statement for scope '{$scope}'.");
         }
-
-        $qPos = \strpos($uriBody, '?');
-        if ($qPos !== false) {
-            $query = \substr($uriBody, $qPos + 1);
-            $uriBody = \substr($uriBody, 0, $qPos);
-            $lastMode = null;
-            foreach (\explode('&', $query) as $param) {
-                $kv = \explode('=', $param, 2);
-                if (\count($kv) === 2 && \rawurldecode($kv[0]) === 'mode') {
-                    $lastMode = \rawurldecode($kv[1]);
-                }
-            }
-            if ($lastMode === 'memory') {
-                return null;
-            }
+        try {
+            return $stmt->fetchColumn();
+        } finally {
+            $stmt->closeCursor();
         }
-
-        if (\str_starts_with($uriBody, '///')) {
-            $uriBody = \substr($uriBody, 2);
-        } elseif (\str_starts_with($uriBody, '//')) {
-            $slashPos = \strpos($uriBody, '/', 2);
-            if ($slashPos !== false) {
-                $authority = \strtolower(\substr($uriBody, 2, $slashPos - 2));
-                if ($authority === '' || $authority === 'localhost' || $authority === '127.0.0.1') {
-                    $uriBody = \substr($uriBody, $slashPos);
-                }
-            }
-        }
-
-        $path = \rawurldecode($uriBody);
-
-        return ($path === '' || \strcasecmp($path, ':memory:') === 0) ? null : $path;
     }
 
     private static function toSignedInt32(int $value): int

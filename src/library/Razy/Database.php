@@ -478,7 +478,7 @@ class Database implements DatabaseInterface
         } catch (Exception $e) {
             // RZ-DB-RETRY: the transaction died with its link. Run again on a new
             // one, this statement would commit on its own.
-            if (!$insideTransaction && $e instanceof PDOException && $this->driver?->isConnectionLoss($e) && $this->recoverConnection()) {
+            if (!$insideTransaction && $e instanceof PDOException && $this->recoverAfterConnectionLoss($e)) {
                 // One honest retry on the resurrected link (pool purged inside).
                 try {
                     $pdoStatement = $this->statementPool
@@ -964,6 +964,12 @@ class Database implements DatabaseInterface
         return $this->transaction;
     }
 
+    /** @internal Caller must check transaction state before attempting recovery. */
+    public function recoverAfterConnectionLoss(PDOException $error): bool
+    {
+        return $this->driver?->isConnectionLoss($error) && $this->recoverConnection();
+    }
+
     /**
      * Whether a statement would run inside a transaction: this object's own, or one
      * opened on the PDO directly. PDO still reports a transaction that died with its
@@ -975,11 +981,7 @@ class Database implements DatabaseInterface
             || ($this->adapter?->inTransaction() && !$this->transaction?->diedWithItsLink($this->driver));
     }
 
-    /**
-     * Ask the driver to rebuild the link and resynchronize the state this
-     * object caches from it: the adapter reference and the prepared-statement
-     * pool (every cached PDOStatement belongs to the dead link).
-     */
+    /** Rebuild the objects backed by the dead link after reconnecting. */
     private function recoverConnection(): bool
     {
         if ($this->driver === null || $this->driver->isReconnectSuppressed() || !$this->driver->reconnect()) {
@@ -991,10 +993,7 @@ class Database implements DatabaseInterface
             return false;
         }
 
-        // The pool and the transaction wrapper both hold the OLD link object —
-        // both are rebuilt against the resurrected adapter, or the retry dies
-        // on the dead handle exactly like before (caught by fault-injection
-        // probe 2026-09).
+        // Both wrappers hold references to the dead link.
         $this->statementPool = new StatementPool($this->adapter);
         $this->transaction = new Transaction($this->adapter);
 
