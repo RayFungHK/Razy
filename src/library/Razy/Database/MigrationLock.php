@@ -22,6 +22,7 @@ use PDO;
 use PDOException;
 use PDOStatement;
 use Razy\Database;
+use Razy\Error\ErrorReporter;
 use Razy\Exception\DatabaseException;
 use Throwable;
 
@@ -212,32 +213,46 @@ final class MigrationLock
         try {
             $result = $fn();
         } finally {
-            $cleanupFailure = null;
+            $rollbackFailure = null;
+            $releaseFailure = null;
             $rolledBack = false;
+            $rollbackMessage = "Could not roll back the open migration transaction for scope '{$scope}'.";
+            $releaseMessage = "Could not release migration lock for scope '{$scope}'.";
             try {
                 // PostgreSQL cannot run the advisory unlock SQL in an aborted transaction.
                 if ($pdo->inTransaction()) {
                     if (!$pdo->rollBack()) {
-                        throw new DatabaseException("Could not roll back the open migration transaction for scope '{$scope}'.");
+                        throw new DatabaseException($rollbackMessage);
                     }
                     $transaction?->resetAfterPdoRollback($pdo);
                     $rolledBack = true;
                 }
             } catch (Throwable $e) {
-                $cleanupFailure = $e instanceof DatabaseException
+                $rollbackFailure = $e instanceof DatabaseException
                     ? $e
-                    : new DatabaseException("Could not roll back the open migration transaction for scope '{$scope}'.", 0, $e);
+                    : new DatabaseException($rollbackMessage, 0, $e);
             }
 
             try {
                 $release();
             } catch (Throwable $e) {
-                $cleanupFailure ??= $e instanceof DatabaseException
+                $releaseFailure = $e instanceof DatabaseException
                     ? $e
-                    : new DatabaseException("Could not release migration lock for scope '{$scope}'.", 0, $e);
+                    : new DatabaseException($releaseMessage, 0, $e);
+            }
+
+            if ($rollbackFailure !== null) {
+                self::reportCleanupFailure($rollbackMessage);
+            }
+            if ($releaseFailure !== null) {
+                self::reportCleanupFailure($releaseMessage);
             }
         }
 
+        if ($rollbackFailure !== null && $releaseFailure !== null) {
+            throw new DatabaseException("Rollback and unlock both failed for scope '{$scope}'.", 0, $rollbackFailure);
+        }
+        $cleanupFailure = $rollbackFailure ?? $releaseFailure;
         if ($cleanupFailure !== null) {
             throw $cleanupFailure;
         }
@@ -246,6 +261,16 @@ final class MigrationLock
         }
 
         return $result;
+    }
+
+    private static function reportCleanupFailure(string $message): void
+    {
+        try {
+            // Driver exception messages can contain connection details.
+            ErrorReporter::warn($message);
+        } catch (Throwable) {
+            // A diagnostic must never replace the migration or cleanup failure.
+        }
     }
 
     /** @return Closure(): void */

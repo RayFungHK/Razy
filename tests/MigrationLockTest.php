@@ -755,6 +755,59 @@ class MigrationLockTest extends TestCase
         }
     }
 
+    #[TestWith([false, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, false])]
+    #[TestWith([true, true])]
+    public function testServerReportsBothCleanupFailuresWithoutReturningAnAppliedResult(bool $bodyThrows, bool $rollbackThrows): void
+    {
+        $scope = 'vendor/cleanup';
+        $pdo = new RecordingLockPdo([true]);
+        $pdo->throwOnUnlock = true;
+        if ($rollbackThrows) {
+            $pdo->rollbackError = new PDOException('simulated driver details with password=private');
+        }
+        $db = $this->databaseWithFakeDriver('pgsql', $pdo);
+        $bodyError = new RuntimeException('primary migration failure');
+        $result = null;
+        $failure = null;
+        $log = $this->makeTempDir('migration_cleanup') . '/errors.log';
+        $previousLog = \ini_set('error_log', $log);
+
+        try {
+            $result = MigrationLock::run($db, 'razy_migrations', $scope, 0, static function () use ($pdo, $bodyThrows, $bodyError): array {
+                $pdo->transactionActive = true;
+                if ($bodyThrows) {
+                    throw $bodyError;
+                }
+
+                return ['2026_12_10_030004_Applied'];
+            });
+        } catch (Throwable $e) {
+            $failure = $e;
+        } finally {
+            \ini_set('error_log', (string) $previousLog);
+        }
+
+        $this->assertNull($result);
+        $this->assertSame(1, $pdo->rollbackAttempts);
+        $this->assertSame(
+            'SELECT pg_advisory_unlock(CAST(? AS integer), CAST(? AS integer))',
+            $pdo->queries[1]['sql'] ?? null,
+        );
+        if ($bodyThrows) {
+            $this->assertSame($bodyError, $failure);
+        } else {
+            $this->assertInstanceOf(DatabaseException::class, $failure);
+            $this->assertStringContainsString("Rollback and unlock both failed for scope '{$scope}'.", $failure->getMessage());
+        }
+
+        $logged = \is_file($log) ? (string) \file_get_contents($log) : '';
+        $this->assertStringContainsString("Could not roll back the open migration transaction for scope '{$scope}'.", $logged);
+        $this->assertStringContainsString("Could not release migration lock for scope '{$scope}'.", $logged);
+        $this->assertStringNotContainsString('password=private', $logged);
+    }
+
     public function testLostServerConnectionBeforeAcquisitionRecoversAndBindsLockToNewPdo(): void
     {
         foreach (['pgsql' => ['08006', 7, 'connection failure'], 'mysql' => ['HY000', 2006, 'server has gone away']] as $driverType => $errorInfo) {
@@ -1412,6 +1465,10 @@ final class RecordingLockPdo extends PDO
 
     public bool $transactionActive = false;
 
+    public ?PDOException $rollbackError = null;
+
+    public int $rollbackAttempts = 0;
+
     public ?string $databaseName = null;
 
     public bool $throwConnectionLossOnNextNonLock = false;
@@ -1454,6 +1511,16 @@ final class RecordingLockPdo extends PDO
     public function inTransaction(): bool
     {
         return $this->transactionActive;
+    }
+
+    public function rollBack(): bool
+    {
+        ++$this->rollbackAttempts;
+        if ($this->rollbackError !== null) {
+            throw $this->rollbackError;
+        }
+
+        return false;
     }
 
     /**
