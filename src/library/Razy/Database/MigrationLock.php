@@ -60,7 +60,7 @@ final class MigrationLock
         return match ($driverType) {
             'pgsql', 'postgres', 'postgresql' => self::runServer($database, $pdo, 'pgsql', $tableName, $scope, $timeoutSeconds, $fn),
             'mysql', 'mariadb' => self::runServer($database, $pdo, 'mysql', $tableName, $scope, $timeoutSeconds, $fn),
-            default => self::runLocked(SqliteMigrationLock::acquire($database, $pdo, $tableName, $scope, $timeoutSeconds), $fn, $scope),
+            default => self::runLocked($pdo, $database->getTransaction(), SqliteMigrationLock::acquire($database, $pdo, $tableName, $scope, $timeoutSeconds), $fn, $scope),
         };
     }
 
@@ -171,6 +171,7 @@ final class MigrationLock
         $driver = $database->getDriver();
 
         try {
+            $transaction = $database->getTransaction();
             try {
                 $release = self::acquireServer($pdo, $driverType, $tableName, $scope, $timeoutSeconds);
             } catch (DatabaseException $e) {
@@ -185,7 +186,7 @@ final class MigrationLock
                 throw new DatabaseException("Failed to acquire {$driverType} migration lock for scope '{$scope}'.", 0, $e);
             }
 
-            return self::runLocked($release, static function () use ($database, $pdo, $driver, $scope, $fn): mixed {
+            return self::runLocked($pdo, $transaction, $release, static function () use ($database, $pdo, $driver, $scope, $fn): mixed {
                 $result = $driver !== null ? $driver->withoutReconnect($fn) : $fn();
                 if ($database->getDBAdapter() !== $pdo) {
                     throw new DatabaseException("Migration lock session was lost during execution for scope '{$scope}'.");
@@ -206,26 +207,45 @@ final class MigrationLock
      *
      * @return T
      */
-    private static function runLocked(Closure $release, callable $fn, string $scope): mixed
+    private static function runLocked(PDO $pdo, ?Transaction $transaction, Closure $release, callable $fn, string $scope): mixed
     {
-        $bodyThrowable = null;
         try {
-            return $fn();
-        } catch (Throwable $e) {
-            $bodyThrowable = $e;
-
-            throw $e;
+            $result = $fn();
         } finally {
+            $cleanupFailure = null;
+            $rolledBack = false;
+            try {
+                // PostgreSQL cannot run the advisory unlock SQL in an aborted transaction.
+                if ($pdo->inTransaction()) {
+                    if (!$pdo->rollBack()) {
+                        throw new DatabaseException("Could not roll back the open migration transaction for scope '{$scope}'.");
+                    }
+                    $transaction?->resetAfterPdoRollback($pdo);
+                    $rolledBack = true;
+                }
+            } catch (Throwable $e) {
+                $cleanupFailure = $e instanceof DatabaseException
+                    ? $e
+                    : new DatabaseException("Could not roll back the open migration transaction for scope '{$scope}'.", 0, $e);
+            }
+
             try {
                 $release();
             } catch (Throwable $e) {
-                if ($bodyThrowable === null) {
-                    throw $e instanceof DatabaseException
-                        ? $e
-                        : new DatabaseException("Could not release migration lock for scope '{$scope}'.", 0, $e);
-                }
+                $cleanupFailure ??= $e instanceof DatabaseException
+                    ? $e
+                    : new DatabaseException("Could not release migration lock for scope '{$scope}'.", 0, $e);
             }
         }
+
+        if ($cleanupFailure !== null) {
+            throw $cleanupFailure;
+        }
+        if ($rolledBack) {
+            throw new DatabaseException("Migration execution for scope '{$scope}' left a database transaction open. The transaction was rolled back.");
+        }
+
+        return $result;
     }
 
     /** @return Closure(): void */

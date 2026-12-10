@@ -9,6 +9,7 @@ use PDO;
 use PDOException;
 use PDOStatement;
 use PHPUnit\Framework\Attributes\CoversNothing;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Razy\Database;
 use Razy\Database\Driver;
@@ -295,6 +296,20 @@ class MigrationLockTest extends TestCase
         }
 
         $this->assertSame(['2026_12_10_010001_FailOnceMem'], $manager->migrate());
+    }
+
+    #[TestWith(['23000'], 'failing statement')]
+    #[TestWith([null], 'uncommitted return')]
+    public function testSqliteMigrationRollsBackOpenTransactionBeforeUnlock(?string $sqlState): void
+    {
+        $dbPath = $this->makeTempDir('sqlite_open_transaction') . '/migration.sqlite';
+        $this->assertOpenTransactionMigrationIsRolledBack(
+            $this->fileDb($dbPath),
+            $this->fileDb($dbPath),
+            'vendor/open_transaction',
+            'lock_open_transaction',
+            $sqlState,
+        );
     }
 
     // ── Distinct scopes vs same scope (in-memory SQLite) ──────────
@@ -926,6 +941,26 @@ class MigrationLockTest extends TestCase
         }
     }
 
+    #[TestWith(['23505'], 'aborted transaction')]
+    #[TestWith([null], 'uncommitted return')]
+    public function testPostgresMigrationRollsBackOpenTransactionBeforeUnlock(?string $sqlState): void
+    {
+        [$db1, $db2] = $this->nativePostgresConnections();
+        $pdo = $db1->getDBAdapter();
+        $suffix = \bin2hex(\random_bytes(4));
+        $scope = 'lock/pg_transaction_' . $suffix;
+        $table = 'razy_lock_pg_transaction_' . $suffix;
+
+        try {
+            $this->assertOpenTransactionMigrationIsRolledBack($db1, $db2, $scope, $table, $sqlState);
+        } finally {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $this->cleanPostgresFixtures($pdo, [$table], $scope);
+        }
+    }
+
     // ── CLI --lock-timeout validation & wiring ────────────────────
 
     public function testCliRejectsInvalidLockTimeoutValues(): void
@@ -989,6 +1024,57 @@ class MigrationLockTest extends TestCase
         $this->assertIsInt($statusPos);
         $this->assertIsInt($setTimeoutPos);
         $this->assertGreaterThan($statusPos, $setTimeoutPos, '--status must return before write-path lock configuration');
+    }
+
+    private function assertOpenTransactionMigrationIsRolledBack(
+        Database $db1,
+        Database $db2,
+        string $scope,
+        string $table,
+        ?string $sqlState,
+    ): void {
+        $directory = $this->makeTempDir('open_transaction_migration');
+        $name = '2026_12_10_030003_OpenTransaction';
+        $create = '$schema->raw(' . \var_export("CREATE TABLE {$table} (id INTEGER PRIMARY KEY)", true) . ');';
+        $drop = '$schema->dropIfExists(' . \var_export($table, true) . ');';
+        $up = '$db = $schema->getDatabase();' . "\n";
+        if ($sqlState === null) {
+            $up .= '$db->getDBAdapter()->beginTransaction();' . "\n" . $create;
+        } else {
+            $insert = '$schema->raw(' . \var_export("INSERT INTO {$table} (id) VALUES (1)", true) . ');';
+            $up .= '$db->beginTransaction();' . "\n" . $create . "\n"
+                . '$db->beginTransaction();' . "\n" . $insert . "\n" . $insert;
+        }
+        $this->writeMigration($directory, $name, $up, $drop);
+
+        $manager = new MigrationManager($db1, $scope, lockTimeout: 0);
+        $manager->addPath($directory);
+
+        try {
+            $manager->migrate();
+            $this->fail('Expected migrate() to throw after up() left an open transaction');
+        } catch (DatabaseException $e) {
+            if ($sqlState === null) {
+                $this->assertStringContainsString('left a database transaction open', $e->getMessage());
+            } else {
+                $this->assertInstanceOf(QueryException::class, $e);
+                $cause = $e->getPrevious();
+                $this->assertInstanceOf(PDOException::class, $cause);
+                $this->assertSame($sqlState, $cause->errorInfo[0]);
+            }
+        }
+
+        $this->assertFalse($db1->getDBAdapter()->inTransaction());
+        $this->assertSame(0, $db1->getTransactionLevel());
+        $this->assertFalse($db1->isTableExists($table));
+        $this->assertSame([], $manager->getApplied());
+
+        // The same migration can be retried through a second connection immediately.
+        $this->writeMigration($directory, $name, $create, $drop);
+        $retry = new MigrationManager($db2, $scope, lockTimeout: 0);
+        $retry->addPath($directory);
+        $this->assertSame([$name], $retry->migrate());
+        $this->assertTrue($db1->isTableExists($table));
     }
 
     /** @param list<string> $paths */
@@ -1122,7 +1208,7 @@ class MigrationLockTest extends TestCase
     }
 
     /** @param list<string> $tables */
-    private function cleanPostgresFixtures(PDO $pdo, array $tables, string $scopeA, string $scopeB): void
+    private function cleanPostgresFixtures(PDO $pdo, array $tables, string $scopeA, ?string $scopeB = null): void
     {
         foreach ($tables as $table) {
             $pdo->exec("DROP TABLE IF EXISTS \"{$table}\"");
