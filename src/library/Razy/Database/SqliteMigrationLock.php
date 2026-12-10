@@ -88,7 +88,6 @@ final class SqliteMigrationLock
         if ($fp === false) {
             throw new DatabaseException("Could not open migration lock file '{$lockPath}' for scope '{$scope}'.");
         }
-        @\chmod($lockPath, 0o600);
 
         try {
             MigrationLock::poll(static fn (): bool => \flock($fp, LOCK_EX | LOCK_NB), $scope, $timeoutSeconds);
@@ -143,7 +142,7 @@ final class SqliteMigrationLock
     private static function configuredPath(SQLite $driver): ?string
     {
         $path = \trim($driver->getDatabasePath());
-        if (\strncasecmp($path, 'file:', 5) === 0) {
+        if (\str_starts_with($path, 'file:')) {
             [$path, $options] = self::parseUri($path);
             if (($options['mode'] ?? '') === 'memory') {
                 return null;

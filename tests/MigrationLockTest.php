@@ -500,6 +500,52 @@ class MigrationLockTest extends TestCase
         }
     }
 
+    public function testSqliteLockPreservesExistingGroupPermissions(): void
+    {
+        if (PHP_OS_FAMILY === 'Windows') {
+            $this->markTestSkipped('POSIX group permissions are unavailable on Windows.');
+        }
+
+        $db = $this->fileDb($this->makeTempDir('sqlite_lock_mode') . '/app.sqlite');
+        $lockPath = MigrationLock::sqliteLockPath(MigrationLock::resolveSqliteFilePath($db), 'razy_migrations', 'vendor/scope');
+        $this->assertTrue(\touch($lockPath));
+        $this->assertTrue(\chmod($lockPath, 0o660));
+
+        MigrationLock::run($db, 'razy_migrations', 'vendor/scope', 0, function () use ($lockPath): void {
+            \clearstatcache(true, $lockPath);
+            $this->assertSame(0o660, \fileperms($lockPath) & 0o777);
+        });
+    }
+
+    public function testSqliteConfiguredPathUsesCaseSensitiveUriPrefix(): void
+    {
+        if (PHP_OS_FAMILY === 'Windows') {
+            $this->markTestSkipped('Windows filenames cannot contain a literal colon.');
+        }
+
+        $cwd = \getcwd();
+        $this->assertIsString($cwd);
+        $this->assertTrue(\chdir($this->makeTempDir('sqlite_uri_case')));
+        try {
+            $suffix = 'app.sqlite?mode=memory&cache=shared';
+            $memory = $this->fileDb('file:' . $suffix);
+            $literal = $this->fileDb('FILE:' . $suffix);
+            $literalPath = \realpath('FILE:' . $suffix);
+            $this->assertIsString($literalPath);
+            $this->assertNull(MigrationLock::resolveSqliteFilePath($memory));
+            $this->assertSame($literalPath, MigrationLock::resolveSqliteFilePath($literal));
+
+            // Force the configured path fallback by making PRAGMA database_list unavailable.
+            $adapter = new ReflectionProperty(Database::class, 'adapter');
+            $adapter->setValue($memory, new RecordingLockPdo([]));
+            $adapter->setValue($literal, new RecordingLockPdo([]));
+            $this->assertNull(MigrationLock::resolveSqliteFilePath($memory));
+            $this->assertSame($literalPath, MigrationLock::resolveSqliteFilePath($literal));
+        } finally {
+            \chdir($cwd);
+        }
+    }
+
     public function testSharedSqliteMemoryUrisContendAcrossConnectionsAndPrivateOnesDoNot(): void
     {
         $identity = 'mem_' . \bin2hex(\random_bytes(6));
@@ -912,6 +958,10 @@ class MigrationLockTest extends TestCase
 
     public function testReadLineTimeoutDoesNotBlockOnAPartialFlush(): void
     {
+        if (PHP_OS_FAMILY === 'Windows') {
+            $this->markTestSkipped('PHP stream_select() on Windows proc_open() pipes can report ready without data (GH-16889).');
+        }
+
         $script = 'echo "READY\npartial"; flush(); usleep(1500000);';
         $proc = \proc_open([PHP_BINARY, '-r', $script], [1 => ['pipe', 'w']], $pipes);
         $this->assertIsResource($proc);
@@ -1077,7 +1127,7 @@ class MigrationLockTest extends TestCase
         foreach ($tables as $table) {
             $pdo->exec("DROP TABLE IF EXISTS \"{$table}\"");
         }
-        $exists = $pdo->prepare('SELECT to_regclass(?)');
+        $exists = $pdo->prepare('SELECT to_regclass(CAST(? AS text))');
         foreach ([MigrationManager::TRACKING_TABLE, MigrationManager::MANIFEST_TABLE] as $table) {
             $exists->execute([$table]);
             $registeredTable = $exists->fetchColumn();
