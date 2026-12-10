@@ -71,6 +71,10 @@ class MySQL extends Driver
      */
     public function reconnect(): bool
     {
+        if ($this->isReconnectSuppressed()) {
+            return false;
+        }
+
         try {
             $this->adapter = new PDO($this->buildDsn($this->lastConnectConfig), $this->lastConnectConfig['username'] ?? '', $this->lastConnectConfig['password'] ?? '', $this->getReconnectOptions());
             $this->connected = true;

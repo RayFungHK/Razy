@@ -19,7 +19,7 @@
  *                                                declaring 'migration' => 'deploy')
  *   php Razy.phar migrate <dist> <module_code>   Apply pending (one module,
  *                                                naming it IS the manual sign-off)
- *   php Razy.phar migrate <dist> --status        Read-only state (never writes)
+ *   php Razy.phar migrate <dist> --status        Show migration state without taking the runner lock
  *   php Razy.phar migrate <dist> <module_code> --rollback[=n]
  *                                                Rollback last n batches of ONE
  *                                                module (explicit module required —
@@ -32,12 +32,13 @@
  * deploy/manual) degrades to manual WITH a loud warning, never silently.
  *
  * Options:
- *   --status          Print per-module applied/pending/drift table; exit non-zero
- *                     when any checksum drift is detected (deploy gate)
- *   --rollback[=n]    Roll back n batches (default 1); requires a module code
- *   --force           Pass through to migrate(): proceed despite checksum drift
- *                     (operator decision only — never wire automation into it)
- *   --domain=<name>   Domain tag for the distributor (default: *)
+ *   --status                 Print per-module applied/pending/drift table; exit non-zero
+ *                            when any checksum drift is detected (deploy gate)
+ *   --rollback[=n]           Roll back n batches (default 1); requires a module code
+ *   --force                  Pass through to migrate(): proceed despite checksum drift
+ *                            (operator decision only — never wire automation into it)
+ *   --lock-timeout=<seconds> Seconds to wait for the runner lock (default: 30; 0 = fail fast)
+ *   --domain=<name>          Domain tag for the distributor (default: *)
  *
  * Examples:
  *   php Razy.phar migrate mysite --status
@@ -83,12 +84,13 @@ return function () {
         $this->writeLineLogging('{@s:b}Migrate — deploy-time module schema management{@reset}', true);
         $this->writeLineLogging('', true);
         $this->writeLineLogging('Usage:', true);
-        $this->writeLineLogging('  {@c:cyan}php Razy.phar migrate <dist> [module_code] [--status|--rollback=n] [--force]{@reset}', true);
+        $this->writeLineLogging('  {@c:cyan}php Razy.phar migrate <dist> [module_code] [--status|--rollback=n] [--force] [--lock-timeout=N]{@reset}', true);
         $this->writeLineLogging('', true);
-        $this->writeLineLogging('  {@c:green}--status{@reset}         Show applied/pending/drift per module (read-only)', true);
-        $this->writeLineLogging('  {@c:green}--rollback[=n]{@reset}   Rollback n batches of ONE module (module code required)', true);
-        $this->writeLineLogging('  {@c:green}--force{@reset}          Proceed despite checksum drift (operator only)', true);
-        $this->writeLineLogging('  {@c:green}--domain=<name>{@reset}  Domain tag (default: *)', true);
+        $this->writeLineLogging('  {@c:green}--status{@reset}                  Show applied/pending/drift per module (skips runner lock)', true);
+        $this->writeLineLogging('  {@c:green}--rollback[=n]{@reset}            Rollback n batches of ONE module (module code required)', true);
+        $this->writeLineLogging('  {@c:green}--force{@reset}                   Proceed despite checksum drift (operator only)', true);
+        $this->writeLineLogging('  {@c:green}--lock-timeout=<seconds>{@reset}  Seconds to wait for the runner lock (default: 30; 0 = fail fast)', true);
+        $this->writeLineLogging('  {@c:green}--domain=<name>{@reset}           Domain tag (default: *)', true);
         $this->writeLineLogging('', true);
         $this->writeLineLogging('  Bulk apply only runs modules declaring \'migration\' => \'deploy\' (package.php);', true);
         $this->writeLineLogging('  naming a module explicitly is the manual sign-off. --status always shows all.', true);
@@ -119,6 +121,27 @@ return function () {
             $this->writeLineLogging('{@c:red}[ERROR]{@reset} --rollback requires an explicit module code (mass rollback is not a deploy verb)', true);
             exit(1);
         }
+    }
+
+    $lockTimeout = MigrationManager::DEFAULT_LOCK_TIMEOUT;
+
+    if (isset($options['lock-timeout'])) {
+        $rawLockTimeout = $options['lock-timeout'];
+
+        if (!\is_string($rawLockTimeout) || !\preg_match('/^[0-9]+$/D', $rawLockTimeout)) {
+            $this->writeLineLogging('{@c:red}[ERROR]{@reset} --lock-timeout expects a non-negative integer number of seconds', true);
+            exit(1);
+        }
+
+        $normalized = \ltrim($rawLockTimeout, '0');
+        $normalized = $normalized === '' ? '0' : $normalized;
+        $validatedLockTimeout = \filter_var($normalized, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+        if ($validatedLockTimeout === false) {
+            $this->writeLineLogging('{@c:red}[ERROR]{@reset} --lock-timeout expects a non-negative integer number of seconds', true);
+            exit(1);
+        }
+
+        $lockTimeout = $validatedLockTimeout;
     }
 
     $distPath = PathUtil::append(SYSTEM_ROOT, 'sites', $distCode);
@@ -261,6 +284,8 @@ return function () {
 
             continue;
         }
+
+        $manager->setLockTimeout($lockTimeout);
 
         try {
             if ($rollbackSteps !== null) {
