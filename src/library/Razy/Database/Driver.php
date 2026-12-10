@@ -41,6 +41,9 @@ abstract class Driver
     /** @var array The config array connect() was last called with (fuel for reconnect()) */
     protected array $lastConnectConfig = [];
 
+    /** @var int Active depth of withoutReconnect() scopes (e.g. session-bound locks) */
+    private int $reconnectSuppressionDepth = 0;
+
     /**
      * Re-establish a dropped connection (server closed an idle persistent link;
      * the pool hands back the dead handle). Default: run connect() again with
@@ -52,7 +55,41 @@ abstract class Driver
      */
     public function reconnect(): bool
     {
-        return $this->lastConnectConfig !== [] && $this->connect($this->lastConnectConfig);
+        return $this->reconnectSuppressionDepth === 0
+            && $this->lastConnectConfig !== []
+            && $this->connect($this->lastConnectConfig);
+    }
+
+    /**
+     * Whether transparent reconnect is currently suppressed on this driver.
+     */
+    public function isReconnectSuppressed(): bool
+    {
+        return $this->reconnectSuppressionDepth > 0;
+    }
+
+    /**
+     * Execute $fn with transparent connection-loss reconnect suppressed.
+     *
+     * Session-scoped state (such as MySQL GET_LOCK or PostgreSQL advisory locks)
+     * is dropped when the link dies; callers holding such state must fail fast
+     * rather than silently continuing on a fresh, unlocked session.
+     *
+     * @template T
+     *
+     * @param callable(): T $fn
+     *
+     * @return T
+     */
+    public function withoutReconnect(callable $fn): mixed
+    {
+        ++$this->reconnectSuppressionDepth;
+
+        try {
+            return $fn();
+        } finally {
+            --$this->reconnectSuppressionDepth;
+        }
     }
 
     /**

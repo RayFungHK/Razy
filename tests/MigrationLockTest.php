@@ -6,6 +6,7 @@ namespace Razy\Tests;
 
 use InvalidArgumentException;
 use PDO;
+use PDOException;
 use PDOStatement;
 use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\TestCase;
@@ -14,6 +15,8 @@ use Razy\Database\Driver;
 use Razy\Database\MigrationLock;
 use Razy\Database\MigrationManager;
 use Razy\Exception\DatabaseException;
+use Razy\Exception\QueryException;
+use ReflectionProperty;
 use RuntimeException;
 
 /**
@@ -476,8 +479,11 @@ class MigrationLockTest extends TestCase
             $this->assertSame('SELECT RELEASE_LOCK(?)', $pdo->queries[1]['sql']);
             $this->assertSame([1 => $expectedKey], $pdo->queries[1]['bindings']);
 
-            // 2. GET_LOCK returns 0 (timeout) or null (error) -> DatabaseException, no RELEASE_LOCK.
-            foreach ([0, null] as $badReturn) {
+            // 2. GET_LOCK returns 0 (timeout) or null (server error) -> DatabaseException, no RELEASE_LOCK.
+            foreach ([
+                [0, "Could not acquire migration lock for scope 'vendor/my' within 3s"],
+                [null, "MySQL server error while acquiring migration lock for scope 'vendor/my'."],
+            ] as [$badReturn, $expectedMsg]) {
                 $pdoFail = new RecordingLockPdo([]);
                 $pdoFail->setTryLockQueue([$badReturn]);
                 $dbFail = $this->databaseWithFakeDriver($driverType, $pdoFail);
@@ -487,7 +493,7 @@ class MigrationLockTest extends TestCase
                     });
                     $this->fail("Expected DatabaseException for {$driverType} GET_LOCK return " . \var_export($badReturn, true));
                 } catch (DatabaseException $e) {
-                    $this->assertSame("Could not acquire migration lock for scope 'vendor/my' within 3s", $e->getMessage());
+                    $this->assertSame($expectedMsg, $e->getMessage());
                 }
                 $this->assertCount(1, $pdoFail->queries, 'must not call RELEASE_LOCK when GET_LOCK did not return 1');
             }
@@ -507,6 +513,119 @@ class MigrationLockTest extends TestCase
             }
             $this->assertCount(2, $pdoErr->queries);
             $this->assertSame('SELECT RELEASE_LOCK(?)', $pdoErr->queries[1]['sql']);
+        }
+    }
+
+    public function testMysqlReconnectIsSuppressedWhileRunnerLockIsHeldAndSessionSwapThrows(): void
+    {
+        $pdo = new RecordingLockPdo([]);
+        $pdo->setTryLockQueue([1]);
+        $pdo->throwConnectionLossOnNextNonLock = true;
+
+        FakeLockDriver::$reconnectCalls = 0;
+        $db = $this->databaseWithFakeDriver('mysql', $pdo);
+
+        // 1. Inside MigrationLock::run(), a MySQL 2006 link loss MUST fail instead of reconnecting on an unlocked session.
+        try {
+            MigrationLock::run($db, 'razy_migrations', 'vendor/my', 5, static function () use ($db): void {
+                $db->execute($db->prepare('SELECT 1'));
+            });
+            $this->fail('Expected QueryException when MySQL link drops under runner lock');
+        } catch (QueryException) {
+            $this->assertSame(0, FakeLockDriver::$reconnectCalls, 'Database::execute() must not reconnect while holding a session lock');
+            $this->assertSame($pdo, $db->getDBAdapter(), 'adapter must remain the original locked PDO');
+        }
+
+        // 2. Even if an adapter is swapped manually during $fn(), MigrationLock::run() detects session loss and fails closed.
+        $pdo2 = new RecordingLockPdo([]);
+        $pdo2->setTryLockQueue([1]);
+        $replacementPdo = new RecordingLockPdo([]);
+        $db2 = $this->databaseWithFakeDriver('mysql', $pdo2);
+
+        try {
+            MigrationLock::run($db2, 'razy_migrations', 'vendor/my', 5, static function () use ($db2, $replacementPdo): void {
+                $prop = new ReflectionProperty(Database::class, 'adapter');
+                $prop->setValue($db2, $replacementPdo);
+            });
+            $this->fail('Expected DatabaseException when locked DB adapter is replaced mid-run');
+        } catch (DatabaseException $e) {
+            $this->assertStringContainsString('session was lost', \strtolower($e->getMessage()));
+        }
+    }
+
+    public function testSqliteFilenameContainingModeMemoryStillUsesFileFlockAndUriAuthoritiesCanonicalize(): void
+    {
+        $workDir = $this->makeTempDir('sqlite_uri_edge');
+        $trickyPath = $workDir . '/mode=memory.sqlite';
+        $db = $this->fileDb($trickyPath);
+
+        // 1. Real file whose name contains `mode=memory` MUST resolve to its file path and use cross-process flock().
+        $resolved = MigrationLock::resolveSqliteFilePath($db);
+        $this->assertSame(\realpath($trickyPath), $resolved);
+
+        $workerScript = $workDir . '/hold_tricky.php';
+        $autoload = \var_export(SYSTEM_ROOT . '/vendor/autoload.php', true);
+        $workerCode = <<<PHP
+            <?php
+            declare(strict_types=1);
+            require {$autoload};
+            \$db = new \\Razy\\Database('child_tricky');
+            \$db->connectWithDriver('sqlite', ['database' => \$argv[1]]);
+            \\Razy\\Database\\MigrationLock::run(\$db, 'razy_migrations', 'vendor/tricky', 5, static function (): void {
+                echo "LOCKED\\n";
+                if (\\function_exists('flush')) { \\flush(); }
+                \\fgets(STDIN);
+            });
+            echo "DONE\\n";
+            PHP;
+        \file_put_contents($workerScript, $workerCode);
+
+        $proc = \proc_open([PHP_BINARY, $workerScript, $trickyPath], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        $this->assertIsResource($proc);
+        try {
+            $ready = $this->readLineWithTimeout($pipes[1], 10.0);
+            $this->assertSame('LOCKED', \trim((string) $ready));
+
+            try {
+                MigrationLock::run($db, 'razy_migrations', 'vendor/tricky', 0, static function (): void {
+                });
+                $this->fail('Expected cross-process flock contention on mode=memory.sqlite');
+            } catch (DatabaseException $e) {
+                $this->assertStringContainsString('migration lock', \strtolower($e->getMessage()));
+            }
+
+            \fwrite($pipes[0], "GO\n");
+            \fclose($pipes[0]);
+            $pipes[0] = null;
+            $done = $this->readLineWithTimeout($pipes[1], 10.0);
+            $this->assertSame('DONE', \trim((string) $done));
+            \fclose($pipes[1]);
+            \fclose($pipes[2]);
+            \proc_close($proc);
+            $proc = null;
+        } finally {
+            if (\is_resource($proc)) {
+                @\proc_terminate($proc);
+                @\proc_close($proc);
+            }
+        }
+
+        // 2. file:/path, file:///path, file://localhost/path all resolve to the same canonical file.
+        $plainReal = \realpath($trickyPath);
+        foreach ([
+            $trickyPath,
+            'file:' . $trickyPath,
+            'file://' . $trickyPath,
+            'file://localhost' . $trickyPath,
+        ] as $variant) {
+            $variantDb = $this->fileDb($variant);
+            $this->assertSame($plainReal, MigrationLock::resolveSqliteFilePath($variantDb), "URI variant failed: {$variant}");
+        }
+
+        // 3. Genuine in-memory URIs resolve to null.
+        foreach ([':memory:', 'file::memory:', 'file:memdb1?mode=memory&cache=shared'] as $memVariant) {
+            $memDb = $this->fileDb($memVariant);
+            $this->assertNull(MigrationLock::resolveSqliteFilePath($memDb), "Memory URI misclassified: {$memVariant}");
         }
     }
 
@@ -632,6 +751,7 @@ class MigrationLockTest extends TestCase
             '--lock-timeout=1.5',
             '--lock-timeout=',
             '--lock-timeout',
+            '--lock-timeout=99999999999999999999',
         ];
 
         foreach ($invalidArgs as $flag) {
@@ -830,6 +950,8 @@ final class RecordingLockPdo extends PDO
 
     public bool $throwOnUnlock = false;
 
+    public bool $throwConnectionLossOnNextNonLock = false;
+
     /** @var list<mixed> */
     private array $tryLockQueue = [];
 
@@ -873,6 +995,14 @@ final class RecordingLockPdo extends PDO
             }
 
             return 1;
+        }
+
+        if ($this->throwConnectionLossOnNextNonLock && !\str_contains($upper, 'LOCK')) {
+            $this->throwConnectionLossOnNextNonLock = false;
+            $e = new PDOException('SQLSTATE[HY000]: General error: 2006 MySQL server has gone away');
+            $e->errorInfo = ['HY000', 2006, 'MySQL server has gone away'];
+
+            throw $e;
         }
 
         if ($this->tryLockQueue !== []) {
@@ -936,11 +1066,27 @@ final class FakeLockDriver extends Driver
 
     public static ?PDO $nextPdo = null;
 
+    public static int $reconnectCalls = 0;
+
     private string $type = 'pgsql';
 
     public function getType(): string
     {
         return $this->type;
+    }
+
+    public function isConnectionLoss(PDOException $e): bool
+    {
+        return $this->type === 'mysql' && ($e->errorInfo[1] ?? null) === 2006;
+    }
+
+    public function reconnect(): bool
+    {
+        ++self::$reconnectCalls;
+        $this->adapter = new RecordingLockPdo([]);
+        $this->connected = true;
+
+        return true;
     }
 
     public function connect(array $config): bool

@@ -133,7 +133,13 @@ return function () {
             exit(1);
         }
 
-        $lockTimeout = (int) $rawLockTimeout;
+        $validatedLockTimeout = \filter_var($rawLockTimeout, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+        if ($validatedLockTimeout === false) {
+            $this->writeLineLogging('{@c:red}[ERROR]{@reset} --lock-timeout expects a non-negative integer number of seconds', true);
+            exit(1);
+        }
+
+        $lockTimeout = $validatedLockTimeout;
     }
 
     $distPath = PathUtil::append(SYSTEM_ROOT, 'sites', $distCode);

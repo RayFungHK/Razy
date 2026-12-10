@@ -982,7 +982,7 @@ class Database implements DatabaseInterface
      */
     private function recoverConnection(): bool
     {
-        if ($this->driver === null || !$this->driver->reconnect()) {
+        if ($this->driver === null || $this->driver->isReconnectSuppressed() || !$this->driver->reconnect()) {
             return false;
         }
 
