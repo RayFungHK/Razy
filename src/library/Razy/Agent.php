@@ -181,12 +181,13 @@ class Agent
     /**
      * RZ-06: register how this dist finds the request's principal.
      *
-     * The resolver runs at most once per request (lazily; the Authz middleware
-     * resets it at the start of every request) and returns a Principal or null
-     * for signed out. With a resolver registered, a signed-out request on a
-     * `Route::can()` route is refused 401 (an HTML GET redirects to dist.php
-     * `'authz' => ['login_url' => '/login']`). A throwing resolver yields 503. Ability
-     * predicates receive `$context['principal']`. One module per dist owns the resolver (in __onLoad under compiled_boot).
+     * Return a Principal for valid credentials or null for signed-out, invalid,
+     * or expired credentials. Throw only for outages, which yield 503 on a
+     * `Route::can()` route. A null result at the gate yields 401 (an HTML GET
+     * redirects when dist.php configures `'authz' => ['login_url' => '/login']`).
+     * The gate refreshes an earlier lookup unless it already failed this request.
+     * Ability predicates receive `$context['principal']`. One module per dist
+     * owns the resolver (register in __onLoad under compiled_boot).
      *
      * @param callable $resolver fn(array $context): ?\Razy\Authz\Principal
      */

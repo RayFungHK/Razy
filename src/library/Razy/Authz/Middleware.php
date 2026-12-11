@@ -66,6 +66,11 @@ class Middleware implements MiddlewareInterface
             }
 
             if ($this->identity?->hasResolver()) {
+                // Session state may have changed since a hook read the principal.
+                // An outage already observed in this request still stands.
+                if (!$this->identity->isUnavailable()) {
+                    $this->identity->reset();
+                }
                 $principal = $this->identity->principal($context);
                 if ($this->identity->isUnavailable()) {
                     return ($this->denial)(['unavailable' => true, 'unauthenticated' => false] + $context, $ability, false);

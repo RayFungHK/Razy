@@ -9,6 +9,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Razy\Application;
+use Razy\Authz\Identity;
 use Razy\Distributor;
 use Razy\Distributor\ModuleRegistry;
 use Razy\Domain;
@@ -224,6 +225,7 @@ class DomainTest extends TestCase
 
         $mockDist = $this->createMock(Distributor::class);
         $mockDist->method('getRegistry')->willReturn($mockRegistry);
+        $mockDist->method('getAuthzIdentity')->willReturn(new Identity());
 
         $this->setPrivate($domain, 'distributor', $mockDist);
 
@@ -345,6 +347,7 @@ class DomainTest extends TestCase
 
         $mockDist = $this->createMock(Distributor::class);
         $mockDist->method('getRegistry')->willReturn($mockRegistry);
+        $mockDist->method('getAuthzIdentity')->willReturn(new Identity());
 
         $this->setPrivate($domain, 'distributor', $mockDist);
 

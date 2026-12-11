@@ -159,11 +159,19 @@ only the routed context (object-free, like `csrf_exempt`), and
 **fail-closed**: an ability nobody defined refuses the request and says
 so honestly (browser page + XHR JSON + `authz.failed` event for audit).
 
-When a module registers an identity resolver with `Agent::identity()`, a null
-result means the request is signed out. An exception stops the request before
-the ability runs and returns a 503 with `Retry-After: 5`. The default response
-contains a generic message. Custom renderers receive `Refusal::$unavailable`
-and the `authz.failed` event includes the `unavailable` flag.
+An identity resolver registered with `Agent::identity()` must return `null` for
+signed-out, invalid, or expired credentials and throw only for outages. On a
+`->can()` route, a `null` result at the gate leads to HTTP 401 or a configured
+login redirect. An outage leads to HTTP 503 before the ability runs. The gate
+refreshes an earlier lookup unless the resolver already failed in that request.
+
+The built-in denial renderer sends HTTP 503 with a generic message,
+`Cache-Control: no-store`, and `Retry-After: 5`. A custom renderer registered
+via `Agent::onAuthzDenied()` owns the HTTP response. When
+`$refusal->unavailable` is `true`, the custom renderer must send HTTP 503 and
+both headers itself. A legacy renderer that branches only on
+`$refusal->unauthenticated` and defaults to 403 will send 403 without either
+header. The `authz.failed` event includes the `unavailable` flag.
 
 Policy stays in this module; the door only ever asks yes/no. The wiring
 module code (RZ-001/017-clean — one `api()` call):
