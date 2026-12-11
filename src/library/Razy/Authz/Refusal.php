@@ -16,8 +16,8 @@ namespace Razy\Authz;
 
 /**
  * RZ-06: what a denial renderer is told. `status` is 401 (signed out on a
- * route that needs an ability) or 403 (signed in but refused, or the ability
- * is undefined: fail closed).
+ * route that needs an ability), 403 (forbidden or undefined ability),
+ * or 503 (identity resolver failed).
  */
 final class Refusal
 {
@@ -31,6 +31,7 @@ final class Refusal
         public readonly bool $unauthenticated,
         public readonly array $context,
         public readonly ?string $loginUrl,
+        public readonly bool $unavailable = false,
     ) {
     }
 }

@@ -34,14 +34,14 @@ use Razy\Contract\MiddlewareInterface;
  * request past a guard that was never installed).
  *
  * RZ-06: with an identity resolver registered, a signed-out request on an
- * ability route is refused as 401 before any ability runs, and ability
- * predicates receive `$context['principal']`.
+ * ability route is refused as 401 and a resolver failure as 503 before any
+ * ability runs. Ability predicates receive `$context['principal']`.
  */
 class Middleware implements MiddlewareInterface
 {
     /**
      * @param Closure $denial fn(array $context, string $ability, bool $undefined): mixed;
-     *                        a signed-out refusal has `$context['unauthenticated'] = true` (RZ-06)
+     *                        `$context['unauthenticated']` marks sign-out and `$context['unavailable']` marks a resolver failure
      * @param Identity|null $identity RZ-06: the dist's request-scoped principal (null = none)
      */
     public function __construct(
@@ -56,30 +56,46 @@ class Middleware implements MiddlewareInterface
      */
     public function handle(array $context, Closure $next): mixed
     {
-        // RZ-06: a new request never inherits the last one's principal.
-        $this->identity?->reset();
+        $this->identity?->enterScope();
 
-        $ability = $context['authz'] ?? null;
-
-        if ($ability === null || !\is_string($ability) || $ability === '') {
-            return $next($context);
-        }
-
-        if ($this->identity?->hasResolver()) {
-            $principal = $this->identity->principal($context);
-            if ($principal === null) {
-                // Signed out: 401 (sign in), not 403. The ability is never asked.
-                return ($this->denial)(['unauthenticated' => true] + $context, $ability, false);
+        try {
+            // RZ-06: refresh cached identity before every route (ability or not)
+            // so a cold-boot null or pre-logout hook read never leaks into the
+            // handler, while preserving a latched resolver outage without calling
+            // the resolver.
+            if ($this->identity !== null && !$this->identity->isUnavailable()) {
+                $this->identity->reset();
             }
-            $context['principal'] = $principal;
+
+            $ability = $context['authz'] ?? null;
+
+            if ($ability === null || !\is_string($ability) || $ability === '') {
+                return $next($context);
+            }
+
+            if ($this->identity?->hasResolver()) {
+                $principal = $this->identity->principal($context);
+                if ($this->identity->isUnavailable()) {
+                    return ($this->denial)(['unavailable' => true, 'unauthenticated' => false] + $context, $ability, false);
+                }
+                if ($principal === null) {
+                    // Signed out: 401 (sign in), not 403. The ability is never asked.
+                    return ($this->denial)(['unavailable' => false, 'unauthenticated' => true] + $context, $ability, false);
+                }
+                $context['principal'] = $principal;
+            }
+
+            $verdict = $this->gate->check($ability, $context);
+
+            if ($verdict === true) {
+                return $next($context);
+            }
+
+            return ($this->denial)(['unavailable' => false, 'unauthenticated' => false] + $context, $ability, $verdict === null);
+        } finally {
+            // RZ-06: clear request-scoped identity only when leaving the outermost
+            // standalone invocation; an enclosing Distributor/middleware owns cleanup.
+            $this->identity?->leaveScope();
         }
-
-        $verdict = $this->gate->check($ability, $context);
-
-        if ($verdict === true) {
-            return $next($context);
-        }
-
-        return ($this->denial)($context, $ability, $verdict === null);
     }
 }

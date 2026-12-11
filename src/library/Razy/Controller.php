@@ -549,9 +549,9 @@ class Controller
     }
 
     /**
-     * RZ-06: who this request acts for (resolved once per request by the
-     * resolver a module registered with `$agent->identity()`), or null when
-     * signed out or when no module registered one.
+     * RZ-06: who this request acts for (resolved by `$agent->identity()` and cached until reset;
+     * authz middleware resets it before every route unless an outage is latched). Returns null
+     * when signed out, when no resolver is registered, or when it throws.
      */
     final public function principal(): ?Principal
     {

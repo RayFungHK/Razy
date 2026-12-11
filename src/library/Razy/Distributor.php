@@ -170,6 +170,9 @@ class Distributor implements DistributorInterface
     /** @var AuthzIdentity RZ-06: request-scoped principal (inert until a module registers a resolver) */
     private AuthzIdentity $authzIdentity;
 
+    /** RZ-06: false until the first request begins on this distributor so cold-boot hooks keep their lookup. */
+    private bool $hasDispatched = false;
+
     /** @var AuthzDenial RZ-06: the dist's refusal answer (dist.php 'authz', pluggable renderer) */
     private AuthzDenial $authzDenial;
 
@@ -554,25 +557,27 @@ class Distributor implements DistributorInterface
         }
 
         $this->beginResponse();
+        $this->authzIdentity->enterScope();
 
-        // Framework-owned setup door (MODULE-LIFECYCLE.md L4): answered
-        // before session, lifecycle, or route table — the wizard is not a
-        // module and pre-dates module readiness by definition.
-        if ($this->handleWizardRequest($this->urlQuery)) {
-            return true;
+        try {
+            // Framework-owned setup door (MODULE-LIFECYCLE.md L4): answered
+            // before session, lifecycle, or route table — the wizard is not a
+            // module and pre-dates module readiness by definition.
+            if ($this->handleWizardRequest($this->urlQuery)) {
+                return true;
+            }
+
+            if ($this->answeredAroundLifecycle()) {
+                return true;
+            }
+
+            // RZ-12: the resolver stage may answer (404, redirect) before any route runs.
+            return $this->resolveAndMatchRoute();
+        } finally {
+            // Keep the cached identity alive through classic __onDispose(); Domain::dispose()
+            // resets it after disposal, and beginResponse() resets it on any later request.
+            $this->authzIdentity->leaveScope(false);
         }
-
-        if ($this->answeredAroundLifecycle()) {
-            return true;
-        }
-
-        // RZ-12: the resolver stage may answer (404, redirect) before any route runs.
-        if ($this->answeredByResolvers()) {
-            return true;
-        }
-
-        return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
-            || $this->getNotFoundHandler()->respond($this->getRequestContext());
     }
 
     /**
@@ -603,26 +608,26 @@ class Distributor implements DistributorInterface
         }
 
         $this->beginResponse();
+        $this->authzIdentity->enterScope();
 
-        // Worker-mode requests reach the setup door through this fast path
-        // too — one door per channel, same runner, same rails.
-        if ($this->handleWizardRequest($this->urlQuery)) {
-            return true;
+        try {
+            // Worker-mode requests reach the setup door through this fast path
+            // too — one door per channel, same runner, same rails.
+            if ($this->handleWizardRequest($this->urlQuery)) {
+                return true;
+            }
+
+            if ($this->assets->serve($this->urlQuery) || $this->answeredReadiness()) {
+                return true;
+            }
+
+            // Reset stale route metadata from previous request
+            $this->router->resetRoutedInfo();
+
+            return $this->resolveAndMatchRoute();
+        } finally {
+            $this->authzIdentity->leaveScope(true);
         }
-
-        if ($this->assets->serve($this->urlQuery) || $this->answeredReadiness()) {
-            return true;
-        }
-
-        // Reset stale route metadata from previous request
-        $this->router->resetRoutedInfo();
-
-        if ($this->answeredByResolvers()) {
-            return true;
-        }
-
-        return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
-            || $this->getNotFoundHandler()->respond($this->getRequestContext());
     }
 
     /**
@@ -1149,6 +1154,13 @@ class Distributor implements DistributorInterface
      */
     private function beginResponse(): void
     {
+        // RZ-06: reset cached identity on every subsequent request before lifecycle
+        // hooks, request resolvers, or route handlers run; on a fresh distributor
+        // keep any lookup made during cold-boot __onLoad/__onRequire for this request.
+        if ($this->hasDispatched) {
+            $this->authzIdentity->reset();
+        }
+        $this->hasDispatched = true;
         $nonce = $this->securityHeaders->rotateNonce();
         $this->requestContext = RequestContext::fromGlobals($this->urlQuery);
         SecurityHeaders::setCurrent($this->securityHeaders);
@@ -1186,6 +1198,20 @@ class Distributor implements DistributorInterface
         $response?->send();
 
         return $response !== null;
+    }
+
+    /**
+     * RZ-12 / RZ-56: run the request-resolver stage, then match the route table
+     * or hand off to the dist's not-found handler.
+     */
+    private function resolveAndMatchRoute(): bool
+    {
+        if ($this->answeredByResolvers()) {
+            return true;
+        }
+
+        return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
+            || $this->getNotFoundHandler()->respond($this->getRequestContext());
     }
 
     /**

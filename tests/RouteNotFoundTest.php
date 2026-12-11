@@ -221,10 +221,12 @@ final class RouteNotFoundTest extends TestCase
         foreach (['public function matchRoute', 'public function dispatch'] as $entry) {
             $body = \substr($src, (int) \strpos($src, $entry));
             $body = \substr($body, 0, (int) \strpos($body, "\n    }\n"));
-            $router = \strpos($body, '$this->router->matchRoute(');
-            $this->assertNotFalse($router, $entry);
-            $this->assertMatchesRegularExpression('/\$this->router->matchRoute\([^;]*\)\s*\|\|\s*\$this->getNotFoundHandler\(\)->respond\(\$this->getRequestContext\(\)\);/', $body, $entry);
+            $this->assertStringContainsString('return $this->resolveAndMatchRoute();', $body, $entry);
         }
+        $helper = \substr($src, (int) \strpos($src, 'private function resolveAndMatchRoute'));
+        $helper = \substr($helper, 0, (int) \strpos($helper, "\n    }\n"));
+        $this->assertNotFalse(\strpos($helper, '$this->router->matchRoute('), 'Distributor::resolveAndMatchRoute');
+        $this->assertMatchesRegularExpression('/\$this->router->matchRoute\([^;]*\)\s*\|\|\s*\$this->getNotFoundHandler\(\)->respond\(\$this->getRequestContext\(\)\);/', $helper, 'Distributor::resolveAndMatchRoute');
         $src = (string) \file_get_contents(\dirname(__DIR__) . '/src/library/Razy/Standalone.php');
         $dispatch = \substr($src, (int) \strpos($src, 'public function dispatch'));
         $dispatch = \substr($dispatch, 0, (int) \strpos($dispatch, "\n    }\n"));

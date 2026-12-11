@@ -21,10 +21,13 @@ use Throwable;
 /**
  * RZ-06: the request-scoped principal of one dist.
  *
- * One module registers the resolver (`$agent->identity(fn (array $context): ?Principal => …)`);
- * it runs at most once per request, and the Authz middleware calls reset() at
- * the start of every request (worker mode keeps this object alive). A throwing
- * resolver means "signed out", never a guessed principal.
+ * One module registers the resolver (`$agent->identity(fn (array $context): ?Principal => …)`).
+ * Results are cached until reset. On a fresh distributor the first request
+ * retains a cold-boot lookup until the authz middleware, which resets the
+ * cache before every route unless the resolver already failed. A throwing
+ * resolver marks identity as unavailable and yields no principal.
+ * `Domain::dispose()` clears the cache after `__onDispose()`, and worker
+ * requests clear it at their boundaries.
  */
 final class Identity
 {
@@ -34,14 +37,19 @@ final class Identity
 
     private bool $resolved = false;
 
+    private bool $unavailable = false;
+
     /** Request marker the cached principal belongs to. */
-    private ?string $resolvedIn = null;
+    private mixed $resolvedIn = null;
 
     private ?Principal $principal = null;
 
-    private static function requestMarker(): string
+    /** Active request/middleware scope depth; reset-on-exit fires only at depth 0. */
+    private int $scopeDepth = 0;
+
+    private static function requestMarker(): mixed
     {
-        return (string) ($_SERVER['REQUEST_TIME_FLOAT'] ?? '');
+        return $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
     }
 
     /**
@@ -66,17 +74,13 @@ final class Identity
 
     /**
      * The principal for this request (resolved on first call, then cached).
+     * Returns null if the resolver throws or finds no principal.
      *
      * @param array<string, mixed> $context routed context, when available
      */
     public function principal(array $context = []): ?Principal
     {
-        // Worker mode keeps this object: code that runs before (or without)
-        // the middleware's reset() must still never see the last request's
-        // principal. FrankenPHP refreshes $_SERVER per request.
-        if ($this->resolved && $this->resolvedIn !== self::requestMarker()) {
-            $this->reset();
-        }
+        $this->resetIfRequestChanged();
         if ($this->resolved || $this->resolver === null) {
             return $this->principal;
         }
@@ -86,21 +90,68 @@ final class Identity
         try {
             $principal = ($this->resolver)($context);
             $this->principal = $principal instanceof Principal ? $principal : null;
+            $this->unavailable = false;
         } catch (Throwable $e) {
-            \error_log('[Razy] identity resolver failed (' . $this->owner . '): ' . $e->getMessage());
             $this->principal = null;
+            $this->unavailable = true;
+            // PHP appends the source path of anonymous classes after a NUL byte.
+            $exceptionClass = \explode("\0", $e::class, 2)[0];
+            \error_log('[Razy] identity resolver failed (' . $this->owner . '): ' . $exceptionClass . ' at ' . \basename($e->getFile()) . ':' . $e->getLine());
         }
 
         return $this->principal;
     }
 
     /**
-     * Forget the cached principal (start of a request; after sign-in/out).
+     * Whether the resolver failed during this request. Does not run the resolver.
+     */
+    public function isUnavailable(): bool
+    {
+        $this->resetIfRequestChanged();
+
+        return $this->unavailable;
+    }
+
+    /**
+     * Forget the cached resolution (start of a request; after sign-in/out).
      */
     public function reset(): void
     {
         $this->resolved = false;
+        $this->unavailable = false;
         $this->resolvedIn = null;
         $this->principal = null;
+    }
+
+    /**
+     * @internal Enter a request or middleware scope.
+     */
+    public function enterScope(): void
+    {
+        ++$this->scopeDepth;
+    }
+
+    /**
+     * @internal Leave a request or middleware scope, resetting when the outermost
+     *           scope exits and requests cleanup.
+     */
+    public function leaveScope(bool $reset = true): void
+    {
+        if ($this->scopeDepth > 0) {
+            --$this->scopeDepth;
+        }
+        if ($reset && $this->scopeDepth === 0) {
+            $this->reset();
+        }
+    }
+
+    private function resetIfRequestChanged(): void
+    {
+        // FrankenPHP refreshes $_SERVER per request. Callers before or outside
+        // Distributor::beginResponse() also need a fresh resolution when the
+        // request timestamp changes (compared without string truncation).
+        if ($this->resolved && $this->resolvedIn !== self::requestMarker()) {
+            $this->reset();
+        }
     }
 }

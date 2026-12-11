@@ -25,7 +25,8 @@ use Razy\Http\Headers;
  * same announce-only event). It never says WHY a predicate said no.
  *
  * RZ-06: 401 for a signed-out request (an HTML GET is redirected to the
- * dist's `authz.login_url` with `?next=`), 403 otherwise. A dist can replace
+ * dist's `authz.login_url` with `?next=`), 403 for a refused ability, and
+ * 503 for a failed identity resolver. A dist can replace
  * the rendering (`$agent->onAuthzDenied(fn (Refusal $r) => …)`). The default
  * HTML pages name no module, route or ability; the JSON 403 keeps the
  * ability name for clients. The `authz.failed` event and the error log carry
@@ -51,15 +52,17 @@ class Denial
      * Answer a refused authorization. Returns null per the middleware
      * contract (the response IS the request's last word). A signed-out
      * refusal arrives with `$context['unauthenticated'] = true` (RZ-06).
+     * A resolver failure arrives with `$context['unavailable'] = true`.
      *
      * @param array<string, mixed> $context
      */
     public function __invoke(array $context, string $ability, bool $undefined = false): null
     {
-        $unauthenticated = ($context['unauthenticated'] ?? false) === true;
+        $unavailable = ($context['unavailable'] ?? false) === true;
+        $unauthenticated = !$unavailable && ($context['unauthenticated'] ?? false) === true;
         $module = (string) ($context['module'] ?? '');
         $route = (string) ($context['route'] ?? '');
-        $status = $unauthenticated ? 401 : 403;
+        $status = $unavailable ? 503 : ($unauthenticated ? 401 : 403);
 
         if ($this->moduleResolver !== null && $module !== '') {
             $target = ($this->moduleResolver)($module);
@@ -71,6 +74,7 @@ class Denial
                     'ability' => $ability,
                     'undefined' => $undefined,
                     'unauthenticated' => $unauthenticated,
+                    'unavailable' => $unavailable,
                 ]);
             }
         }
@@ -79,7 +83,7 @@ class Denial
             \error_log("[Razy] authz: route '{$route}' ({$module}) requires undefined ability '{$ability}'; refused (fail-closed).");
         }
 
-        $refusal = new Refusal($status, $ability, $undefined, $unauthenticated, $context, $this->loginUrl);
+        $refusal = new Refusal($status, $ability, $undefined, $unauthenticated, $context, $this->loginUrl, $unavailable);
         if ($this->renderer !== null) {
             ($this->renderer)($refusal);
         } else {
@@ -168,27 +172,38 @@ class Denial
         }
 
         $this->sendHeader('HTTP/1.1 ' . $refusal->status, $refusal->status);
+        if ($refusal->unavailable) {
+            $this->sendHeader('Cache-Control: no-store');
+            $this->sendHeader('Retry-After: 5');
+        }
 
         if ($wantsJson) {
             $this->sendHeader('Content-Type: application/json; charset=utf-8');
-            $payload = $refusal->unauthenticated
-                ? ['error' => 'unauthenticated', 'message' => 'Sign in to continue.'] + ($this->loginUrl !== null ? ['login' => $this->loginUrl] : [])
-                : [
+            $payload = match (true) {
+                $refusal->unavailable => [
+                    'error' => 'service-unavailable',
+                    'message' => 'Authentication service is temporarily unavailable.',
+                ],
+                $refusal->unauthenticated => ['error' => 'unauthenticated', 'message' => 'Sign in to continue.'] + ($this->loginUrl !== null ? ['login' => $this->loginUrl] : []),
+                default => [
                     'error' => 'authz-denied',
                     'ability' => $refusal->ability,
                     'message' => $refusal->undefined
                         ? 'This route requires an ability nobody defined — the guard is misconfigured, so the request was refused.'
                         : 'The defined ability refused this request.',
-                ];
+                ],
+            };
             echo \json_encode($payload, JSON_UNESCAPED_SLASHES);
 
             return;
         }
 
         $this->sendHeader('Content-Type: text/html; charset=utf-8');
-        [$title, $text] = $refusal->unauthenticated
-            ? ['401 — sign in required', 'You need to sign in to see this page.']
-            : ['403 — access refused', 'You do not have access to this page.'];
+        [$title, $text] = match (true) {
+            $refusal->unavailable => ['503 — service unavailable', 'The authentication service is temporarily unavailable. Please try again shortly.'],
+            $refusal->unauthenticated => ['401 — sign in required', 'You need to sign in to see this page.'],
+            default => ['403 — access refused', 'You do not have access to this page.'],
+        };
         echo '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>' . $title . '</title></head>'
             . '<body style="font-family:system-ui,sans-serif;max-width:38rem;margin:4rem auto;padding:0 1rem">'
             . '<h1>' . $title . '</h1><p>' . $text . '</p></body></html>';
