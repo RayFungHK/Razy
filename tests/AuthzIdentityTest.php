@@ -483,6 +483,8 @@ class AuthzIdentityTest extends TestCase
         ];
 
         $server = $_SERVER;
+        $hadSession = isset($_SESSION);
+        $session = $_SESSION ?? null;
         $log = \tempnam(\sys_get_temp_dir(), 'razy_authz_dist_log');
         $this->assertNotFalse($log);
         $previousLog = \ini_set('error_log', $log);
@@ -710,6 +712,14 @@ class AuthzIdentityTest extends TestCase
             \ini_set('error_log', (string) $previousLog);
             @\unlink($log);
             $_SERVER = $server;
+            if (\session_status() === PHP_SESSION_ACTIVE) {
+                \session_write_close();
+            }
+            if ($hadSession) {
+                $_SESSION = $session;
+            } else {
+                unset($_SESSION);
+            }
             unset($GLOBALS['rz_authz_503_probe']);
             $this->removeDir($distPath);
         }
@@ -816,6 +826,8 @@ class AuthzIdentityTest extends TestCase
         ];
 
         $server = $_SERVER;
+        $hadSession = isset($_SESSION);
+        $session = $_SESSION ?? null;
         $log = \tempnam(\sys_get_temp_dir(), 'razy_authz_cold_log');
         $this->assertNotFalse($log);
         $previousLog = \ini_set('error_log', $log);
@@ -902,6 +914,14 @@ class AuthzIdentityTest extends TestCase
             \ini_set('error_log', (string) $previousLog);
             @\unlink($log);
             $_SERVER = $server;
+            if (\session_status() === PHP_SESSION_ACTIVE) {
+                \session_write_close();
+            }
+            if ($hadSession) {
+                $_SESSION = $session;
+            } else {
+                unset($_SESSION);
+            }
             unset($GLOBALS['rz_authz_cold_probe']);
             $this->removeDir($distPath);
         }

@@ -22,8 +22,10 @@ use Throwable;
  * RZ-06: the request-scoped principal of one dist.
  *
  * One module registers the resolver (`$agent->identity(fn (array $context): ?Principal => …)`);
- * it runs at most once per request, and Distributor::beginResponse() calls
- * reset() at the start of every request (worker mode keeps this object alive).
+ * it runs at most once per request. On a fresh distributor the first request
+ * keeps any lookup made during cold-boot `__onLoad`/`__onRequire`, `Domain::dispose()`
+ * clears it after `__onDispose()`, and `Distributor::beginResponse()` calls `reset()`
+ * at the start of every subsequent request (worker mode keeps this object alive).
  * A throwing resolver marks identity as unavailable and yields no principal.
  */
 final class Identity
