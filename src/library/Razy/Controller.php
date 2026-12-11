@@ -550,8 +550,8 @@ class Controller
 
     /**
      * RZ-06: who this request acts for (resolved once per request by the
-     * resolver a module registered with `$agent->identity()`), or null when
-     * signed out or when no module registered one.
+     * resolver a module registered with `$agent->identity()`). Returns null
+     * when signed out, when no resolver is registered, or when it throws.
      */
     final public function principal(): ?Principal
     {

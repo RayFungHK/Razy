@@ -17,6 +17,7 @@ namespace Razy\Tests;
 use Closure;
 use LogicException;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Razy\Authz\Denial;
 use Razy\Authz\Gate;
@@ -99,16 +100,77 @@ class AuthzIdentityTest extends TestCase
 
             return null;
         }, 'vendor/auth');
-        $identity->principal();
-        $identity->principal();
+        $this->assertNull($identity->principal());
+        $this->assertNull($identity->principal());
+        $this->assertFalse($identity->isUnavailable());
         $this->assertSame(1, $calls);
     }
 
-    public function testThrowingResolverMeansSignedOut(): void
+    #[TestWith([false, 'RuntimeException'])]
+    #[TestWith([true, 'RuntimeException@anonymous'])]
+    public function testThrowingResolverCachesOutageAndLogsRedactedDiagnostics(bool $anonymous, string $exceptionClass): void
     {
+        $message = 'postgresql://secret-user:super-secret-pass@10.0.0.1/prod';
+        $error = $anonymous ? new class($message) extends RuntimeException {} : new RuntimeException($message);
         $identity = new Identity();
-        $identity->setResolver(static fn (): ?Principal => throw new RuntimeException('db down'), 'vendor/auth');
-        $this->assertNull($identity->principal(), 'fail closed: no principal, never a guessed one');
+        $identity->setResolver(static fn (): ?Principal => throw $error, 'vendor/auth');
+        $log = \tempnam(\sys_get_temp_dir(), 'razy_authz_log');
+        $this->assertNotFalse($log);
+        $previous = \ini_set('error_log', $log);
+
+        try {
+            $module = $this->createMock(\Razy\Module::class);
+            $module->method('getAuthzIdentity')->willReturn($identity);
+            $controller = new class($module) extends \Razy\Controller {};
+
+            $this->assertFalse($identity->isUnavailable());
+            $this->assertNull($controller->principal());
+            $this->assertTrue($identity->isUnavailable());
+            $this->assertNull($identity->principal());
+            $this->assertTrue($identity->isUnavailable());
+            $identity->reset();
+            $this->assertFalse($identity->isUnavailable());
+
+            $logged = (string) \file_get_contents($log);
+            $diagnostic = '[Razy] identity resolver failed (vendor/auth): ' . $exceptionClass
+                . ' at ' . \basename($error->getFile()) . ':' . $error->getLine();
+            $this->assertMatchesRegularExpression('/^\[[^\r\n]+\] ' . \preg_quote($diagnostic, '/') . '\R$/D', $logged);
+            foreach (['super-secret-pass', 'secret-user', '10.0.0.1'] as $secret) {
+                $this->assertStringNotContainsString($secret, $logged);
+            }
+        } finally {
+            \ini_set('error_log', (string) $previous);
+            \unlink($log);
+        }
+    }
+
+    public function testWorkerRequestClearsOutageWithoutCallingResolver(): void
+    {
+        $calls = 0;
+        $identity = new Identity();
+        $identity->setResolver(static function () use (&$calls): ?Principal {
+            if (++$calls === 1) {
+                throw new RuntimeException('resolver unavailable');
+            }
+
+            return null;
+        }, 'vendor/auth');
+        $server = $_SERVER;
+
+        try {
+            $_SERVER['REQUEST_TIME_FLOAT'] = 1000.0;
+            $this->assertNull($identity->principal());
+            $this->assertTrue($identity->isUnavailable());
+
+            $_SERVER['REQUEST_TIME_FLOAT'] = 1001.0;
+            $this->assertFalse($identity->isUnavailable());
+            $this->assertSame(1, $calls);
+            $this->assertNull($identity->principal());
+            $this->assertFalse($identity->isUnavailable());
+            $this->assertSame(2, $calls);
+        } finally {
+            $_SERVER = $server;
+        }
     }
 
     public function testOnlyOneModuleOwnsTheResolver(): void
@@ -127,7 +189,7 @@ class AuthzIdentityTest extends TestCase
         $this->assertNull($identity->principal());
     }
 
-    // ── Middleware: 401 vs 403 ────────────────────────────────
+    // ── Middleware ────────────────────────────────────────────
 
     public function testSignedOutOnAnAbilityRouteIs401NotTheAbility(): void
     {
@@ -155,6 +217,39 @@ class AuthzIdentityTest extends TestCase
         $mw->handle(['authz' => 'admin.panel'], fn () => 'ran');
         $this->assertFalse($seen['unauthenticated']);
         $this->assertFalse($seen['undefined']);
+    }
+
+    public function testMiddlewareRefusesOutageAndRecoversOnTheNextRequest(): void
+    {
+        $available = false;
+        $asked = false;
+        $identity = new Identity();
+        $identity->setResolver(static function () use (&$available): Principal {
+            if (!$available) {
+                throw new RuntimeException('resolver unavailable');
+            }
+
+            return new Principal('u1');
+        }, 'vendor/auth');
+        $gate = new Gate();
+        $gate->define('chat.use', static function (array $context) use (&$asked): bool {
+            $asked = true;
+
+            return $context['principal']->id === 'u1';
+        });
+        $middleware = new Middleware($gate, $this->recording($seen), $identity);
+        $context = ['authz' => 'chat.use'];
+
+        $this->assertNull($middleware->handle($context, fn () => 'ran'));
+        $this->assertSame(['ability' => 'chat.use', 'undefined' => false, 'unauthenticated' => false, 'unavailable' => true], $seen);
+        $this->assertFalse($asked);
+
+        $available = true;
+        $seen = null;
+        $this->assertSame('ran', $middleware->handle($context, fn () => 'ran'));
+        $this->assertTrue($asked);
+        $this->assertFalse($identity->isUnavailable());
+        $this->assertNull($seen);
     }
 
     public function testAbilityPredicatesReceiveThePrincipal(): void
@@ -277,6 +372,7 @@ class AuthzIdentityTest extends TestCase
         $this->assertInstanceOf(Refusal::class, $got);
         $this->assertSame(401, $got->status);
         $this->assertTrue($got->unauthenticated);
+        $this->assertFalse($got->unavailable);
         $this->assertSame('chat.use', $got->ability);
         $this->assertSame('vendor/chat', $got->context['module']);
     }
@@ -370,7 +466,12 @@ class AuthzIdentityTest extends TestCase
         $seen = null;
 
         return static function (array $context, string $ability, bool $undefined = false) use (&$seen): null {
-            $seen = ['ability' => $ability, 'undefined' => $undefined, 'unauthenticated' => ($context['unauthenticated'] ?? false) === true];
+            $seen = [
+                'ability' => $ability,
+                'undefined' => $undefined,
+                'unauthenticated' => ($context['unauthenticated'] ?? false) === true,
+                'unavailable' => ($context['unavailable'] ?? false) === true,
+            ];
 
             return null;
         };

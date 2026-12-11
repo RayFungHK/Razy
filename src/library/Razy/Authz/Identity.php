@@ -24,7 +24,7 @@ use Throwable;
  * One module registers the resolver (`$agent->identity(fn (array $context): ?Principal => …)`);
  * it runs at most once per request, and the Authz middleware calls reset() at
  * the start of every request (worker mode keeps this object alive). A throwing
- * resolver means "signed out", never a guessed principal.
+ * resolver marks identity as unavailable and yields no principal.
  */
 final class Identity
 {
@@ -33,6 +33,8 @@ final class Identity
     private ?string $owner = null;
 
     private bool $resolved = false;
+
+    private bool $unavailable = false;
 
     /** Request marker the cached principal belongs to. */
     private ?string $resolvedIn = null;
@@ -66,17 +68,13 @@ final class Identity
 
     /**
      * The principal for this request (resolved on first call, then cached).
+     * Returns null if the resolver throws or finds no principal.
      *
      * @param array<string, mixed> $context routed context, when available
      */
     public function principal(array $context = []): ?Principal
     {
-        // Worker mode keeps this object: code that runs before (or without)
-        // the middleware's reset() must still never see the last request's
-        // principal. FrankenPHP refreshes $_SERVER per request.
-        if ($this->resolved && $this->resolvedIn !== self::requestMarker()) {
-            $this->reset();
-        }
+        $this->resetIfRequestChanged();
         if ($this->resolved || $this->resolver === null) {
             return $this->principal;
         }
@@ -86,21 +84,45 @@ final class Identity
         try {
             $principal = ($this->resolver)($context);
             $this->principal = $principal instanceof Principal ? $principal : null;
+            $this->unavailable = false;
         } catch (Throwable $e) {
-            \error_log('[Razy] identity resolver failed (' . $this->owner . '): ' . $e->getMessage());
             $this->principal = null;
+            $this->unavailable = true;
+            // PHP appends the source path of anonymous classes after a NUL byte.
+            $exceptionClass = \explode("\0", $e::class, 2)[0];
+            \error_log('[Razy] identity resolver failed (' . $this->owner . '): ' . $exceptionClass . ' at ' . \basename($e->getFile()) . ':' . $e->getLine());
         }
 
         return $this->principal;
     }
 
     /**
-     * Forget the cached principal (start of a request; after sign-in/out).
+     * Whether the resolver failed during this request. Does not run the resolver.
+     */
+    public function isUnavailable(): bool
+    {
+        $this->resetIfRequestChanged();
+
+        return $this->unavailable;
+    }
+
+    /**
+     * Forget the cached resolution (start of a request; after sign-in/out).
      */
     public function reset(): void
     {
         $this->resolved = false;
+        $this->unavailable = false;
         $this->resolvedIn = null;
         $this->principal = null;
+    }
+
+    private function resetIfRequestChanged(): void
+    {
+        // FrankenPHP refreshes $_SERVER per request. Callers before or outside
+        // the middleware also need a fresh resolution in worker mode.
+        if ($this->resolved && $this->resolvedIn !== self::requestMarker()) {
+            $this->reset();
+        }
     }
 }

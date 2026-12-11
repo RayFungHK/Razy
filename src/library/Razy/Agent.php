@@ -185,8 +185,8 @@ class Agent
      * resets it at the start of every request) and returns a Principal or null
      * for signed out. With a resolver registered, a signed-out request on a
      * `Route::can()` route is refused 401 (an HTML GET redirects to dist.php
-     * `'authz' => ['login_url' => '/login']`), and ability predicates receive
-     * `$context['principal']`. One module per dist owns the resolver (in __onLoad when the dist uses compiled_boot).
+     * `'authz' => ['login_url' => '/login']`). A throwing resolver yields 503. Ability
+     * predicates receive `$context['principal']`. One module per dist owns the resolver (in __onLoad under compiled_boot).
      *
      * @param callable $resolver fn(array $context): ?\Razy\Authz\Principal
      */
@@ -241,7 +241,7 @@ class Agent
     }
 
     /**
-     * RZ-06: replace how this dist answers authz refusals (401 and 403).
+     * RZ-06: replace how this dist answers authz refusals (401, 403 and 503).
      * The renderer receives a Refusal and writes the response itself (register in __onLoad under compiled_boot).
      *
      * @param callable $renderer fn(\Razy\Authz\Refusal $refusal): void

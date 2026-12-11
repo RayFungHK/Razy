@@ -34,14 +34,14 @@ use Razy\Contract\MiddlewareInterface;
  * request past a guard that was never installed).
  *
  * RZ-06: with an identity resolver registered, a signed-out request on an
- * ability route is refused as 401 before any ability runs, and ability
- * predicates receive `$context['principal']`.
+ * ability route is refused as 401 and a resolver failure as 503 before any
+ * ability runs. Ability predicates receive `$context['principal']`.
  */
 class Middleware implements MiddlewareInterface
 {
     /**
      * @param Closure $denial fn(array $context, string $ability, bool $undefined): mixed;
-     *                        a signed-out refusal has `$context['unauthenticated'] = true` (RZ-06)
+     *                        `$context['unauthenticated']` marks sign-out and `$context['unavailable']` marks a resolver failure
      * @param Identity|null $identity RZ-06: the dist's request-scoped principal (null = none)
      */
     public function __construct(
@@ -67,6 +67,9 @@ class Middleware implements MiddlewareInterface
 
         if ($this->identity?->hasResolver()) {
             $principal = $this->identity->principal($context);
+            if ($this->identity->isUnavailable()) {
+                return ($this->denial)(['unavailable' => true] + $context, $ability, false);
+            }
             if ($principal === null) {
                 // Signed out: 401 (sign in), not 403. The ability is never asked.
                 return ($this->denial)(['unauthenticated' => true] + $context, $ability, false);

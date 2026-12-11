@@ -7,15 +7,18 @@ namespace Razy\Tests;
 use Closure;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Razy\Authz\Denial;
 use Razy\Authz\Gate;
 use Razy\Authz\Middleware;
+use Razy\Authz\Refusal;
 use Razy\Compiler\BootCompiler;
 use Razy\Distributor;
 use Razy\Distributor\ModuleRegistry;
 use Razy\Distributor\PrerequisiteResolver;
 use Razy\Distributor\RouteDispatcher;
+use Razy\Http\Headers;
 use Razy\Route;
 use ReflectionMethod;
 use RuntimeException;
@@ -169,7 +172,7 @@ class AuthzRailTest extends TestCase
         self::assertTrue($seen2['undefined'], 'an undefined ability must fail CLOSED and say so honestly');
     }
 
-    // ── Denial (403 shapes) ────────────────────────────────────────────────
+    // ── Denial ─────────────────────────────────────────────────────────────
 
     public function testDenialAnswersXhrWithJsonEnvelope(): void
     {
@@ -215,6 +218,54 @@ class AuthzRailTest extends TestCase
         self::assertStringContainsString('fail-closed', $logged, 'the log says the guard is missing, not that the user is wrong');
     }
 
+    #[TestWith(['application/json'])]
+    #[TestWith(['text/html'])]
+    public function testDenialRendersARedacted503WithLoginConfigured(string $accept): void
+    {
+        $server = $_SERVER;
+        $_SERVER['HTTP_ACCEPT'] = $accept;
+        $_SERVER['REQUEST_METHOD'] = 'GET';
+        $_SERVER['REQUEST_URI'] = '/internal/admin';
+        unset($_SERVER['HTTP_X_REQUESTED_WITH']);
+        $denial = new Denial(loginUrl: '/login');
+
+        Headers::startCapture();
+        \ob_start();
+        try {
+            $denial([
+                'module' => 'private/module',
+                'route' => '/internal/admin',
+                'message' => 'private database diagnostics',
+                'unavailable' => true,
+                'unauthenticated' => true,
+            ], 'internal.manage');
+        } finally {
+            $body = (string) \ob_get_clean();
+            $response = Headers::stopCapture();
+            $_SERVER = $server;
+        }
+
+        self::assertSame(503, $response['status']);
+        self::assertSame([
+            ['Cache-Control', 'no-store'],
+            ['Retry-After', '5'],
+            ['Content-Type', $accept . '; charset=utf-8'],
+        ], $response['headers']);
+
+        if ($accept === 'application/json') {
+            self::assertSame([
+                'error' => 'service-unavailable',
+                'message' => 'Authentication service is temporarily unavailable.',
+            ], \json_decode($body, true, flags: JSON_THROW_ON_ERROR));
+        } else {
+            self::assertStringContainsString('<h1>503 — service unavailable</h1>', $body);
+            self::assertStringContainsString('The authentication service is temporarily unavailable. Please try again shortly.', $body);
+        }
+        foreach (['/login', 'private/module', '/internal/admin', 'internal.manage', 'private database diagnostics'] as $detail) {
+            self::assertStringNotContainsString($detail, $body);
+        }
+    }
+
     public function testDenialAnnouncesAuthzFailedThroughTheModuleEmitter(): void
     {
         $announced = null;
@@ -250,15 +301,29 @@ class AuthzRailTest extends TestCase
             }
         };
 
-        $deny = new Denial(fn (string $code) => $code === 'test/mod' ? $fakeModule : null);
-
-        \ob_start();
+        $refusal = null;
+        $deny = new Denial(
+            fn (string $code) => $code === 'test/mod' ? $fakeModule : null,
+            renderer: static function (Refusal $rendered) use (&$refusal): void {
+                $refusal = $rendered;
+            },
+        );
         $deny(['module' => 'test/mod', 'route' => '/admin'], 'user.manage', false);
-        \ob_end_clean();
 
         self::assertNotNull($announced, 'refusals must be auditable via event without anyone subscribing to output');
         self::assertSame('authz.failed', $announced[0]);
         self::assertSame('user.manage', $announced[1]['ability']);
+        self::assertFalse($announced[1]['unavailable']);
+        self::assertSame(403, $refusal->status);
+
+        $deny(['module' => 'test/mod', 'route' => '/admin', 'unavailable' => true, 'unauthenticated' => true], 'user.manage');
+
+        self::assertSame('authz.failed', $announced[0]);
+        self::assertTrue($announced[1]['unavailable']);
+        self::assertFalse($announced[1]['unauthenticated']);
+        self::assertSame(503, $refusal->status);
+        self::assertTrue($refusal->unavailable);
+        self::assertFalse($refusal->unauthenticated);
     }
 
     // ── Compiler round-trip ────────────────────────────────────────────────
