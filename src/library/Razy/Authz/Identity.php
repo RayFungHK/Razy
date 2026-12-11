@@ -41,6 +41,9 @@ final class Identity
 
     private ?Principal $principal = null;
 
+    /** Active request/middleware scope depth; reset-on-exit fires only at depth 0. */
+    private int $scopeDepth = 0;
+
     private static function requestMarker(): mixed
     {
         return $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
@@ -115,6 +118,28 @@ final class Identity
         $this->unavailable = false;
         $this->resolvedIn = null;
         $this->principal = null;
+    }
+
+    /**
+     * @internal Enter a request or middleware scope.
+     */
+    public function enterScope(): void
+    {
+        ++$this->scopeDepth;
+    }
+
+    /**
+     * @internal Leave a request or middleware scope, resetting when the outermost
+     *           scope exits and requests cleanup.
+     */
+    public function leaveScope(bool $reset = true): void
+    {
+        if ($this->scopeDepth > 0) {
+            --$this->scopeDepth;
+        }
+        if ($reset && $this->scopeDepth === 0) {
+            $this->reset();
+        }
     }
 
     private function resetIfRequestChanged(): void

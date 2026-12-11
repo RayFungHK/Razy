@@ -19,6 +19,7 @@ use LogicException;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use Razy\Application;
 use Razy\Authz\Denial;
 use Razy\Authz\Gate;
 use Razy\Authz\Identity;
@@ -26,11 +27,13 @@ use Razy\Authz\Middleware;
 use Razy\Authz\Principal;
 use Razy\Authz\Refusal;
 use Razy\Distributor;
+use Razy\Distributor\RouteDispatcher;
 use Razy\Domain;
 use Razy\Exception\ConfigurationException;
 use Razy\Http\Headers;
 use Razy\RuntimeMode;
 use Razy\Util\PathUtil;
+use ReflectionClass;
 use ReflectionProperty;
 use RuntimeException;
 
@@ -708,6 +711,198 @@ class AuthzIdentityTest extends TestCase
             @\unlink($log);
             $_SERVER = $server;
             unset($GLOBALS['rz_authz_503_probe']);
+            $this->removeDir($distPath);
+        }
+    }
+
+    public function testNestedStandaloneMiddlewareCallsShareOneLookupAndResetAfterOutermost(): void
+    {
+        $calls = 0;
+        $who = 'alice';
+        $identity = new Identity();
+        $identity->setResolver(static function () use (&$calls, &$who): Principal {
+            ++$calls;
+
+            return new Principal($who);
+        }, 'vendor/auth');
+
+        $outerMw = new Middleware(new Gate(), $this->recording($seen1), $identity);
+        $innerMw = new Middleware(new Gate(), $this->recording($seen2), $identity);
+
+        $observed = $outerMw->handle([], static function (array $ctx) use ($innerMw, $identity): array {
+            $before = $identity->principal()?->id;
+            $inside = $innerMw->handle($ctx, static fn (): ?string => $identity->principal()?->id);
+            $after = $identity->principal()?->id;
+
+            return [$before, $inside, $after];
+        });
+
+        $this->assertSame(['alice', 'alice', 'alice'], $observed);
+        $this->assertSame(1, $calls, 'nested middleware calls sharing one Identity resolve once');
+
+        // Next independent top-level call starts fresh after outermost exit.
+        $who = 'bob';
+        $this->assertSame('bob', $outerMw->handle([], static fn (): ?string => $identity->principal()?->id));
+        $this->assertSame(2, $calls);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testColdBootOnLoadOuterMiddlewareAndOnDisposeResolveIdentityOnce(bool $outage): void
+    {
+        $distCode = 'rz_authz_cold_' . \bin2hex(\random_bytes(4));
+        $distPath = PathUtil::append(SITES_FOLDER, $distCode);
+        $controller = PathUtil::append($distPath, 'acme', 'coldprobe', 'default', 'controller');
+        \mkdir($controller, 0o777, true);
+        \file_put_contents($distPath . '/dist.php', "<?php\nreturn ['dist' => '{$distCode}'];\n");
+        \file_put_contents($distPath . '/acme/coldprobe/module.php', "<?php\nreturn ['module_code' => 'acme/coldprobe', 'author' => 't', 'description' => 't'];\n");
+        \file_put_contents($distPath . '/acme/coldprobe/default/package.php', "<?php\nreturn ['alias' => 'coldprobe'];\n");
+        \file_put_contents($controller . '/coldprobe.php', <<<'PHP'
+            <?php
+            use Razy\Authz\Principal;
+            use Razy\Controller;
+            use Razy\Http\RequestContext;
+            use Razy\Http\Response;
+            use Razy\Route;
+            return new class(null) extends Controller {
+                public function __onInit($agent): bool
+                {
+                    $agent->addRoute('/open', 'open');
+                    $agent->addRoute('/guarded', (new Route('open'))->can('item.view'));
+                    return true;
+                }
+                public function __onLoad($agent): bool
+                {
+                    $agent->identity(function (): ?Principal {
+                        $state = &$GLOBALS['rz_authz_cold_probe'];
+                        $state['resolver_calls']++;
+                        if ($state['outage']) {
+                            throw new RuntimeException('cold-boot-db-down');
+                        }
+                        return new Principal('cold-user');
+                    });
+                    $agent->addAuthzAbility('item.view', static fn (array $ctx): bool => ($ctx['principal'] ?? null) instanceof Principal);
+                    $agent->resolveRequest(function (RequestContext $request): ?Response {
+                        $GLOBALS['rz_authz_cold_probe']['phases']['resolver'] = $this->principal()?->id;
+                        return null;
+                    });
+                    $GLOBALS['rz_authz_cold_probe']['phases']['on_load'] = $this->principal()?->id;
+                    return true;
+                }
+                public function __onEntry(array $routedInfo): void
+                {
+                    $GLOBALS['rz_authz_cold_probe']['phases']['on_entry'] = $this->principal()?->id;
+                }
+                public function __onDispose(): void
+                {
+                    $state = &$GLOBALS['rz_authz_cold_probe'];
+                    $state['phases']['on_dispose'] = $this->principal()?->id;
+                    $state['phases']['on_dispose_unavailable'] = $state['identity']->isUnavailable();
+                }
+            };
+            PHP);
+        \file_put_contents($controller . '/coldprobe.open.php', <<<'PHP'
+            <?php
+            return function (): void {
+                $GLOBALS['rz_authz_cold_probe']['phases']['route'] = $this->principal()?->id;
+                echo 'ok:' . ($this->principal()?->id ?? 'none');
+            };
+            PHP);
+
+        $GLOBALS['rz_authz_cold_probe'] = [
+            'outage' => $outage,
+            'resolver_calls' => 0,
+            'phases' => [],
+        ];
+
+        $server = $_SERVER;
+        $log = \tempnam(\sys_get_temp_dir(), 'razy_authz_cold_log');
+        $this->assertNotFalse($log);
+        $previousLog = \ini_set('error_log', $log);
+
+        try {
+            RuntimeMode::simulateWeb(true);
+            $_SERVER['HTTP_HOST'] = 'example.test';
+            $_SERVER['SERVER_NAME'] = 'example.test';
+            $_SERVER['REQUEST_METHOD'] = 'GET';
+            $_SERVER['HTTP_ACCEPT'] = 'application/json';
+            unset($_SERVER['HTTP_X_REQUESTED_WITH']);
+
+            $path = $outage ? '/guarded/' : '/open/';
+            $_SERVER['REQUEST_URI'] = $path;
+
+            $domain = (new ReflectionClass(Domain::class))->newInstanceWithoutConstructor();
+            (new ReflectionProperty(Domain::class, 'app'))->setValue($domain, new Application());
+            (new ReflectionProperty(Domain::class, 'domain'))->setValue($domain, 'example.test');
+            $dist = new Distributor($distCode, '*', $domain, '/', $path);
+            (new ReflectionProperty(Domain::class, 'distributor'))->setValue($domain, $dist);
+            $identity = $dist->getAuthzIdentity();
+            $GLOBALS['rz_authz_cold_probe']['identity'] = $identity;
+
+            // Prepend an outer global middleware ahead of AuthzMiddleware to verify
+            // both before-$next and after-$next reads share the single request lookup.
+            $router = $dist->getRouter();
+            $globalMwProp = new ReflectionProperty(RouteDispatcher::class, 'globalMiddleware');
+            /** @var list<mixed> $existingMw */
+            $existingMw = $globalMwProp->getValue($router);
+            \array_unshift($existingMw, static function (array $ctx, Closure $next) use ($identity): mixed {
+                $GLOBALS['rz_authz_cold_probe']['phases']['outer_before'] = $identity->principal()?->id;
+                $result = $next($ctx);
+                $GLOBALS['rz_authz_cold_probe']['phases']['outer_after'] = $identity->principal()?->id;
+
+                return $result;
+            });
+            $globalMwProp->setValue($router, $existingMw);
+
+            $dist->initialize();
+
+            Headers::startCapture();
+            \ob_start();
+            try {
+                $dist->matchRoute();
+            } finally {
+                $body = (string) \ob_get_clean();
+                $captured = Headers::stopCapture();
+            }
+
+            $domain->dispose();
+
+            $this->assertSame(1, $GLOBALS['rz_authz_cold_probe']['resolver_calls'], 'cold boot through __onDispose resolves identity once');
+            $this->assertFalse($identity->isUnavailable(), 'Domain::dispose() resets cached identity after __onDispose()');
+
+            if ($outage) {
+                $this->assertSame(503, $captured['status']);
+                $this->assertSame([
+                    'on_load' => null,
+                    'resolver' => null,
+                    'on_entry' => null,
+                    'outer_before' => null,
+                    'outer_after' => null,
+                    'on_dispose' => null,
+                    'on_dispose_unavailable' => true,
+                ], $GLOBALS['rz_authz_cold_probe']['phases']);
+                $lines = \array_values(\array_filter(\preg_split('/\R/', (string) \file_get_contents($log)) ?: []));
+                $this->assertCount(1, $lines);
+                $this->assertStringNotContainsString('cold-boot-db-down', $lines[0]);
+            } else {
+                $this->assertSame('ok:cold-user', $body);
+                $this->assertSame([
+                    'on_load' => 'cold-user',
+                    'resolver' => 'cold-user',
+                    'on_entry' => 'cold-user',
+                    'outer_before' => 'cold-user',
+                    'route' => 'cold-user',
+                    'outer_after' => 'cold-user',
+                    'on_dispose' => 'cold-user',
+                    'on_dispose_unavailable' => false,
+                ], $GLOBALS['rz_authz_cold_probe']['phases']);
+            }
+        } finally {
+            RuntimeMode::simulateWeb(false);
+            \ini_set('error_log', (string) $previousLog);
+            @\unlink($log);
+            $_SERVER = $server;
+            unset($GLOBALS['rz_authz_cold_probe']);
             $this->removeDir($distPath);
         }
     }

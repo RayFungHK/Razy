@@ -56,6 +56,8 @@ class Middleware implements MiddlewareInterface
      */
     public function handle(array $context, Closure $next): mixed
     {
+        $this->identity?->enterScope();
+
         try {
             $ability = $context['authz'] ?? null;
 
@@ -83,9 +85,9 @@ class Middleware implements MiddlewareInterface
 
             return ($this->denial)(['unavailable' => false, 'unauthenticated' => false] + $context, $ability, $verdict === null);
         } finally {
-            // RZ-06: clear request-scoped identity when this dispatch ends so a
-            // subsequent standalone or worker request never inherits it.
-            $this->identity?->reset();
+            // RZ-06: clear request-scoped identity only when leaving the outermost
+            // standalone invocation; an enclosing Distributor/middleware owns cleanup.
+            $this->identity?->leaveScope();
         }
     }
 }

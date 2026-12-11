@@ -275,7 +275,11 @@ class Domain
     public function dispose(): static
     {
         if ($this->distributor) {
-            $this->distributor->getRegistry()->dispose();
+            try {
+                $this->distributor->getRegistry()->dispose();
+            } finally {
+                $this->distributor->getAuthzIdentity()->reset();
+            }
         }
         return $this;
     }

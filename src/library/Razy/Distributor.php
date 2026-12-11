@@ -170,6 +170,9 @@ class Distributor implements DistributorInterface
     /** @var AuthzIdentity RZ-06: request-scoped principal (inert until a module registers a resolver) */
     private AuthzIdentity $authzIdentity;
 
+    /** RZ-06: false until the first request begins on this distributor so cold-boot hooks keep their lookup. */
+    private bool $hasDispatched = false;
+
     /** @var AuthzDenial RZ-06: the dist's refusal answer (dist.php 'authz', pluggable renderer) */
     private AuthzDenial $authzDenial;
 
@@ -554,6 +557,7 @@ class Distributor implements DistributorInterface
         }
 
         $this->beginResponse();
+        $this->authzIdentity->enterScope();
 
         try {
             // Framework-owned setup door (MODULE-LIFECYCLE.md L4): answered
@@ -575,7 +579,9 @@ class Distributor implements DistributorInterface
             return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
                 || $this->getNotFoundHandler()->respond($this->getRequestContext());
         } finally {
-            $this->authzIdentity->reset();
+            // Keep the cached identity alive through classic __onDispose(); Domain::dispose()
+            // resets it after disposal, and beginResponse() resets it on any later request.
+            $this->authzIdentity->leaveScope(false);
         }
     }
 
@@ -607,6 +613,7 @@ class Distributor implements DistributorInterface
         }
 
         $this->beginResponse();
+        $this->authzIdentity->enterScope();
 
         try {
             // Worker-mode requests reach the setup door through this fast path
@@ -629,7 +636,7 @@ class Distributor implements DistributorInterface
             return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
                 || $this->getNotFoundHandler()->respond($this->getRequestContext());
         } finally {
-            $this->authzIdentity->reset();
+            $this->authzIdentity->leaveScope(true);
         }
     }
 
@@ -1157,9 +1164,13 @@ class Distributor implements DistributorInterface
      */
     private function beginResponse(): void
     {
-        // RZ-06: start every request with a fresh identity before lifecycle hooks,
-        // request resolvers, or route handlers can read it (worker mode).
-        $this->authzIdentity->reset();
+        // RZ-06: reset cached identity on every subsequent request before lifecycle
+        // hooks, request resolvers, or route handlers run; on a fresh distributor
+        // keep any lookup made during cold-boot __onLoad/__onRequire for this request.
+        if ($this->hasDispatched) {
+            $this->authzIdentity->reset();
+        }
+        $this->hasDispatched = true;
         $nonce = $this->securityHeaders->rotateNonce();
         $this->requestContext = RequestContext::fromGlobals($this->urlQuery);
         SecurityHeaders::setCurrent($this->securityHeaders);
