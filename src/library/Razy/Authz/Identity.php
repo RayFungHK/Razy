@@ -22,9 +22,9 @@ use Throwable;
  * RZ-06: the request-scoped principal of one dist.
  *
  * One module registers the resolver (`$agent->identity(fn (array $context): ?Principal => …)`);
- * it runs at most once per request, and the Authz middleware calls reset() at
- * the start of every request (worker mode keeps this object alive). A throwing
- * resolver marks identity as unavailable and yields no principal.
+ * it runs at most once per request, and Distributor::beginResponse() calls
+ * reset() at the start of every request (worker mode keeps this object alive).
+ * A throwing resolver marks identity as unavailable and yields no principal.
  */
 final class Identity
 {
@@ -37,13 +37,13 @@ final class Identity
     private bool $unavailable = false;
 
     /** Request marker the cached principal belongs to. */
-    private ?string $resolvedIn = null;
+    private mixed $resolvedIn = null;
 
     private ?Principal $principal = null;
 
-    private static function requestMarker(): string
+    private static function requestMarker(): mixed
     {
-        return (string) ($_SERVER['REQUEST_TIME_FLOAT'] ?? '');
+        return $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
     }
 
     /**
@@ -120,7 +120,8 @@ final class Identity
     private function resetIfRequestChanged(): void
     {
         // FrankenPHP refreshes $_SERVER per request. Callers before or outside
-        // the middleware also need a fresh resolution in worker mode.
+        // Distributor::beginResponse() also need a fresh resolution when the
+        // request timestamp changes (compared without string truncation).
         if ($this->resolved && $this->resolvedIn !== self::requestMarker()) {
             $this->reset();
         }

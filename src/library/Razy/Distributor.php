@@ -555,24 +555,28 @@ class Distributor implements DistributorInterface
 
         $this->beginResponse();
 
-        // Framework-owned setup door (MODULE-LIFECYCLE.md L4): answered
-        // before session, lifecycle, or route table — the wizard is not a
-        // module and pre-dates module readiness by definition.
-        if ($this->handleWizardRequest($this->urlQuery)) {
-            return true;
-        }
+        try {
+            // Framework-owned setup door (MODULE-LIFECYCLE.md L4): answered
+            // before session, lifecycle, or route table — the wizard is not a
+            // module and pre-dates module readiness by definition.
+            if ($this->handleWizardRequest($this->urlQuery)) {
+                return true;
+            }
 
-        if ($this->answeredAroundLifecycle()) {
-            return true;
-        }
+            if ($this->answeredAroundLifecycle()) {
+                return true;
+            }
 
-        // RZ-12: the resolver stage may answer (404, redirect) before any route runs.
-        if ($this->answeredByResolvers()) {
-            return true;
-        }
+            // RZ-12: the resolver stage may answer (404, redirect) before any route runs.
+            if ($this->answeredByResolvers()) {
+                return true;
+            }
 
-        return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
-            || $this->getNotFoundHandler()->respond($this->getRequestContext());
+            return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
+                || $this->getNotFoundHandler()->respond($this->getRequestContext());
+        } finally {
+            $this->authzIdentity->reset();
+        }
     }
 
     /**
@@ -604,25 +608,29 @@ class Distributor implements DistributorInterface
 
         $this->beginResponse();
 
-        // Worker-mode requests reach the setup door through this fast path
-        // too — one door per channel, same runner, same rails.
-        if ($this->handleWizardRequest($this->urlQuery)) {
-            return true;
+        try {
+            // Worker-mode requests reach the setup door through this fast path
+            // too — one door per channel, same runner, same rails.
+            if ($this->handleWizardRequest($this->urlQuery)) {
+                return true;
+            }
+
+            if ($this->assets->serve($this->urlQuery) || $this->answeredReadiness()) {
+                return true;
+            }
+
+            // Reset stale route metadata from previous request
+            $this->router->resetRoutedInfo();
+
+            if ($this->answeredByResolvers()) {
+                return true;
+            }
+
+            return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
+                || $this->getNotFoundHandler()->respond($this->getRequestContext());
+        } finally {
+            $this->authzIdentity->reset();
         }
-
-        if ($this->assets->serve($this->urlQuery) || $this->answeredReadiness()) {
-            return true;
-        }
-
-        // Reset stale route metadata from previous request
-        $this->router->resetRoutedInfo();
-
-        if ($this->answeredByResolvers()) {
-            return true;
-        }
-
-        return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
-            || $this->getNotFoundHandler()->respond($this->getRequestContext());
     }
 
     /**
@@ -1149,6 +1157,9 @@ class Distributor implements DistributorInterface
      */
     private function beginResponse(): void
     {
+        // RZ-06: start every request with a fresh identity before lifecycle hooks,
+        // request resolvers, or route handlers can read it (worker mode).
+        $this->authzIdentity->reset();
         $nonce = $this->securityHeaders->rotateNonce();
         $this->requestContext = RequestContext::fromGlobals($this->urlQuery);
         SecurityHeaders::setCurrent($this->securityHeaders);

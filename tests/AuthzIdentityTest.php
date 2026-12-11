@@ -25,7 +25,13 @@ use Razy\Authz\Identity;
 use Razy\Authz\Middleware;
 use Razy\Authz\Principal;
 use Razy\Authz\Refusal;
+use Razy\Distributor;
+use Razy\Domain;
 use Razy\Exception\ConfigurationException;
+use Razy\Http\Headers;
+use Razy\RuntimeMode;
+use Razy\Util\PathUtil;
+use ReflectionProperty;
 use RuntimeException;
 
 #[CoversClass(Identity::class)]
@@ -173,6 +179,39 @@ class AuthzIdentityTest extends TestCase
         }
     }
 
+    public function testSubMicrosecondFloatMarkersClearPrincipalAndOutageWithoutTruncation(): void
+    {
+        $calls = 0;
+        $identity = new Identity();
+        $identity->setResolver(static function () use (&$calls): ?Principal {
+            return match (++$calls) {
+                1 => new Principal('alice'),
+                2 => throw new RuntimeException('resolver unavailable'),
+                default => new Principal('bob'),
+            };
+        }, 'vendor/auth');
+        $server = $_SERVER;
+
+        try {
+            // Both floats stringify to "1796990000" at PHP's default precision=14.
+            $_SERVER['REQUEST_TIME_FLOAT'] = 1796990000.000001;
+            $this->assertSame('alice', $identity->principal()?->id);
+
+            $_SERVER['REQUEST_TIME_FLOAT'] = 1796990000.000002;
+            $this->assertNull($identity->principal());
+            $this->assertTrue($identity->isUnavailable());
+
+            $_SERVER['REQUEST_TIME_FLOAT'] = 1796990000.000003;
+            $this->assertFalse($identity->isUnavailable());
+            $this->assertSame(2, $calls);
+            $this->assertSame('bob', $identity->principal()?->id);
+            $this->assertFalse($identity->isUnavailable());
+            $this->assertSame(3, $calls);
+        } finally {
+            $_SERVER = $server;
+        }
+    }
+
     public function testOnlyOneModuleOwnsTheResolver(): void
     {
         $identity = new Identity();
@@ -284,6 +323,393 @@ class AuthzIdentityTest extends TestCase
         $mw->handle([], fn () => $identity->principal());
         $who = 'bob';
         $this->assertSame('bob', $mw->handle([], fn () => $identity->principal()?->id), 'worker mode: request 2 never sees request 1');
+    }
+
+    public function testMiddlewareRefusalPathsOverwritePrepopulatedDenialFlagsAndKeepOtherContext(): void
+    {
+        $gate = new Gate();
+        $gate->define('admin.panel', static fn (): bool => false);
+        $captured = null;
+        $capture = static function (array $context, string $ability, bool $undefined = false) use (&$captured): null {
+            $captured = [
+                'ability' => $ability,
+                'undefined' => $undefined,
+                'unauthenticated' => $context['unauthenticated'] ?? null,
+                'unavailable' => $context['unavailable'] ?? null,
+                'custom' => $context['custom'] ?? null,
+            ];
+
+            return null;
+        };
+
+        // 1. Outage overwrites incoming unavailable=false and unauthenticated=true.
+        $outageIdentity = new Identity();
+        $outageIdentity->setResolver(static fn (): ?Principal => throw new RuntimeException('db down'), 'vendor/auth');
+        $outageMw = new Middleware($gate, $capture, $outageIdentity);
+        $outageMw->handle(
+            ['authz' => 'admin.panel', 'unavailable' => false, 'unauthenticated' => true, 'custom' => 'keep'],
+            static fn (): string => 'ran',
+        );
+        $this->assertSame([
+            'ability' => 'admin.panel',
+            'undefined' => false,
+            'unauthenticated' => false,
+            'unavailable' => true,
+            'custom' => 'keep',
+        ], $captured);
+
+        // 2. Signed out overwrites incoming unavailable=true.
+        $signedOutMw = new Middleware($gate, $capture, $this->identity(null));
+        $signedOutMw->handle(
+            ['authz' => 'admin.panel', 'unavailable' => true, 'unauthenticated' => false, 'custom' => 'keep'],
+            static fn (): string => 'ran',
+        );
+        $this->assertSame([
+            'ability' => 'admin.panel',
+            'undefined' => false,
+            'unauthenticated' => true,
+            'unavailable' => false,
+            'custom' => 'keep',
+        ], $captured);
+
+        // 3. Defined-but-denied ability overwrites incoming unavailable=true and unauthenticated=true.
+        $deniedMw = new Middleware($gate, $capture, $this->identity(new Principal('7')));
+        $deniedMw->handle(
+            ['authz' => 'admin.panel', 'unavailable' => true, 'unauthenticated' => true, 'custom' => 'keep'],
+            static fn (): string => 'ran',
+        );
+        $this->assertSame([
+            'ability' => 'admin.panel',
+            'undefined' => false,
+            'unauthenticated' => false,
+            'unavailable' => false,
+            'custom' => 'keep',
+        ], $captured);
+
+        // 4. Undefined ability overwrites incoming unavailable=true and unauthenticated=true.
+        $deniedMw->handle(
+            ['authz' => 'missing.ability', 'unavailable' => true, 'unauthenticated' => true, 'custom' => 'keep'],
+            static fn (): string => 'ran',
+        );
+        $this->assertSame([
+            'ability' => 'missing.ability',
+            'undefined' => true,
+            'unauthenticated' => false,
+            'unavailable' => false,
+            'custom' => 'keep',
+        ], $captured);
+    }
+
+    public function testDistributorEntryHookOutageIsPreservedAndWorkerRequestsIsolateAcrossCollidingAndAbsentMarkers(): void
+    {
+        $distCode = 'rz_authz_503_' . \bin2hex(\random_bytes(4));
+        $distPath = PathUtil::append(SITES_FOLDER, $distCode);
+        $controller = PathUtil::append($distPath, 'acme', 'authprobe', 'default', 'controller');
+        \mkdir($controller, 0o777, true);
+        \file_put_contents($distPath . '/dist.php', "<?php\nreturn ['dist' => '{$distCode}'];\n");
+        \file_put_contents($distPath . '/acme/authprobe/module.php', "<?php\nreturn ['module_code' => 'acme/authprobe', 'author' => 't', 'description' => 't'];\n");
+        \file_put_contents($distPath . '/acme/authprobe/default/package.php', "<?php\nreturn ['alias' => 'authprobe'];\n");
+        \file_put_contents($controller . '/authprobe.php', <<<'PHP'
+            <?php
+            use Razy\Authz\Principal;
+            use Razy\Controller;
+            use Razy\Http\RequestContext;
+            use Razy\Http\Response;
+            use Razy\Route;
+            return new class(null) extends Controller {
+                public function __onInit($agent): bool
+                {
+                    $agent->addRoute('/secret', (new Route('secret'))->can('secret.view'));
+                    return true;
+                }
+                public function __onLoad($agent): bool
+                {
+                    $agent->identity(function (): ?Principal {
+                        $state = &$GLOBALS['rz_authz_503_probe'];
+                        $state['resolver_calls']++;
+                        $next = \array_shift($state['outcomes']);
+                        if ($next === 'throw') {
+                            throw new RuntimeException('db-dsn-secret-down');
+                        }
+                        return $next;
+                    });
+                    $agent->addAuthzAbility('secret.view', function (array $ctx): bool {
+                        $GLOBALS['rz_authz_503_probe']['ability_calls']++;
+                        return ($ctx['principal'] ?? null) instanceof Principal;
+                    });
+                    $agent->resolveRequest(function (RequestContext $request): ?Response {
+                        $state = &$GLOBALS['rz_authz_503_probe'];
+                        $state['early_unavailable'][] = $state['identity']->isUnavailable();
+                        if ($request->path === '/early-stop/') {
+                            $this->principal();
+                            return Response::notFound();
+                        }
+                        return null;
+                    });
+                    return true;
+                }
+                public function __onEntry(array $routedInfo): void
+                {
+                    $GLOBALS['rz_authz_503_probe']['entry_principals'][] = $this->principal()?->id;
+                }
+            };
+            PHP);
+        \file_put_contents($controller . '/authprobe.secret.php', <<<'PHP'
+            <?php
+            return function (): void {
+                $GLOBALS['rz_authz_503_probe']['route_calls']++;
+                echo 'ok:' . ($this->principal()?->id ?? 'none');
+            };
+            PHP);
+
+        $GLOBALS['rz_authz_503_probe'] = [
+            'resolver_calls' => 0,
+            'ability_calls' => 0,
+            'route_calls' => 0,
+            'early_unavailable' => [],
+            'entry_principals' => [],
+            'outcomes' => [
+                'throw',               // Req 1: __onEntry hits outage; middleware must NOT re-invoke resolver
+                new Principal('u1'),   // Req 2: colliding 14-digit float marker recovers cleanly
+                'throw',               // Req 3: identical float marker hits outage in __onEntry -> 503
+                new Principal('u2'),   // Req 4: absent marker recovers cleanly
+                new Principal('u3'),   // Req 5: consecutive absent marker does NOT inherit u2
+                'throw',               // Req 6: early resolver throws & stops before middleware
+                new Principal('u4'),   // Req 7: consecutive absent marker sees clean state before lookup
+            ],
+        ];
+
+        $server = $_SERVER;
+        $log = \tempnam(\sys_get_temp_dir(), 'razy_authz_dist_log');
+        $this->assertNotFalse($log);
+        $previousLog = \ini_set('error_log', $log);
+
+        try {
+            RuntimeMode::simulateWeb(true);
+            $_SERVER['HTTP_HOST'] = 'example.test';
+            $_SERVER['SERVER_NAME'] = 'example.test';
+            $_SERVER['REQUEST_METHOD'] = 'GET';
+            $_SERVER['HTTP_ACCEPT'] = 'application/json';
+            unset($_SERVER['HTTP_X_REQUESTED_WITH']);
+
+            $domain = $this->createStub(Domain::class);
+            $domain->method('getDomainName')->willReturn('example.test');
+            $dist = new Distributor($distCode, '*', $domain, '/', '/secret/');
+            $GLOBALS['rz_authz_503_probe']['identity'] = $dist->getAuthzIdentity();
+            $dist->initialize();
+
+            $urlQueryProp = new ReflectionProperty(Distributor::class, 'urlQuery');
+            $run = static function (string $path, ?float $timeFloat) use ($dist, $urlQueryProp): array {
+                if ($timeFloat === null) {
+                    unset($_SERVER['REQUEST_TIME_FLOAT']);
+                } else {
+                    $_SERVER['REQUEST_TIME_FLOAT'] = $timeFloat;
+                }
+                $_SERVER['REQUEST_URI'] = $path;
+                $urlQueryProp->setValue($dist, $path);
+                Headers::startCapture();
+                \ob_start();
+                try {
+                    $dist->matchRoute();
+                } finally {
+                    $body = (string) \ob_get_clean();
+                    $captured = Headers::stopCapture();
+                }
+
+                return ['status' => $captured['status'], 'headers' => $captured['headers'], 'body' => $body];
+            };
+
+            // Req 1: __onEntry fails; Middleware preserves outage (single resolver call, single log, 503).
+            $r1 = $run('/secret/', 1796990000.000001);
+            $this->assertSame(503, $r1['status']);
+            $this->assertSame(1, $GLOBALS['rz_authz_503_probe']['resolver_calls']);
+            $this->assertSame(0, $GLOBALS['rz_authz_503_probe']['ability_calls']);
+            $this->assertSame(0, $GLOBALS['rz_authz_503_probe']['route_calls']);
+            $this->assertSame([false], $GLOBALS['rz_authz_503_probe']['early_unavailable']);
+            $this->assertSame([null], $GLOBALS['rz_authz_503_probe']['entry_principals']);
+
+            // Req 2: colliding float at precision=14 starts fresh and succeeds with u1.
+            $r2 = $run('/secret/', 1796990000.000002);
+            $this->assertSame('ok:u1', $r2['body']);
+            $this->assertSame(2, $GLOBALS['rz_authz_503_probe']['resolver_calls']);
+            $this->assertSame(1, $GLOBALS['rz_authz_503_probe']['ability_calls']);
+            $this->assertSame(1, $GLOBALS['rz_authz_503_probe']['route_calls']);
+
+            // Req 3: identical float marker still resets at request start and returns 503.
+            $r3 = $run('/secret/', 1796990000.000002);
+            $this->assertSame(503, $r3['status']);
+            $this->assertSame(3, $GLOBALS['rz_authz_503_probe']['resolver_calls']);
+            $this->assertSame(1, $GLOBALS['rz_authz_503_probe']['ability_calls']);
+            $this->assertSame(1, $GLOBALS['rz_authz_503_probe']['route_calls']);
+
+            // Req 4: absent marker recovers with u2.
+            $r4 = $run('/secret/', null);
+            $this->assertSame('ok:u2', $r4['body']);
+            $this->assertSame(4, $GLOBALS['rz_authz_503_probe']['resolver_calls']);
+
+            // Req 5: consecutive absent marker does NOT inherit u2.
+            $r5 = $run('/secret/', null);
+            $this->assertSame('ok:u3', $r5['body']);
+            $this->assertSame(5, $GLOBALS['rz_authz_503_probe']['resolver_calls']);
+
+            // Req 6: early request resolver triggers outage and ends request before middleware.
+            $r6 = $run('/early-stop/', null);
+            $this->assertSame(404, $r6['status']);
+            $this->assertSame(6, $GLOBALS['rz_authz_503_probe']['resolver_calls']);
+
+            // Req 7: consecutive absent marker starts clean even after non-middleware outage.
+            $r7 = $run('/secret/', null);
+            $this->assertSame('ok:u4', $r7['body']);
+            $this->assertSame(7, $GLOBALS['rz_authz_503_probe']['resolver_calls']);
+            $this->assertSame([false, false, false, false, false, false, false], $GLOBALS['rz_authz_503_probe']['early_unavailable']);
+            $this->assertSame([null, 'u1', null, 'u2', 'u3', 'u4'], $GLOBALS['rz_authz_503_probe']['entry_principals']);
+
+            // Exactly 3 outage log lines (Req 1, Req 3, Req 6), zero secret text.
+            $lines = \array_values(\array_filter(\preg_split('/\R/', (string) \file_get_contents($log)) ?: []));
+            $this->assertCount(3, $lines);
+            $this->assertStringNotContainsString('db-dsn-secret-down', \implode("\n", $lines));
+
+            // Also prove Distributor::dispatch() in real WORKER_MODE=true isolates consecutive requests.
+            $script = \tempnam(\sys_get_temp_dir(), 'razy_worker_authz_');
+            $this->assertNotFalse($script);
+            $workerLog = \tempnam(\sys_get_temp_dir(), 'razy_worker_authz_log_');
+            $this->assertNotFalse($workerLog);
+            try {
+                \file_put_contents($script, \sprintf(<<<'PHP'
+                    <?php
+                    declare(strict_types=1);
+                    define('SYSTEM_ROOT', %s);
+                    define('PHAR_PATH', SYSTEM_ROOT . '/src');
+                    define('SITES_FOLDER', %s);
+                    define('CLI_MODE', false);
+                    define('WEB_MODE', true);
+                    define('WORKER_MODE', true);
+                    define('SITE_URL_ROOT', 'http://localhost');
+                    define('HOSTNAME', 'example.test');
+                    define('SHARED_FOLDER', SYSTEM_ROOT . '/shared');
+                    define('DATA_FOLDER', SYSTEM_ROOT . '/data');
+                    define('PHAR_FILE', '');
+                    ini_set('error_log', %s);
+                    require SYSTEM_ROOT . '/tests/test_functions.php';
+                    spl_autoload_register(static function (string $class): void {
+                        $prefix = 'Razy\\';
+                        if (strncmp($prefix, $class, strlen($prefix)) !== 0) {
+                            return;
+                        }
+                        $file = SYSTEM_ROOT . '/src/library/Razy/' . str_replace('\\', '/', substr($class, strlen($prefix))) . '.php';
+                        if (is_file($file)) {
+                            require $file;
+                        }
+                    });
+                    use Razy\Application;
+                    use Razy\Authz\Principal;
+                    use Razy\Distributor;
+                    use Razy\Domain;
+                    use Razy\Http\Headers;
+                    $_SERVER['HTTP_HOST'] = 'example.test';
+                    $_SERVER['SERVER_NAME'] = 'example.test';
+                    $_SERVER['REQUEST_METHOD'] = 'GET';
+                    $_SERVER['HTTP_ACCEPT'] = 'application/json';
+                    unset($_SERVER['HTTP_X_REQUESTED_WITH']);
+                    $GLOBALS['rz_authz_503_probe'] = [
+                        'resolver_calls' => 0,
+                        'ability_calls' => 0,
+                        'route_calls' => 0,
+                        'early_unavailable' => [],
+                        'entry_principals' => [],
+                        'outcomes' => [
+                            new Principal('boot'),
+                            'throw',
+                            new Principal('w1'),
+                            'throw',
+                            new Principal('w2'),
+                            new Principal('w3'),
+                            'throw',
+                            new Principal('w4'),
+                        ],
+                    ];
+                    $domain = (new ReflectionClass(Domain::class))->newInstanceWithoutConstructor();
+                    (new ReflectionProperty(Domain::class, 'app'))->setValue($domain, new Application());
+                    (new ReflectionProperty(Domain::class, 'domain'))->setValue($domain, 'example.test');
+                    $dist = new Distributor(%s, '*', $domain, '/', '/secret/');
+                    $GLOBALS['rz_authz_503_probe']['identity'] = $dist->getAuthzIdentity();
+                    $dist->initialize();
+                    Headers::startCapture();
+                    ob_start();
+                    $dist->matchRoute();
+                    ob_end_clean();
+                    Headers::stopCapture();
+                    $run = static function (string $path, ?float $timeFloat) use ($dist): array {
+                        if ($timeFloat === null) {
+                            unset($_SERVER['REQUEST_TIME_FLOAT']);
+                        } else {
+                            $_SERVER['REQUEST_TIME_FLOAT'] = $timeFloat;
+                        }
+                        $_SERVER['REQUEST_URI'] = $path;
+                        Headers::startCapture();
+                        ob_start();
+                        try {
+                            $dist->dispatch($path);
+                        } finally {
+                            $body = (string) ob_get_clean();
+                            $captured = Headers::stopCapture();
+                        }
+                        return ['status' => $captured['status'], 'body' => $body];
+                    };
+                    $results = [
+                        $run('/secret/', 1796990000.000001),
+                        $run('/secret/', 1796990000.000002),
+                        $run('/secret/', 1796990000.000002),
+                        $run('/secret/', null),
+                        $run('/secret/', null),
+                        $run('/early-stop/', null),
+                        $run('/secret/', null),
+                    ];
+                    echo json_encode([
+                        'results' => $results,
+                        'probe' => [
+                            'resolver_calls' => $GLOBALS['rz_authz_503_probe']['resolver_calls'],
+                            'ability_calls' => $GLOBALS['rz_authz_503_probe']['ability_calls'],
+                            'route_calls' => $GLOBALS['rz_authz_503_probe']['route_calls'],
+                            'early_unavailable' => $GLOBALS['rz_authz_503_probe']['early_unavailable'],
+                            'entry_principals' => $GLOBALS['rz_authz_503_probe']['entry_principals'],
+                        ],
+                    ], JSON_THROW_ON_ERROR);
+                    PHP, \var_export(SYSTEM_ROOT, true), \var_export(SITES_FOLDER, true), \var_export($workerLog, true), \var_export($distCode, true)));
+
+                $cmd = \escapeshellarg(PHP_BINARY) . ' ' . \escapeshellarg($script);
+                $output = [];
+                $exit = 0;
+                \exec($cmd, $output, $exit);
+                $this->assertSame(0, $exit, 'worker subprocess failed: ' . \implode("\n", $output));
+                $payload = \json_decode(\implode("\n", $output), true, flags: JSON_THROW_ON_ERROR);
+                $this->assertSame(503, $payload['results'][0]['status']);
+                $this->assertSame('ok:w1', $payload['results'][1]['body']);
+                $this->assertSame(503, $payload['results'][2]['status']);
+                $this->assertSame('ok:w2', $payload['results'][3]['body']);
+                $this->assertSame('ok:w3', $payload['results'][4]['body']);
+                $this->assertSame(404, $payload['results'][5]['status']);
+                $this->assertSame('ok:w4', $payload['results'][6]['body']);
+                $this->assertSame(8, $payload['probe']['resolver_calls']);
+                $this->assertSame(5, $payload['probe']['ability_calls']);
+                $this->assertSame(5, $payload['probe']['route_calls']);
+                $this->assertSame(\array_fill(0, 8, false), $payload['probe']['early_unavailable']);
+                $this->assertSame(['boot', null, 'w1', null, 'w2', 'w3', 'w4'], $payload['probe']['entry_principals']);
+                $workerLines = \array_values(\array_filter(\preg_split('/\R/', (string) \file_get_contents($workerLog)) ?: []));
+                $this->assertCount(3, $workerLines);
+                $this->assertStringNotContainsString('db-dsn-secret-down', \implode("\n", $workerLines));
+            } finally {
+                @\unlink($script);
+                @\unlink($workerLog);
+            }
+        } finally {
+            RuntimeMode::simulateWeb(false);
+            \ini_set('error_log', (string) $previousLog);
+            @\unlink($log);
+            $_SERVER = $server;
+            unset($GLOBALS['rz_authz_503_probe']);
+            $this->removeDir($distPath);
+        }
     }
 
     // ── Denial rendering ──────────────────────────────────────
@@ -432,6 +858,7 @@ class AuthzIdentityTest extends TestCase
         $this->assertStringContainsString('AuthzDenial::fromConfig($authz,', $dist);
         $this->assertStringContainsString('new AuthzMiddleware($this->authzGate, $this->authzDenial->__invoke(...), $this->authzIdentity)', $dist);
         $this->assertStringContainsString('$container->instance(AuthzIdentity::class, $this->authzIdentity);', $dist);
+        $this->assertStringContainsString('$this->authzIdentity->reset();', $dist);
 
         $agent = (string) \file_get_contents(SYSTEM_ROOT . '/src/library/Razy/Agent.php');
         $this->assertStringContainsString('public function identity(callable $resolver): static', $agent);
@@ -456,6 +883,21 @@ class AuthzIdentityTest extends TestCase
         $identity->setResolver(static fn (): ?Principal => $principal, 'vendor/auth');
 
         return $identity;
+    }
+
+    private function removeDir(string $dir): void
+    {
+        if (!\is_dir($dir)) {
+            return;
+        }
+        foreach ((array) \scandir($dir) as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            $path = $dir . '/' . $entry;
+            \is_dir($path) ? $this->removeDir($path) : @\unlink($path);
+        }
+        @\rmdir($dir);
     }
 
     /**

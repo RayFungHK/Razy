@@ -56,33 +56,36 @@ class Middleware implements MiddlewareInterface
      */
     public function handle(array $context, Closure $next): mixed
     {
-        // RZ-06: a new request never inherits the last one's principal.
-        $this->identity?->reset();
+        try {
+            $ability = $context['authz'] ?? null;
 
-        $ability = $context['authz'] ?? null;
-
-        if ($ability === null || !\is_string($ability) || $ability === '') {
-            return $next($context);
-        }
-
-        if ($this->identity?->hasResolver()) {
-            $principal = $this->identity->principal($context);
-            if ($this->identity->isUnavailable()) {
-                return ($this->denial)(['unavailable' => true] + $context, $ability, false);
+            if ($ability === null || !\is_string($ability) || $ability === '') {
+                return $next($context);
             }
-            if ($principal === null) {
-                // Signed out: 401 (sign in), not 403. The ability is never asked.
-                return ($this->denial)(['unauthenticated' => true] + $context, $ability, false);
+
+            if ($this->identity?->hasResolver()) {
+                $principal = $this->identity->principal($context);
+                if ($this->identity->isUnavailable()) {
+                    return ($this->denial)(['unavailable' => true, 'unauthenticated' => false] + $context, $ability, false);
+                }
+                if ($principal === null) {
+                    // Signed out: 401 (sign in), not 403. The ability is never asked.
+                    return ($this->denial)(['unavailable' => false, 'unauthenticated' => true] + $context, $ability, false);
+                }
+                $context['principal'] = $principal;
             }
-            $context['principal'] = $principal;
+
+            $verdict = $this->gate->check($ability, $context);
+
+            if ($verdict === true) {
+                return $next($context);
+            }
+
+            return ($this->denial)(['unavailable' => false, 'unauthenticated' => false] + $context, $ability, $verdict === null);
+        } finally {
+            // RZ-06: clear request-scoped identity when this dispatch ends so a
+            // subsequent standalone or worker request never inherits it.
+            $this->identity?->reset();
         }
-
-        $verdict = $this->gate->check($ability, $context);
-
-        if ($verdict === true) {
-            return $next($context);
-        }
-
-        return ($this->denial)($context, $ability, $verdict === null);
     }
 }
