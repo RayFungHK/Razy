@@ -572,12 +572,7 @@ class Distributor implements DistributorInterface
             }
 
             // RZ-12: the resolver stage may answer (404, redirect) before any route runs.
-            if ($this->answeredByResolvers()) {
-                return true;
-            }
-
-            return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
-                || $this->getNotFoundHandler()->respond($this->getRequestContext());
+            return $this->resolveAndMatchRoute();
         } finally {
             // Keep the cached identity alive through classic __onDispose(); Domain::dispose()
             // resets it after disposal, and beginResponse() resets it on any later request.
@@ -629,12 +624,7 @@ class Distributor implements DistributorInterface
             // Reset stale route metadata from previous request
             $this->router->resetRoutedInfo();
 
-            if ($this->answeredByResolvers()) {
-                return true;
-            }
-
-            return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
-                || $this->getNotFoundHandler()->respond($this->getRequestContext());
+            return $this->resolveAndMatchRoute();
         } finally {
             $this->authzIdentity->leaveScope(true);
         }
@@ -1208,6 +1198,20 @@ class Distributor implements DistributorInterface
         $response?->send();
 
         return $response !== null;
+    }
+
+    /**
+     * RZ-12 / RZ-56: run the request-resolver stage, then match the route table
+     * or hand off to the dist's not-found handler.
+     */
+    private function resolveAndMatchRoute(): bool
+    {
+        if ($this->answeredByResolvers()) {
+            return true;
+        }
+
+        return $this->router->matchRoute($this->urlQuery, $this->getSiteURL(), $this->registry)
+            || $this->getNotFoundHandler()->respond($this->getRequestContext());
     }
 
     /**
