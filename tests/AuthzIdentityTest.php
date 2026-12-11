@@ -747,12 +747,12 @@ class AuthzIdentityTest extends TestCase
         });
 
         $this->assertSame(['alice', 'alice', 'alice'], $observed);
-        $this->assertSame(1, $calls, 'nested middleware calls sharing one Identity resolve once');
+        $this->assertSame(2, $calls, 'inner middleware resets on entry but does not reset on exit before outer continuation finishes');
 
         // Next independent top-level call starts fresh after outermost exit.
         $who = 'bob';
         $this->assertSame('bob', $outerMw->handle([], static fn (): ?string => $identity->principal()?->id));
-        $this->assertSame(2, $calls);
+        $this->assertSame(3, $calls);
     }
 
     public function testGateRefreshesColdBootPrincipalAfterSessionBecomesReady(): void
@@ -773,6 +773,71 @@ class AuthzIdentityTest extends TestCase
         $this->assertSame(401, $result['status']);
         $this->assertSame('unauthenticated', \json_decode($result['body'], true, flags: JSON_THROW_ON_ERROR)['error']);
         $this->assertSame(['u1', null], $result['resolved_users']);
+    }
+
+    public function testNonAbilityRouteRefreshesColdBootPrincipalAfterSessionBecomesReady(): void
+    {
+        $result = $this->runSessionChangeRequest(endSessionOnEntry: false, path: '/open/');
+
+        $this->assertSame(['on_load' => null], $result['hook_principals']);
+        $this->assertSame(200, $result['status']);
+        $this->assertSame('ok:u1', $result['body']);
+        $this->assertSame([null, 'u1'], $result['resolved_users']);
+    }
+
+    public function testNonAbilityRouteRefreshesPrincipalAfterEntryHookEndsSession(): void
+    {
+        $result = $this->runSessionChangeRequest(endSessionOnEntry: true, path: '/open/');
+
+        $this->assertSame(['on_entry' => 'u1'], $result['hook_principals']);
+        $this->assertSame(200, $result['status']);
+        $this->assertSame('ok:', $result['body']);
+        $this->assertSame(['u1', null], $result['resolved_users']);
+    }
+
+    public function testNonAbilityRoutePreservesOutageLatchAndResetDoesNotInvokeResolver(): void
+    {
+        $calls = 0;
+        $identity = new Identity();
+        $identity->setResolver(static function () use (&$calls): Principal {
+            if (++$calls === 1) {
+                throw new RuntimeException('db-secret-down');
+            }
+
+            return new Principal('u1');
+        }, 'vendor/auth');
+        $mw = new Middleware(new Gate(), $this->recording($seen), $identity);
+
+        // 1. A non-ability route whose handler never reads principal() does not call the resolver.
+        $this->assertSame('idle', $mw->handle([], static fn (): string => 'idle'));
+        $this->assertSame(0, $calls);
+
+        // 2. An outage latched before a non-ability route survives Middleware::handle() without re-invoking the resolver.
+        $log = \tempnam(\sys_get_temp_dir(), 'razy_authz_open_outage_');
+        $this->assertNotFalse($log);
+        $previousLog = \ini_set('error_log', $log);
+
+        try {
+            $this->assertNull($identity->principal());
+            $this->assertTrue($identity->isUnavailable());
+            $this->assertSame(1, $calls);
+
+            $observed = $mw->handle([], static fn (): array => [
+                'principal' => $identity->principal()?->id,
+                'unavailable' => $identity->isUnavailable(),
+            ]);
+
+            $this->assertSame(['principal' => null, 'unavailable' => true], $observed);
+            $this->assertSame(1, $calls, 'non-ability route keeps the outage latch and never calls the resolver again');
+            $this->assertNull($seen);
+
+            $lines = \array_values(\array_filter(\preg_split('/\R/', (string) \file_get_contents($log)) ?: []));
+            $this->assertCount(1, $lines);
+            $this->assertStringNotContainsString('db-secret-down', $lines[0]);
+        } finally {
+            \ini_set('error_log', (string) $previousLog);
+            @\unlink($log);
+        }
     }
 
     #[TestWith([false])]
@@ -898,7 +963,7 @@ class AuthzIdentityTest extends TestCase
 
             $domain->dispose();
 
-            $this->assertSame(1, $GLOBALS['rz_authz_cold_probe']['resolver_calls'], 'cold boot through __onDispose resolves identity once');
+            $this->assertSame($outage ? 1 : 2, $GLOBALS['rz_authz_cold_probe']['resolver_calls'], 'outage latches to one lookup; healthy route refreshes at middleware then shares through __onDispose');
             $this->assertFalse($identity->isUnavailable(), 'Domain::dispose() resets cached identity after __onDispose()');
 
             if ($outage) {
@@ -1112,11 +1177,12 @@ class AuthzIdentityTest extends TestCase
     // ── helpers ───────────────────────────────────────────────
 
     /** @return array{status: int, body: string, hook_principals: array<string, ?string>, resolved_users: list<?string>} */
-    private function runSessionChangeRequest(bool $endSessionOnEntry): array
+    private function runSessionChangeRequest(bool $endSessionOnEntry, string $path = '/guarded/'): array
     {
         $distCode = 'rz_authz_session_' . \bin2hex(\random_bytes(4));
         $distPath = PathUtil::append(SITES_FOLDER, $distCode);
         $server = $_SERVER;
+        $hadSession = isset($_SESSION);
         $session = $_SESSION ?? null;
         $simulatedWeb = RuntimeMode::isSimulatedWeb();
 
@@ -1132,12 +1198,12 @@ class AuthzIdentityTest extends TestCase
             $_SERVER['HTTP_HOST'] = 'example.test';
             $_SERVER['SERVER_NAME'] = 'example.test';
             $_SERVER['REQUEST_METHOD'] = 'GET';
-            $_SERVER['REQUEST_URI'] = '/guarded/';
+            $_SERVER['REQUEST_URI'] = $path;
             $_SERVER['HTTP_ACCEPT'] = 'application/json';
 
             $domain = $this->createStub(Domain::class);
             $domain->method('getDomainName')->willReturn('example.test');
-            $dist = new Distributor($distCode, '*', $domain, '/', '/guarded/');
+            $dist = new Distributor($distCode, '*', $domain, '/', $path);
             $dist->initialize();
 
             Headers::startCapture();
@@ -1158,7 +1224,10 @@ class AuthzIdentityTest extends TestCase
         } finally {
             RuntimeMode::simulateWeb($simulatedWeb);
             $_SERVER = $server;
-            if ($session === null) {
+            if (\session_status() === PHP_SESSION_ACTIVE) {
+                \session_write_close();
+            }
+            if (!$hadSession) {
                 unset($_SESSION);
             } else {
                 $_SESSION = $session;
@@ -1185,6 +1254,7 @@ class AuthzIdentityTest extends TestCase
                 public function __onInit(Agent $agent): bool
                 {
                     $agent->addRoute('/guarded', (new Route('guarded'))->can('session.view'));
+                    $agent->addRoute('/open', 'guarded');
                     return true;
                 }
                 public function __onLoad(Agent $agent): bool

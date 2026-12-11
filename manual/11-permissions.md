@@ -162,8 +162,9 @@ so honestly (browser page + XHR JSON + `authz.failed` event for audit).
 An identity resolver registered with `Agent::identity()` must return `null` for
 signed-out, invalid, or expired credentials and throw only for outages. On a
 `->can()` route, a `null` result at the gate leads to HTTP 401 or a configured
-login redirect. An outage leads to HTTP 503 before the ability runs. The gate
-refreshes an earlier lookup unless the resolver already failed in that request.
+login redirect. An outage leads to HTTP 503 before the ability runs. The authz
+middleware resets an earlier lookup before every route unless the resolver
+already failed in that request.
 
 The built-in denial renderer sends HTTP 503 with a generic message,
 `Cache-Control: no-store`, and `Retry-After: 5`. A custom renderer registered

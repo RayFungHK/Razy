@@ -59,6 +59,14 @@ class Middleware implements MiddlewareInterface
         $this->identity?->enterScope();
 
         try {
+            // RZ-06: refresh cached identity before every route (ability or not)
+            // so a cold-boot null or pre-logout hook read never leaks into the
+            // handler, while preserving a latched resolver outage without calling
+            // the resolver.
+            if ($this->identity !== null && !$this->identity->isUnavailable()) {
+                $this->identity->reset();
+            }
+
             $ability = $context['authz'] ?? null;
 
             if ($ability === null || !\is_string($ability) || $ability === '') {
@@ -66,11 +74,6 @@ class Middleware implements MiddlewareInterface
             }
 
             if ($this->identity?->hasResolver()) {
-                // Session state may have changed since a hook read the principal.
-                // An outage already observed in this request still stands.
-                if (!$this->identity->isUnavailable()) {
-                    $this->identity->reset();
-                }
                 $principal = $this->identity->principal($context);
                 if ($this->identity->isUnavailable()) {
                     return ($this->denial)(['unavailable' => true, 'unauthenticated' => false] + $context, $ability, false);

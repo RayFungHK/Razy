@@ -23,10 +23,11 @@ use Throwable;
  *
  * One module registers the resolver (`$agent->identity(fn (array $context): ?Principal => …)`).
  * Results are cached until reset. On a fresh distributor the first request
- * retains a cold-boot lookup until the authorization gate, which refreshes it
- * unless the resolver already failed. A throwing resolver marks identity as
- * unavailable and yields no principal. `Domain::dispose()` clears the cache
- * after `__onDispose()`, and worker requests clear it at their boundaries.
+ * retains a cold-boot lookup until the authz middleware, which resets the
+ * cache before every route unless the resolver already failed. A throwing
+ * resolver marks identity as unavailable and yields no principal.
+ * `Domain::dispose()` clears the cache after `__onDispose()`, and worker
+ * requests clear it at their boundaries.
  */
 final class Identity
 {

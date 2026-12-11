@@ -550,7 +550,7 @@ class Controller
 
     /**
      * RZ-06: who this request acts for (resolved by `$agent->identity()` and cached until reset;
-     * ability-protected routes re-resolve at the gate unless an outage is latched). Returns null
+     * authz middleware resets it before every route unless an outage is latched). Returns null
      * when signed out, when no resolver is registered, or when it throws.
      */
     final public function principal(): ?Principal
