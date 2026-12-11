@@ -20,6 +20,7 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Razy\Application;
+use Razy\Asset\Assets;
 use Razy\Authz\Denial;
 use Razy\Authz\Gate;
 use Razy\Authz\Identity;
@@ -31,7 +32,9 @@ use Razy\Distributor\RouteDispatcher;
 use Razy\Domain;
 use Razy\Exception\ConfigurationException;
 use Razy\Http\Headers;
+use Razy\Http\SecurityHeaders;
 use Razy\RuntimeMode;
+use Razy\Rzx\Host as RzxHost;
 use Razy\Util\PathUtil;
 use ReflectionClass;
 use ReflectionProperty;
@@ -719,6 +722,7 @@ class AuthzIdentityTest extends TestCase
             } else {
                 unset($_SESSION);
             }
+            $this->clearResponseServices();
             unset($GLOBALS['rz_authz_503_probe']);
             $this->removeDir($distPath);
         }
@@ -1006,6 +1010,7 @@ class AuthzIdentityTest extends TestCase
             } else {
                 unset($_SESSION);
             }
+            $this->clearResponseServices();
             unset($GLOBALS['rz_authz_cold_probe']);
             $this->removeDir($distPath);
         }
@@ -1232,6 +1237,7 @@ class AuthzIdentityTest extends TestCase
             } else {
                 $_SESSION = $session;
             }
+            $this->clearResponseServices();
             unset($GLOBALS['rz_authz_session_probe']);
             $this->removeDir($distPath);
         }
@@ -1299,6 +1305,13 @@ class AuthzIdentityTest extends TestCase
         $identity->setResolver(static fn (): ?Principal => $principal, 'vendor/auth');
 
         return $identity;
+    }
+
+    private function clearResponseServices(): void
+    {
+        SecurityHeaders::setCurrent(null);
+        Assets::setCurrent(null);
+        RzxHost::setCurrent(null);
     }
 
     private function removeDir(string $dir): void
