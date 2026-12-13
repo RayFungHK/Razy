@@ -22,6 +22,7 @@ use PDO;
 use PDOException;
 use PDOStatement;
 use Razy\Database;
+use Razy\Error\ErrorReporter;
 use Razy\Exception\DatabaseException;
 use Throwable;
 
@@ -60,7 +61,7 @@ final class MigrationLock
         return match ($driverType) {
             'pgsql', 'postgres', 'postgresql' => self::runServer($database, $pdo, 'pgsql', $tableName, $scope, $timeoutSeconds, $fn),
             'mysql', 'mariadb' => self::runServer($database, $pdo, 'mysql', $tableName, $scope, $timeoutSeconds, $fn),
-            default => self::runLocked(SqliteMigrationLock::acquire($database, $pdo, $tableName, $scope, $timeoutSeconds), $fn, $scope),
+            default => self::runLocked($pdo, $database->getTransaction(), SqliteMigrationLock::acquire($database, $pdo, $tableName, $scope, $timeoutSeconds), $fn, $scope),
         };
     }
 
@@ -171,6 +172,7 @@ final class MigrationLock
         $driver = $database->getDriver();
 
         try {
+            $transaction = $database->getTransaction();
             try {
                 $release = self::acquireServer($pdo, $driverType, $tableName, $scope, $timeoutSeconds);
             } catch (DatabaseException $e) {
@@ -185,7 +187,7 @@ final class MigrationLock
                 throw new DatabaseException("Failed to acquire {$driverType} migration lock for scope '{$scope}'.", 0, $e);
             }
 
-            return self::runLocked($release, static function () use ($database, $pdo, $driver, $scope, $fn): mixed {
+            return self::runLocked($pdo, $transaction, $release, static function () use ($database, $pdo, $driver, $scope, $fn): mixed {
                 $result = $driver !== null ? $driver->withoutReconnect($fn) : $fn();
                 if ($database->getDBAdapter() !== $pdo) {
                     throw new DatabaseException("Migration lock session was lost during execution for scope '{$scope}'.");
@@ -206,25 +208,68 @@ final class MigrationLock
      *
      * @return T
      */
-    private static function runLocked(Closure $release, callable $fn, string $scope): mixed
+    private static function runLocked(PDO $pdo, ?Transaction $transaction, Closure $release, callable $fn, string $scope): mixed
     {
-        $bodyThrowable = null;
         try {
-            return $fn();
-        } catch (Throwable $e) {
-            $bodyThrowable = $e;
-
-            throw $e;
+            $result = $fn();
         } finally {
+            $rollbackFailure = null;
+            $releaseFailure = null;
+            $rolledBack = false;
+            $rollbackMessage = "Could not roll back the open migration transaction for scope '{$scope}'.";
+            $releaseMessage = "Could not release migration lock for scope '{$scope}'.";
+            try {
+                // PostgreSQL cannot run the advisory unlock SQL in an aborted transaction.
+                if ($pdo->inTransaction()) {
+                    if (!$pdo->rollBack()) {
+                        throw new DatabaseException($rollbackMessage);
+                    }
+                    $transaction?->resetAfterPdoRollback($pdo);
+                    $rolledBack = true;
+                }
+            } catch (Throwable $e) {
+                $rollbackFailure = $e instanceof DatabaseException
+                    ? $e
+                    : new DatabaseException($rollbackMessage, 0, $e);
+            }
+
             try {
                 $release();
             } catch (Throwable $e) {
-                if ($bodyThrowable === null) {
-                    throw $e instanceof DatabaseException
-                        ? $e
-                        : new DatabaseException("Could not release migration lock for scope '{$scope}'.", 0, $e);
-                }
+                $releaseFailure = $e instanceof DatabaseException
+                    ? $e
+                    : new DatabaseException($releaseMessage, 0, $e);
             }
+
+            if ($rollbackFailure !== null) {
+                self::reportCleanupFailure($rollbackMessage);
+            }
+            if ($releaseFailure !== null) {
+                self::reportCleanupFailure($releaseMessage);
+            }
+        }
+
+        if ($rollbackFailure !== null && $releaseFailure !== null) {
+            throw new DatabaseException("Rollback and unlock both failed for scope '{$scope}'.", 0, $rollbackFailure);
+        }
+        $cleanupFailure = $rollbackFailure ?? $releaseFailure;
+        if ($cleanupFailure !== null) {
+            throw $cleanupFailure;
+        }
+        if ($rolledBack) {
+            throw new DatabaseException("Migration execution for scope '{$scope}' left a database transaction open. The transaction was rolled back.");
+        }
+
+        return $result;
+    }
+
+    private static function reportCleanupFailure(string $message): void
+    {
+        try {
+            // Driver exception messages can contain connection details.
+            ErrorReporter::warn($message);
+        } catch (Throwable) {
+            // A diagnostic must never replace the migration or cleanup failure.
         }
     }
 

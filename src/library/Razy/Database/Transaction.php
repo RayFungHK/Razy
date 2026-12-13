@@ -139,6 +139,19 @@ class Transaction
     }
 
     /**
+     * Clear the tracked nesting levels after PDO rolls back the entire transaction.
+     *
+     * @internal Used by the migration lock when cleaning up its connection.
+     */
+    public function resetAfterPdoRollback(PDO $pdo): void
+    {
+        if ($this->pdo === $pdo) {
+            $this->level = 0;
+            $this->endFailure = null;
+        }
+    }
+
+    /**
      * Execute a callback within a transaction.
      *
      * Automatically commits on success, rolls back on exception.
