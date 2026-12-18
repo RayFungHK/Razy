@@ -151,6 +151,16 @@ class MigrationAtomicityTest extends TestCase
         ];
     }
 
+    // N2 of the second review: the driver registry must not be a second route to a global off switch.
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function driverNames(): array
+    {
+        return ['the built-in name pgsql' => ['pgsql'], 'a custom alias' => ['rzdemoalias']];
+    }
+
     // ── Characterisation: what the current code does (passes today) ──
 
     public function testTodayAFailingSecondStatementLeavesTheFirstCommittedAndUnrecorded(): void
@@ -330,6 +340,59 @@ class MigrationAtomicityTest extends TestCase
         }
         $this->assertFalse($ordinary['b'], 'the ordinary failure committed nothing');
         $this->assertTrue($unseen['b'], 'KNOWN RESIDUAL R1, NOT FIXED: the unseen rollback left a committed write the record does not show');
+    }
+
+    /**
+     * L17 of the third review: a file that leaves a transaction PREPARED keeps the record row locked, so the
+     * handler's manual_review write waits. A lock timeout turns the wait into a failure that leaves `started`.
+     * Skipped on a server with max_prepared_transactions = 0 (the default).
+     */
+    public function testMechanismAPreparedTransactionHoldsTheRecordRowSoTheManualReviewWriteNeedsALockTimeout(): void
+    {
+        if ((int) $this->pdo->query('SHOW max_prepared_transactions')->fetchColumn() < 1) {
+            $this->markTestSkipped('max_prepared_transactions is 0 on this server');
+        }
+        $gid = 'rzg1_' . \bin2hex(\random_bytes(8));
+        $this->startHandDrivenAttempt();
+        $this->pdo->exec("PREPARE TRANSACTION '{$gid}'");
+        $this->assertFalse($this->pdo->inTransaction());
+
+        $handler = $this->postgres($this->isolated);
+        $state = 'no error';
+
+        try {
+            $handler->getDBAdapter()->exec("SET lock_timeout = '300ms'");
+            $stmt = $handler->getDBAdapter()->prepare("UPDATE razy_migration_attempts SET phase = 'manual_review' WHERE scope = ? AND migration = ?");
+            $stmt->execute([self::SCOPE, self::FILE]);
+        } catch (PDOException $e) {
+            $state = (string) $e->getCode();
+        } finally {
+            $this->pdo->exec("ROLLBACK PREPARED '{$gid}'");
+        }
+
+        $this->assertSame('55P03', $state, 'without a lock timeout the write would wait for the prepared transaction; with one it fails and the record stays started');
+        $this->assertSame(['up/started/atomic'], $this->attempts());
+    }
+
+    /**
+     * Residual of the third review: a file can drop the session-level runner lock itself, and a rollback does not
+     * bring it back. The handler's "this round still holds the lock" condition then fails, so the record is kept.
+     */
+    public function testMechanismAFileCanDropTheRunnerLockWithAdvisoryUnlockAllAndARollbackDoesNotRestoreIt(): void
+    {
+        [$k1, $k2] = MigrationLock::postgresKeyPair('razy_migrations', self::SCOPE);
+        $pid = (int) $this->pdo->query('SELECT pg_backend_pid()')->fetchColumn();
+        $held = $this->pdo->prepare("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = ?");
+        $this->pdo->exec("SELECT pg_advisory_lock({$k1}, {$k2})");
+        $held->execute([$pid]);
+        $this->assertSame(1, (int) $held->fetchColumn(), 'the runner lock is held');
+
+        $this->pdo->beginTransaction();
+        $this->pdo->exec('SELECT pg_advisory_unlock_all()');
+        $this->pdo->rollBack();
+
+        $held->execute([$pid]);
+        $this->assertSame(0, (int) $held->fetchColumn(), 'RESIDUAL: the lock is gone and the rollback did not restore it');
     }
 
     // ── Contract: the desired behaviour (fails today; opt in to run) ─
@@ -970,80 +1033,194 @@ class MigrationAtomicityTest extends TestCase
         $this->assertSame(0, $this->ledgerRows());
     }
 
-    // N2 of the second review: the driver registry must not be a second route to a global off switch.
-
+    /**
+     * N2/N3 (proposed refusal 2 of §5, not built): the manager decides from the ACTUAL PDO driver. A base-Driver class
+     * whose connect() opens a real pgsql PDO reports no transactional DDL, and is reachable both by replacing the
+     * built-in name and by a custom alias, so registration-time checks cannot close the route. The manager must
+     * refuse before it runs any file. The registry is process-wide: the built-in name is restored in `finally`.
+     */
     #[Group('rz-g1-contract')]
-    public function testContractProposedRegisteringANonConformingDriverUnderTheBuiltInPgsqlNameIsRefused(): void
+    #[\PHPUnit\Framework\Attributes\DataProvider('driverNames')]
+    public function testContractProposedTheManagerRefusesBeforeAnyFileWhenThePdoDriverIsPgsqlButTheCapabilityIsNot(string $name): void
     {
         $this->requireContract();
+        $s = $this->settings();
+        // A base-Driver class (so no PostgreSQL subclass, and its capability flag is the base default) that opens a real
+        // pgsql PDO by delegating to the built-in driver for everything else, so that today's code runs files on it.
         $stub = new class() extends Driver {
+            private PostgreSQL $inner;
+
             public function getType(): string
             {
+                // The migration lock resolves its SQL by this type, so a driver that wants to run files reports pgsql.
                 return 'pgsql';
             }
 
             public function connect(array $config): bool
             {
-                return false;
+                $this->inner = new PostgreSQL();
+                $this->lastConnectConfig = $config;
+                $this->connected = $this->inner->connect($config);
+                $this->adapter = $this->inner->getAdapter();
+
+                return $this->connected;
             }
 
             public function getConnectionOptions(): array
             {
-                return [];
+                return $this->inner->getConnectionOptions();
             }
 
             public function tableExists(string $tableName): bool
             {
-                return false;
+                return $this->inner->tableExists($tableName);
             }
 
             public function getCharset(): array
             {
-                return [];
+                return $this->inner->getCharset();
             }
 
             public function getCollation(string $charset): array
             {
-                return [];
+                return $this->inner->getCollation($charset);
             }
 
             public function setTimezone(string $timezone): void
             {
+                $this->inner->setTimezone($timezone);
             }
 
             public function getLimitSyntax(int $position, int $length): string
             {
-                return '';
+                return $this->inner->getLimitSyntax($position, $length);
             }
 
             public function getAutoIncrementSyntax(int $length): string
             {
-                return '';
+                return $this->inner->getAutoIncrementSyntax($length);
             }
 
             public function getUpsertSyntax(string $tableName, array $columns, array $duplicateKeys, callable $valueGetter): string
             {
-                return '';
+                return $this->inner->getUpsertSyntax($tableName, $columns, $duplicateKeys, $valueGetter);
             }
 
             public function getConcatSyntax(array $parts): string
             {
-                return '';
+                return $this->inner->getConcatSyntax($parts);
+            }
+
+            public function quoteIdentifier(string $identifier): string
+            {
+                return $this->inner->quoteIdentifier($identifier);
             }
         };
+        $dir = $this->migrationDir($this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)'));
 
-        $refused = false;
+        $outcome = 'ran';
 
         try {
-            Database::registerDriver('pgsql', $stub::class);
-        } catch (Throwable) {
-            $refused = true;
+            Database::registerDriver($name, $stub::class);
+            $db = new Database('rz_demo_stub_' . \bin2hex(\random_bytes(4)));
+            if (!$db->connectWithDriver($name, [
+                'host' => $s['host'], 'port' => $s['port'], 'database' => $this->isolated,
+                'username' => $s['username'], 'password' => $s['password'],
+            ])) {
+                $this->fail('could not connect the stub driver (connection details are never printed)');
+            }
+            $this->assertSame('pgsql', $db->getDBAdapter()->getAttribute(PDO::ATTR_DRIVER_NAME));
+            $manager = new MigrationManager($db, self::SCOPE, lockTimeout: 0);
+            $manager->addPath($dir);
+
+            try {
+                $manager->migrate();
+            } catch (Throwable) {
+                $outcome = 'refused';
+            }
         } finally {
-            // The registry is process-wide: put the built-in driver back whatever happened above.
             Database::registerDriver('pgsql', PostgreSQL::class);
         }
 
-        $this->assertTrue($refused, 'CONTRACT (proposed, §5): a built-in type name cannot be re-registered with a driver that reports no transactional DDL');
+        $this->assertSame('refused', $outcome, 'CONTRACT (proposed, §5): migrate() refuses on a real pgsql PDO whose driver reports no transactional DDL');
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT: refused before any file ran, never degraded to non-atomic');
+    }
+
+    // Ruling: the pre-refusal of §4.1 must keep legal nested savepoints working.
+
+    #[Group('rz-g1-contract')]
+    public function testContractProposedTheRefusalKeepsLegalNestedSavepointsAndACaughtFailureWorking(): void
+    {
+        $this->requireContract();
+        $dir = $this->migrationDir(
+            '$db = $schema->getDatabase();' . "\n"
+            . '$db->transaction(function () use ($schema): void {' . "\n"
+            . $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)')
+            . "});\n"
+            . 'try {' . "\n"
+            . '    $db->transaction(function () use ($schema): void {' . "\n"
+            . $this->raw('INSERT INTO rz_demo_missing (id) VALUES (1)')
+            . "    });\n"
+            . '} catch (\Throwable) {' . "\n"
+            . "}\n"
+            . '$db->beginTransaction();' . "\n"
+            . $this->raw('CREATE TABLE rz_demo_b (id integer PRIMARY KEY)')
+            . '$db->commit();' . "\n",
+        );
+        $manager = $this->manager($dir);
+
+        $this->assertSame([self::FILE], $manager->migrate(), 'balanced and nested savepoint calls are not refused');
+
+        $this->assertTrue($this->tableExists('rz_demo_a'));
+        $this->assertTrue($this->tableExists('rz_demo_b'));
+        $this->assertSame(1, $this->ledgerRows());
+        $this->assertSame([], $this->attempts(), 'CONTRACT: the file ran as one unit and its record went with the ledger row');
+        $this->assertSame('applied', $manager->getStatus()[0]['state'] ?? null);
+    }
+
+    // Ruling: a run removes its own record only when the record matches this round EXACTLY (its run token).
+
+    #[Group('rz-g1-contract')]
+    public function testContractARecordThatDoesNotMatchThisRoundExactlyIsNeverSelfRemoved(): void
+    {
+        $this->requireContract();
+        $dir = $this->migrationDir(
+            $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)')
+            // The proposal's record carries a run token (§4.2). Another round's token means it is not ours to remove.
+            . $this->raw("UPDATE razy_migration_attempts SET run_id = 'another-round' WHERE scope = '" . self::SCOPE . "'")
+            . $this->raw('INSERT INTO rz_demo_missing (id) VALUES (1)'),
+        );
+        $manager = $this->manager($dir);
+
+        $this->expectAnyFailure($manager);
+
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT: the savepoint proof held, so the file rolled back as a whole');
+        $this->assertNotSame([], $this->attempts(), 'CONTRACT: the record does not match this round exactly, so it is kept');
+        $this->assertSame('manual_review', $manager->getStatus()[0]['state'] ?? null);
+        $this->assertSame(0, $this->ledgerRows());
+        $this->assertStringContainsString('manual review', $this->expectFailure($this->manager($dir))->getMessage(), 'CONTRACT: the next run is refused');
+    }
+
+    // L15: a COMMIT the server refused leaves no open transaction, so the proof cannot hold: manual review, not pending.
+
+    #[Group('rz-g1-contract')]
+    public function testContractACommitTheServerRefusedIsManualReviewBecauseTheProofCannotHold(): void
+    {
+        $this->requireContract();
+        $dir = $this->migrationDir($this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)'));
+        $manager = $this->manager($dir);
+        $manager->ensureTrackingTable();
+        $this->pdo->exec(
+            'CREATE FUNCTION rz_demo_refuse_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION \'rz_demo_refuse\'; END $$',
+        );
+        $this->pdo->exec('CREATE CONSTRAINT TRIGGER rz_demo_refuse_commit AFTER INSERT ON razy_migrations DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION rz_demo_refuse_commit()');
+
+        $this->expectAnyFailure($manager);
+
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT: the server rolled the transaction back when it refused the COMMIT');
+        $this->assertSame(0, $this->ledgerRows());
+        $this->assertNotSame([], $this->attempts(), 'CONTRACT: no transaction is open after the refusal, the proof cannot hold, the record is kept');
+        $this->assertSame('manual_review', $manager->getStatus()[0]['state'] ?? null, 'CONTRACT: manual review, not plain pending (a deliberate false positive)');
     }
 
     // §6 of the proposal: status is read-only; every state transition takes the runner lock.
