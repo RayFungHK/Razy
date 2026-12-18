@@ -23,7 +23,9 @@
 # like a fixture is already there. The pre-existing database named by
 # RAZY_TEST_PGSQL_DB is used only to run CREATE/DROP DATABASE. Connection values
 # reach PHP through stdin and a JSON data file that a static config reads with
-# strict checks; nothing is interpolated into PHP source. Output lines are
+# strict checks; nothing is interpolated into PHP source, and the migration files
+# are fixed quoted heredocs. Needs PostgreSQL 13 or later (DROP DATABASE ... WITH
+# (FORCE)); older servers are refused before anything is created. Output lines are
 # whitelisted, so a connection error never prints host, user, password or DSN.
 # It prints no environment variables and writes only to a temporary directory
 # it removes.
@@ -80,6 +82,7 @@ new_scenario() {
     [[ "$name" =~ $db_name_re ]] || die 'internal: generated name does not match its pattern'
     exists="$(psql_admin "SELECT count(*) FROM pg_database WHERE datname = '$name'")" || die 'cannot query the test server (details withheld)'
     [ "$exists" = 0 ] || die 'refusing to run: the generated database already exists (nothing was dropped)'
+    [ "$(psql_admin 'SHOW server_version_num')" -ge 130000 ] 2>/dev/null || die 'PostgreSQL 13 or later is required (DROP DATABASE ... WITH (FORCE))'
     psql_admin "CREATE DATABASE \"$name\"" >/dev/null || die 'cannot create a database (the role needs CREATEDB; details withheld)'
     created="$name"
     [ "$(psql_db 'SELECT current_database()')" = "$created" ] || die 'refusing to run: the connection is not the isolated database'
@@ -127,17 +130,7 @@ PHP
     ' -- "$root/config/conn.json" || die 'cannot write the connection file'
 }
 
-# put_migration NAME DECLARED(0|1) BODY_FILE_PHP_STATEMENTS(stdin) : up() statements on stdin, one per line.
-put_migration() {
-    local file="$mod/default/migration/$1.php" declared=''
-    [ "$2" = 1 ] && declared='    public function isTransactional(): bool { return false; }'
-    {
-        printf '<?php\nuse Razy\\Database\\Migration;\nuse Razy\\Database\\SchemaBuilder;\nreturn new class extends Migration {\n'
-        printf '    public function up(SchemaBuilder $schema): void\n    {\n'
-        while IFS= read -r stmt; do printf '        $schema->raw(%s);\n' "'$stmt'"; done
-        printf '    }\n    public function down(SchemaBuilder $schema): void\n    {\n    }\n%s\n};\n' "$declared"
-    } > "$file"
-}
+# Migration files are written as fixed, quoted heredocs below: no shell value is ever part of the PHP source.
 
 cli() { (cd "$root" && env -i PATH=/usr/bin:/bin HOME="$root/home" php "$phar" migrate rz_demo "$@" 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; exit "${PIPESTATUS[0]}"); }
 
@@ -169,10 +162,21 @@ table_a() { psql_db "SELECT to_regclass('public.rz_demo_a') IS NOT NULL"; }
 
 # ── Scenario 1: the second statement fails ──────────────────────────────────
 new_scenario
-put_migration 2026_12_19_000001_TwoStatements 0 <<'SQL'
-CREATE TABLE rz_demo_a (id integer PRIMARY KEY)
-INSERT INTO rz_demo_missing (id) VALUES (1)
-SQL
+cat > "$mod/default/migration/2026_12_19_000001_TwoStatements.php" <<'PHP'
+<?php
+use Razy\Database\Migration;
+use Razy\Database\SchemaBuilder;
+return new class extends Migration {
+    public function up(SchemaBuilder $schema): void
+    {
+        $schema->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)');
+        $schema->raw('INSERT INTO rz_demo_missing (id) VALUES (1)');
+    }
+    public function down(SchemaBuilder $schema): void
+    {
+    }
+};
+PHP
 echo '1. undeclared file, second statement fails'
 echo '$ migrate rz_demo rz_demo/atomic'
 out="$(cli rz_demo/atomic)"; apply_exit=$?
@@ -193,10 +197,22 @@ drop_db
 
 # ── Scenario 2: the same failure in a declared non-transactional file ───────
 new_scenario
-put_migration 2026_12_19_000001_TwoStatements 1 <<'SQL'
-CREATE TABLE rz_demo_a (id integer PRIMARY KEY)
-INSERT INTO rz_demo_missing (id) VALUES (1)
-SQL
+cat > "$mod/default/migration/2026_12_19_000001_TwoStatements.php" <<'PHP'
+<?php
+use Razy\Database\Migration;
+use Razy\Database\SchemaBuilder;
+return new class extends Migration {
+    public function up(SchemaBuilder $schema): void
+    {
+        $schema->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)');
+        $schema->raw('INSERT INTO rz_demo_missing (id) VALUES (1)');
+    }
+    public function down(SchemaBuilder $schema): void
+    {
+    }
+    public function isTransactional(): bool { return false; }
+};
+PHP
 echo '2. declared non-transactional file, second statement fails'
 echo '$ migrate rz_demo rz_demo/atomic'
 out="$(cli rz_demo/atomic)"; apply_exit=$?
@@ -219,20 +235,53 @@ drop_db
 
 # ── Scenario 3: drift together with a pending file ──────────────────────────
 new_scenario
-put_migration 2026_12_19_000001_Good 0 <<'SQL'
-CREATE TABLE rz_demo_a (id integer PRIMARY KEY)
-SQL
+cat > "$mod/default/migration/2026_12_19_000001_Good.php" <<'PHP'
+<?php
+use Razy\Database\Migration;
+use Razy\Database\SchemaBuilder;
+return new class extends Migration {
+    public function up(SchemaBuilder $schema): void
+    {
+        $schema->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)');
+    }
+    public function down(SchemaBuilder $schema): void
+    {
+    }
+};
+PHP
 echo '3. drift and a pending file'
 echo '$ migrate rz_demo rz_demo/atomic'
 out="$(cli rz_demo/atomic)"; apply_exit=$?
 printf '%s\n' "$out" | show
 expect 'apply of the good file' 0 "$apply_exit"
-put_migration 2026_12_19_000001_Good 0 <<'SQL'
-CREATE TABLE rz_demo_a (id integer PRIMARY KEY, extra integer)
-SQL
-put_migration 2026_12_19_000002_Next 0 <<'SQL'
-CREATE TABLE rz_demo_b (id integer PRIMARY KEY)
-SQL
+cat > "$mod/default/migration/2026_12_19_000001_Good.php" <<'PHP'
+<?php
+use Razy\Database\Migration;
+use Razy\Database\SchemaBuilder;
+return new class extends Migration {
+    public function up(SchemaBuilder $schema): void
+    {
+        $schema->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY, extra integer)');
+    }
+    public function down(SchemaBuilder $schema): void
+    {
+    }
+};
+PHP
+cat > "$mod/default/migration/2026_12_19_000002_Next.php" <<'PHP'
+<?php
+use Razy\Database\Migration;
+use Razy\Database\SchemaBuilder;
+return new class extends Migration {
+    public function up(SchemaBuilder $schema): void
+    {
+        $schema->raw('CREATE TABLE rz_demo_b (id integer PRIMARY KEY)');
+    }
+    public function down(SchemaBuilder $schema): void
+    {
+    }
+};
+PHP
 echo '$ migrate rz_demo --status'
 out="$(cli --status)"; status_exit=$?
 printf '%s\n' "$out" | show

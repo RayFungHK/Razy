@@ -11,6 +11,16 @@ a crash-safe intent record and a manual-review state for transaction boundaries 
 the promise in §2 narrowed to what a definite rollback can undo; `--status` strictly read-only, every state transition
 under the runner lock (§6).
 
+Revision 3 (fix round 2, after an independent review and a maintainer ruling on R1). Changes against revision 2:
+**R1 is handled conservatively and stays an open risk, not a fixed one**: once the run lock is gone, every leftover
+intent record in `started` is manual review, never cleared and never re-run automatically; this also means an
+ordinary crash needs a manual check (§4.4, §4.5, R1). The residual is reachable through the public
+`Database::rollback()` and `commit()` as well, not only through raw PDO code, and that route can be refused beforehand
+(§4.1, proposed). `down()` with a runaway `COMMIT` is in the outcome matrix and the block rule is one rule for both
+directions (§4.4, §4.5). Unconditional sentences that R1 contradicts are qualified, and the changelog draft names the
+limit (§8). The PostgreSQL capability flag cannot be overridden (§5), the SQLite pin stays (§8), and `--status` reads a
+running non-atomic attempt as `running` (§6).
+
 ## 1. The gap
 
 `MigrationManager::migrate()` runs a pending file as two separate steps, `up()` and then `recordMigration()`
@@ -55,9 +65,12 @@ On a driver with transactional DDL (PostgreSQL; see §5 for the others):
    - effects outside the transaction: other connections, `dblink` or foreign-table writes, files, HTTP, caches,
      anything the PHP code of `up()` does that is not a statement on the manager's connection;
    - anything a file commits itself (a runaway boundary, §4.1) and anything a file declares non-transactional.
-3. **The ledger and the intent record are the truth, never a guess.** After a crash, a lost connection or an unknown
-   `COMMIT` outcome the next run decides from the database (§4.4), under the runner lock. The manager never retries
-   a transaction itself (RZ-DB-RETRY already forbids it).
+3. **Decide from the database, never from a guess; when the database cannot say, stop.** After a crash, a lost
+   connection or an unknown `COMMIT` outcome the next run reads the ledger and the intent record under the runner lock
+   (§4.4). A ledger row with no record is applied. Anything else that a run left behind is a leftover record and is
+   **manual review**: the manager does not infer from a leftover record what was committed, because it cannot (R1), and
+   it never clears one or re-runs its file by itself. The manager never retries a transaction itself (RZ-DB-RETRY
+   already forbids it).
 4. **Never silently degraded.** A file that cannot run in a transaction runs outside one only because the file says
    so, and a recoverable record exists **before** it runs (§4.3). There is no global switch, no manager setter and no
    CLI flag that turns atomicity off. A driver without verified transactional DDL says so (§5).
@@ -69,11 +82,11 @@ On a driver with transactional DDL (PostgreSQL; see §5 for the others):
 
 | Event | Behaviour |
 |---|---|
-| a statement of `up()` throws | `ROLLBACK`; the manager checks the boundary witness (§4.2); exception propagates (CLI: `[FAIL]`, exit 1); ledger untouched; the intent record is removed; file stays pending |
+| a statement of `up()` throws | the manager checks the boundary witness first (§4.2). Boundary intact: `ROLLBACK`, and only after that rollback definitely happened the intent record is removed; the file stays pending. Boundary ended or connection gone: the record is left (`manual_review`, or `started`, which is manual review once the lock is gone). Exception propagates (CLI: `[FAIL]`, exit 1); ledger untouched |
 | ledger `INSERT` throws | same rollback; the file's effects are gone with it |
-| `COMMIT` throws, or the link dies mid-`COMMIT` | outcome unknown to the client; the next run reads the ledger and the intent record (§4.4); nothing is retried in-process |
+| `COMMIT` throws, or the link dies mid-`COMMIT` | outcome unknown to the client; the next run reads the ledger and the intent record (§4.4): a ledger row and no record is applied, a leftover record is manual review; nothing is retried in-process |
 | `down()` or ledger `DELETE` throws | `ROLLBACK`; the file stays applied and recorded; later files in the same rollback are not attempted |
-| retry | re-run `migrate`; a fixed file applies from a clean state. Edited-after-failure files have no checksum yet, so no drift error |
+| retry | after an in-process failure with an intact boundary: re-run `migrate`, a fixed file applies from a clean state, and an edited-after-failure file has no checksum yet, so no drift error. After a crash or a lost connection the file is manual review first (§4.4) |
 | rollback of several files | one transaction per file, reverse order; a failure stops the pass with earlier files undone and recorded as removed |
 | a file whose `up()` catches a failed statement and continues | on PostgreSQL the transaction is aborted after the failed statement (`25P02`). Wrap the statement in `Database::transaction()`, which nests as a savepoint |
 | manifest fast path (M4) | untouched: stored after the loop, cleared by `rollback()`/`reset()` |
@@ -91,7 +104,9 @@ file, or declare it non-transactional and batch it (§4.3).
 | `PDO::beginTransaction()` on the raw handle while the manager's transaction is open | **Yes**, PDO itself refuses ("already an active transaction") | mapped to a named refusal "opened its own transaction"; nothing committed |
 | `COMMIT` inside a `DO` block or a procedure called with `CALL` | **Yes**, the server refuses (`2D000 invalid transaction termination`, checked on PostgreSQL 16) | definite rollback |
 | an undeclared `CREATE INDEX CONCURRENTLY`, `VACUUM`, `CREATE DATABASE` and the like | **Yes**, the server refuses inside a transaction block (`25001`, checked for `VACUUM` and `CONCURRENTLY`) | definite rollback, mapped to a named refusal "declare `isTransactional(): false`" |
-| `COMMIT` / `ROLLBACK` sent by code the guard cannot see: `$schema->getDatabase()->getDBAdapter()->exec('COMMIT')`, dynamic driver calls | **No** | runaway boundary: §4.2 detects it, §4.4 survives a crash; what ran before the `COMMIT` is committed and cannot be promised undone |
+| an unbalanced `$schema->getDatabase()->commit()` or `->rollback()`: no `beginTransaction()` of the file's own before it, so it takes `Transaction`'s level below the manager's and ends the real PDO transaction (`Transaction.php:91-139`, level 1 to 0). This is Razy's **public** API; no statement string reaches the guard | **Yes, proposed, not built, not verified**: while a file runs, `Transaction::commit()` / `rollback()` would refuse (a `TransactionException` that names the file and the call) when they would take the level below the one the manager opened. A balanced `beginTransaction()` / `commit()` pair stays a savepoint (§6). No prototype exists; whether `Transaction` can carry such a floor without an API change is for PR 2 to prove | with the refusal: definite rollback, nothing committed. **Without it (today's code and any implementation that does not add it): the route is open**, and behaves like the two rows below (`commit()`: a runaway `COMMIT`; `rollback()`: R1) |
+| `COMMIT` sent by code the guard cannot see: `$schema->getDatabase()->getDBAdapter()->exec('COMMIT')`, dynamic driver calls | **No** | runaway boundary: §4.2 detects it while the connection lives, and the committed `in_transaction` marker survives a crash (§4.4); what ran before the `COMMIT` is committed and cannot be promised undone |
+| `ROLLBACK` sent by code the guard cannot see: `exec('ROLLBACK')` on the raw PDO handle (and, until the refusal above exists, the unbalanced public `rollback()`) | **No** (raw handle) | R1. While the connection lives, the witness catches it (`PDO::inTransaction()` is false) and the record goes to `manual_review`. If the connection is lost before the witness runs, the marker `UPDATE` has rolled back with the transaction, so the record reads `started`, exactly as after an ordinary crash. §4.4 treats every leftover `started` as manual review, so the file is never re-run automatically; the record cannot say whether later writes were committed |
 | a file that declares itself non-transactional | not applicable: the operation is outside a transaction by definition | the direct path of §4.3 |
 
 The statement guard is a best-effort refusal, not the safety net. It reads the first keyword of each statement
@@ -124,16 +139,20 @@ The record is created and altered only under the runner lock (§6). The atomic p
 
 `down()` is the same with `direction = down` and the ledger delete in step 5.
 
-Why this is decidable after any crash (§4.4): the marker `UPDATE` of step 2 is the first statement of the file's
-transaction, so any commit of file work, including a runaway `COMMIT`, commits `in_transaction` with it. If the
-transaction rolls back, or the session dies before commit and the server rolls it back, the record still says
-`started`. The witness of step 4 uses a server transaction id, not only `PDO::inTransaction()`, because
-`COMMIT; BEGIN` leaves PDO believing a transaction is open (verified on PostgreSQL 16: `inTransaction()` is true and
-`txid_current()` differs).
+What the record can and cannot say after a crash (§4.4): the marker `UPDATE` of step 2 is the first statement of the
+file's transaction, so a **commit** of file work, including a runaway `COMMIT`, commits `in_transaction` with it:
+that case is decidable. A **rollback** is not: if the transaction rolls back, or the session dies before commit and
+the server rolls it back, the record still says `started`, and a rollback the manager did not see (R1) followed by
+committed writes leaves the same `started`. So `started` after a lost run means only "the run did not finish"; it
+does not mean "nothing was committed", and §4.4 never reads it that way. The witness of step 4 uses a server
+transaction id, not only `PDO::inTransaction()`, because `COMMIT; BEGIN` leaves PDO believing a transaction is open
+(verified on PostgreSQL 16: `inTransaction()` is true and `txid_current()` differs).
 
 A failure handler that catches an exception first runs the same witness check. Only when the boundary is intact does
 it roll back, and only after a rollback that definitely happened does it delete the record. If the connection is
-gone it touches nothing: the record is already on disk.
+gone it touches nothing: the record is already on disk, and the next run treats it as manual review (§4.4). The same
+holds when the process is alive but the connection is lost: the handler has nothing to read the witness from, which
+gives the same result as a raw `ROLLBACK` followed by a crash.
 
 ### 4.3 Declared non-transactional files
 
@@ -155,32 +174,74 @@ run, and it never re-runs automatically.
 
 ### 4.4 Outcome matrix (what the next run finds, and decides)
 
-| Where the run ended | Ledger row | Record | Decision, under the runner lock |
-|---|---|---|---|
-| before step 1 | no | none | nothing happened |
-| atomic, anywhere before `COMMIT`; error, crash or lost connection | no | `started` | the server rolled everything back; the marker never committed; **delete the record, run the file normally** |
-| atomic, `COMMIT` outcome unknown (link died inside `COMMIT`) | no (rolled back) | `started` | same as the row above: read from the database, nothing guessed |
-| atomic, `COMMIT` outcome unknown (it did commit) | yes | none | applied; nothing to do |
-| atomic, a runaway `COMMIT`, process alive | no | `manual_review` (set in step 4) | blocked, §4.5 |
-| atomic, a runaway `COMMIT`, then a crash before step 4 | no | `in_transaction` | the marker committed with the runaway commit: blocked, §4.5 |
-| declared non-transactional, any failure or crash after step 1 | no | `started`, `atomic = false` | blocked, §4.5 |
-| declared, unknown outcome of the closing transaction of step 3 | yes, and the record gone | none | applied. The ledger insert and the record delete are one commit, so this is the only "yes" outcome |
-| declared, same unknown outcome, the commit did not happen | no | `started`, `atomic = false` | blocked, §4.5 |
-| `down()`, atomic, crash or lost connection | yes (unchanged) | `started`, `direction = down` | rolled back; delete the record, the file is still applied and the next rollback runs it |
-| `down()`, declared non-transactional, any failure after step 1 | yes (not yet removed) | `started`, `atomic = false`, `down` | blocked, §4.5 |
+The rule behind every row: **a ledger row with no record is applied, no ledger row and no record is pending, and
+every record that a run left behind is manual review.** The only record a run removes is its own, in the same commit
+as its ledger write, or after a rollback it saw definitely happen (§4.2). A later run, a status call and a crash
+recovery never remove a record and never re-run its file; only the operator does, with `--resolve` (§4.5).
+"Left behind" means: the runner lock of that scope is not held by the run that wrote it. While the lock is held,
+status reads `running` (§6).
 
-Residual, stated rather than hidden (risk R1): a file that **bypasses the guard**, sends a bare `ROLLBACK` (not a
-`COMMIT`) through the raw handle, then writes in autocommit, and whose process dies before the witness check of step
-4 can run, leaves `started` with partial committed work and no evidence. The next run would treat it as clean. It
-needs four conditions together and only arises from code that drives transactions by hand on the raw PDO handle,
-which §6 already refuses to support; with the process alive the same file is caught by step 4.
+| Where the run ended | Ledger row | Record | Decision of the next run, under the runner lock |
+|---|---|---|---|
+| before step 1 | no | none | nothing happened; pending |
+| atomic `up`, anywhere before `COMMIT`; error with a live connection and an intact boundary | no | none (removed by the failing run after a definite rollback) | pending; the file re-runs normally |
+| atomic `up`, anywhere before `COMMIT`; **crash or lost connection** | no | `started` | **manual review.** The server probably rolled everything back, but a leftover `started` also covers a rollback the manager did not see followed by committed writes (R1). The manager cannot tell the two apart, so it does not run the file |
+| atomic `up`, `COMMIT` outcome unknown (link died inside `COMMIT`), it did not commit | no | `started` | manual review, same as the row above |
+| atomic `up`, `COMMIT` outcome unknown, it did commit | yes | none | applied; nothing to do |
+| atomic `up`, a runaway `COMMIT`, process alive | no | `manual_review` (set in step 4) | blocked, §4.5 |
+| atomic `up`, a runaway `COMMIT`, then a crash before step 4 | no | `in_transaction` | the marker committed with the runaway commit: blocked, §4.5 |
+| atomic `up`, a bare `ROLLBACK` the manager did not see, then writes, process alive and connection alive | no | `manual_review` (set in step 4: `PDO::inTransaction()` is false) | blocked, §4.5. The later writes are committed |
+| atomic `up`, the same, then a crash or lost connection before step 4 (**R1**) | no | `started` | manual review, like any leftover `started`. The record does not say that the writes were committed |
+| declared non-transactional, any failure or crash after step 1 | no | `started`, `atomic = false` | blocked, §4.5 |
+| declared, unknown outcome of the closing transaction of step 3, it committed | yes, and the record gone | none | applied. The ledger insert and the record delete are one commit |
+| declared, same unknown outcome, it did not commit | no | `started`, `atomic = false` | blocked, §4.5 |
+| atomic `down`, error with a live connection and an intact boundary | yes (unchanged) | none (removed after a definite rollback) | still applied; the next rollback runs it |
+| atomic `down`, **crash or lost connection** | yes (unchanged) | `started`, `direction = down` | **manual review**, for the same reason as the `up` row: effects of `down()` may be partly committed if a boundary was ended unseen |
+| atomic `down`, a runaway `COMMIT`, process alive | yes (not yet removed) | `manual_review`, `down` (step 4) | blocked, §4.5. The part of `down()` before the `COMMIT` is committed while the row still says applied |
+| atomic `down`, a runaway `COMMIT`, then a crash before step 4 | yes (not yet removed) | `in_transaction`, `down` | blocked, §4.5. **The ledger row still exists here**, so the rule must not read "`in_transaction` with no ledger row" |
+| atomic `down`, a bare `ROLLBACK` the manager did not see, then writes, then a crash (**R1**, `down`) | yes | `started`, `down` | manual review, like any leftover `started` |
+| `down`, declared non-transactional, any failure after step 1 | yes (not yet removed) | `started`, `atomic = false`, `down` | blocked, §4.5 |
+
+What this rule does and does not do (maintainer ruling on R1): **it prevents a wrongful automatic re-run. It does not
+infer what was committed, and it cannot.** An ordinary crash of an atomic run, where the server rolled everything
+back and nothing is half-applied, also leaves `started` and also needs a manual check before the operator resolves
+it. That is the price of not guessing: a crash during a deploy costs one `--resolve` step (risk R10), and the
+manager will not offer to skip the check.
+
+**Residual R1, stated rather than hidden. Not fixed by this proposal, not claimed fixed anywhere, and open after the
+rule above.** Two routes lead to a rollback of the file's transaction that the manager did not issue:
+
+1. a bare `ROLLBACK` through the raw PDO handle, which cannot be refused beforehand;
+2. an unbalanced `$schema->getDatabase()->rollback()`, which is Razy's public API and can be refused beforehand
+   (§4.1, proposed).
+
+If, after that rollback, the file writes in autocommit and the connection or the process is lost before the witness
+check of step 4 can run, the record reads `started`. A lost connection with the process alive gives the same result as
+a dead process: the failure handler has no connection to read the witness from and touches nothing. With the
+conservative rule this is manual review, so the file is not re-run. What stays open is information, not a decision:
+the manager cannot tell the operator whether the later writes were committed, nor tell this state from an ordinary
+crash. While the connection survives to step 4 the witness catches both routes and says so (`manual_review`,
+"transaction boundary ended").
+
+What remains undetectable, in one list: (1) after a lost run, whether any work was committed, when the record reads
+`started` (`up` and `down`, atomic); (2) effects outside the transaction (§2.2). A `COMMIT` that committed with its
+acknowledgement lost is not in this list: the ledger row decides it.
 
 ### 4.5 The manual-review state
 
-A record in `manual_review`, a record in `in_transaction` with no ledger row, or any record with `atomic = false`
-**blocks automatic runs for its scope**: `migrate()`, `rollback()` and `reset()` refuse to start with a message that
-names the files and says "manual review". There is no flag that skips the block; `--force` keeps meaning "proceed
-despite checksum drift" and does not touch it.
+**Block rule, one rule for both directions.** A scope is blocked, and `migrate()`, `rollback()` and `reset()` refuse
+to start with a message that names the files and says "manual review", when it holds any of:
+
+- a record in `manual_review`;
+- **any committed record in `in_transaction`, `up` or `down`, with or without a ledger row**. A committed
+  `in_transaction` record is never legitimate: the clean path deletes it in the same commit as the ledger write
+  (step 5), so one that is visible to another session means a boundary ended under the manager;
+- any record in `started` once the runner lock of the scope is not held by the run that wrote it (the conservative
+  rule of §4.4);
+- any record with `atomic = false`.
+
+The block does not look at the ledger. There is no flag that skips it; `--force` keeps meaning "proceed despite
+checksum drift" and does not touch it.
 
 The way out is a verb that states the **end state of the file** and runs under the runner lock for one explicit module
 (never in a bulk pass, never from an unnamed run):
@@ -203,14 +264,18 @@ file is plainly pending and re-runs.
 
 | Driver | `Driver::supportsTransactionalDdl()` | Phase 1 behaviour |
 |---|---|---|
-| PostgreSQL | `true` | contract §2 and the protocol of §4 apply. Verified on PostgreSQL 16 by the tests of §10 |
+| PostgreSQL | `true`, **not overridable**: the method on `Driver\PostgreSQL` is `final` | contract §2 and the protocol of §4 apply. Verified on PostgreSQL 16 by the tests of §10. A subclass of the PostgreSQL driver cannot return `false`: that would be a global off switch in code, with no per-file declaration and no record, which §2.4 rules out. The only way to run a file non-atomically is the per-file declaration of §4.3 |
 | MySQL / MariaDB | `false` | **No claim is made. Not verified: no MySQL or MariaDB server was available, and nothing in this proposal or its tests ran against either.** The vendors document that most DDL statements commit implicitly, which is why a wrapper is not attempted here. Behaviour is unchanged from today: no wrapper, no intent record, no `atomic` value. A later proposal needs its own run on each server |
-| SQLite | `false` | **Not enabled in phase 1.** SQLite does support transactional DDL, so this is a scope decision, not a limit. Phase 1 leaves SQLite exactly as it behaves today (the characterisation test `testTodaySqliteIsAlsoNotAtomicAndStaysPending` pins it): no wrapper, no intent record, no `atomic` value. Enabling it needs the §4 protocol proved against SQLite's own locking (its lock is a file lock, and the transaction-id witness has no SQLite equivalent), as a separate change |
-| custom `Driver` subclass | `false` by default | opt in by overriding; unchanged until then |
+| SQLite | `false` | **Not enabled in phase 1.** SQLite does support transactional DDL, so this is a scope decision, not a limit. Phase 1 leaves SQLite exactly as it behaves today (the characterisation test `testTodaySqliteIsAlsoNotAtomicAndStaysPending` pins it, and **it stays after PR 2**, §8): no wrapper, no intent record, no `atomic` value. Enabling it needs the §4 protocol proved against SQLite's own locking (its lock is a file lock, and the transaction-id witness has no SQLite equivalent), as a separate change |
+| custom `Driver` subclass (not a PostgreSQL subclass) | `false` by default | opt in by overriding, which turns the protocol **on** for that driver after its own verification; unchanged until then. Opting in is a decision of the driver's author, never a way to turn atomicity off for PostgreSQL |
 
-On a driver with the flag `false` the manager behaves exactly as it does today, so `isTransactional()` is read but
-has no effect, and the CLI prints `[atomicity not enabled for this driver]` per module so nothing is presented as
-atomic.
+On a driver with the flag `false` the manager **applies and rolls back files exactly as it does today**, so
+`isTransactional()` is read but has no effect, there is no intent record and no `atomic` value, and the CLI prints
+`[atomicity not enabled for this driver]` per module so nothing is presented as atomic. The status changes of PR 1 are
+**not** per driver and are not "as today" on any driver: the read-only status paths (no `ensureTrackingTable()`),
+the `state` and `atomic` keys, the exit codes of §7 (drift, manual review and indeterminate failure exit 1, `--check`
+exits 2 for pending files) and the dropped `[OK]` line apply to every driver. On a driver without the capability
+`state` is `applied` or `pending` only and `atomic` is `null`.
 
 ## 6. Locks, status and nesting
 
@@ -225,37 +290,44 @@ rollback-before-unlock stays as a backstop and should not fire on the atomic pat
 
 | Operation | Writes | Lock |
 |---|---|---|
-| `migrate()`, `rollback()`, `reset()` | ledger, intent records, tracking-table DDL (`ensureTrackingTable()`), recovery of §4.4 | the runner lock for the scope, held for the whole pass |
+| `migrate()`, `rollback()`, `reset()` | ledger, intent records the run itself owns, tracking-table DDL (`ensureTrackingTable()`); reads the block check of §4.5 and writes no leftover | the runner lock for the scope, held for the whole pass |
 | `--resolve` | ledger and one record, one transaction | the runner lock, explicit module |
 | `getStatus()`, `verifyChecksums()`, `getApplied()`, `getPending()`, CLI `--status` | **nothing** | none |
 
 `--status` **never modifies a table without a lock, and in fact never modifies one at all.** The read paths no longer
 call `ensureTrackingTable()`; a missing ledger, meta or attempts table reads as "empty" (every file pending, no
-record), and the first locked run creates them. A transition of the intent record (the auto-clear of a `started`
-record, the flip to `manual_review`, a resolve) is a write and happens only inside the closure of
-`withRunnerLock()`: the code that writes records goes through one private method that asserts the lock is held by this
+record), and the first locked run creates them. A transition of the intent record (the flip to `manual_review`, a
+resolve; there is no auto-clear of a leftover) is a write and happens only inside the closure of `withRunnerLock()`: the code that writes records goes through one private method that asserts the lock is held by this
 session, so a future caller cannot reach it from a status path. If the lock is held elsewhere the transition is
 refused with the existing lock-timeout error and the record is untouched
-(`testContractAnInterruptedRecordIsOnlyClearedWhileHoldingTheRunnerLock`).
+(`testContractALeftoverRecordIsNeverClearedAutomaticallyAndReadsRunningOnlyWhileTheLockIsHeld`).
 
 Status derives what it shows in memory, from reads only:
 
-- a `started` atomic record while the runner lock of that scope is held by another session reads as `running`. The
-  probe is a read-only query on `pg_locks` for the advisory lock's two keys (`MigrationLock::postgresKeyPair()`),
-  verified on PostgreSQL 16 including negative keys;
-- a `started` atomic record with the lock free reads as `pending` (or `applied` for a `down` record): nothing was
-  committed, the next run clears it;
-- a `manual_review` record, an `in_transaction` record, or any non-atomic record reads as `manual_review`.
+- a `started` record, atomic or not, `up` or `down`, while the runner lock of that scope is held by another session
+  reads as `running`: a run is in flight. The probe is a read-only query on `pg_locks` for the advisory lock's two keys
+  (`MigrationLock::postgresKeyPair()`), verified on PostgreSQL 16 including negative keys. The probe sees that the
+  lock is held, not by whom: a second runner that is at that moment only reading the block (§4.5) also makes it read
+  `running` for a moment;
+- a `started` record with the lock **free** reads as `manual_review`, for every direction and mode: the run that wrote
+  it is gone and the manager does not guess what it committed (§4.4);
+- a `manual_review` record or any committed `in_transaction` record reads as `manual_review` whether or not the lock
+  is held (such a record is never part of a healthy run, §4.5).
+
+A healthy declared file that is still running (a long `CREATE INDEX CONCURRENTLY`) therefore reads `running` while the
+lock is held, as an atomic file does, and `--status` exits 0 for it; the same file after a crash reads `manual_review`
+and exits 1. `--status` never clears anything.
 
 **The file's own transaction.**
 
 | What `up()` does | Result |
 |---|---|
 | nothing special | runs inside the manager's transaction |
-| `Database::beginTransaction()` / `commit()` / `rollback()`, or `Database::transaction()` | nests as a savepoint (`Transaction` already does this); rolled back with the file |
+| a **balanced** `Database::beginTransaction()` ... `commit()` / `rollback()` pair, or `Database::transaction()` | nests as a savepoint (`Transaction` already does this); rolled back with the file |
+| an **unbalanced** `Database::commit()` or `rollback()` (no `beginTransaction()` of the file's own before it) | not a savepoint: it takes the level below the manager's and ends the real transaction (`Transaction.php:91-139`). Refused before it takes effect **if the refusal proposed in §4.1 is adopted**; otherwise it behaves as a runaway `COMMIT`, or as R1 for `rollback()` |
 | `PDO::beginTransaction()` directly | **refused**: `DatabaseException` "opened its own transaction", before anything is committed or recorded |
 | raw `COMMIT`, `ROLLBACK` or `BEGIN` through `raw()` | refused by the statement guard **before it is sent** (§4.1); the file rolls back with its earlier statements |
-| the same through the raw PDO handle | cannot be refused beforehand: detected by the witness (§4.2), the file is never recorded, and a record in `manual_review` survives a crash (§4.4) |
+| the same through the raw PDO handle | cannot be refused beforehand. `COMMIT`: detected by the witness (§4.2) while the connection lives, the file is never recorded, and the committed marker makes a crash decidable (§4.4). `ROLLBACK`: detected by the witness while the connection lives; after a lost connection it is a leftover `started`, which is manual review (R1, §4.4) |
 
 ## 7. Status and exit codes
 
@@ -270,11 +342,11 @@ Ledger gains one column, `atomic SMALLINT NULL` (`1` committed in one transactio
 `NULL` unknown). There is no `state` column in the ledger: in-flight and blocked states live only in the intent
 record, so `getAppliedWithChecksum()`, `getApplied()`, `getPending()` and `verifyChecksums()` need no filter.
 
-`migrate <dist> --status` exit codes (**staged**, ruling of the Chief):
+`migrate <dist> --status` exit codes (**staged**, maintainer ruling):
 
 | Exit | Meaning |
 |---|---|
-| 1 | checksum drift; a file in `manual_review`; an indeterminate failure (the database or a module's config cannot be read, the intent table cannot be read, the lock probe fails). **Highest priority** |
+| 1 | checksum drift; a file in `manual_review` (including every leftover `started` record with the lock free, §6); an indeterminate failure (the database or a module's config cannot be read, the intent table cannot be read, the lock probe fails). **Highest priority** |
 | 2 | only with `--check`: no condition of exit 1, and at least one file pending or running |
 | 0 | everything else, including **plain `--status` with pending files** (informational mode, unchanged), and `--check` with nothing pending |
 
@@ -293,7 +365,7 @@ compatibility decision, notice period and changelog entry. This proposal schedul
 
 | Release | Behaviour |
 |---|---|
-| N | Atomic by default on PostgreSQL. `Migration::isTransactional()` permanent. Intent record, manual-review state and the `--resolve` verbs. `--check` added; drift, manual review and indeterminate failure exit 1. `getStatus()` rows gain `state` and `atomic`; status paths no longer write. Raw `PDO::beginTransaction()` in a migration refused. **No global off switch of any kind: no flag, no setter, no config key** |
+| N | Atomic by default on PostgreSQL. `Migration::isTransactional()` permanent. Intent record, manual-review state and the `--resolve` verbs. `--check` added; drift, manual review and indeterminate failure exit 1. `getStatus()` rows gain `state` and `atomic`; status paths no longer write. Raw `PDO::beginTransaction()` in a migration refused. Every leftover intent record is manual review (§4.4) **No global off switch of any kind: no flag, no setter, no config key** |
 | later | nothing scheduled for the exit-code default (§7) |
 
 Pull requests, each small and reviewed on its own; the first implementation is PR 2 and does not merge without
@@ -301,9 +373,12 @@ everything in it:
 
 1. Read-only status paths (no `ensureTrackingTable()` on reads), the `state` and `atomic` keys, the CLI exit codes
    and `--check`, ledger column `atomic`. No behaviour change for applying files.
-2. `Driver::supportsTransactionalDdl()`, `Migration::isTransactional()`, the intent table, the statement guard, the
-   transaction witness, `applyFile()` / `inFileTransaction()` on PostgreSQL for `up`, recovery under the lock, the
-   manual-review block and the `--resolve` verbs, the contract tests unskipped, the characterisation tests deleted.
+2. `Driver::supportsTransactionalDdl()` (`final` on the PostgreSQL driver), `Migration::isTransactional()`, the intent
+   table, the statement guard, the refusal of an unbalanced public `commit()` / `rollback()` if the maintainer adopts
+   it (§4.1), the transaction witness, `applyFile()` / `inFileTransaction()` on PostgreSQL for `up`, the
+   manual-review block (read, never clear) and the `--resolve` verbs, the contract tests unskipped. The three
+   PostgreSQL characterisation tests are replaced by their contract counterparts; **`testTodaySqliteIsAlsoNotAtomicAndStaysPending`
+   is kept**, because it is the guard that "not enabled" for SQLite stays true.
 3. `rollbackMigrations()` on the same machinery (`down` records); the `25001` and `2D000` mappings.
 4. The advisory lint (static scan of `SchemaBuilder::raw()` literals for declared-only statements, warning only).
 
@@ -317,15 +392,22 @@ unshipped behaviour):
 > session-level locks and anything outside the database are not. **A migration that issues `CREATE INDEX
 > CONCURRENTLY`, `VACUUM` or another statement PostgreSQL refuses inside a transaction must declare
 > `public function isTransactional(): bool { return false; }`; there is no global switch.** A declared file is
-> recorded in `razy_migration_attempts` before it runs; if it, or any file whose transaction boundary the migration
-> itself ended, is interrupted, the run stops with "manual review" until an operator states the file's end state with
-> `migrate <dist> <module> --resolve=<file>:applied|not-applied`. **A migration that opens its own transaction with
-> `PDO::beginTransaction()` is refused; use `Database::beginTransaction()` or `Database::transaction()`, which nest
-> as savepoints.** `getStatus()` rows gain `state` and `atomic`, and `getStatus()`, `verifyChecksums()` and
-> `migrate --status` no longer create or alter tables. `migrate --status` exits 1 for drift, a file needing manual
-> review or an indeterminate failure, and takes `--check` (exit 2 when files are pending); plain `--status` with
-> pending files still exits 0. MySQL, MariaDB and SQLite behave exactly as before; atomicity is not enabled for them
-> and was not verified on MySQL or MariaDB.
+> recorded in `razy_migration_attempts` before it runs. **If any run is interrupted (a crash, a killed process, a lost
+> database connection) or a migration ends its own transaction, the file is not retried: the run stops with "manual
+> review" until an operator states the file's end state with `migrate <dist> <module> --resolve=<file>:applied|not-applied`.
+> This includes an ordinary crash where nothing was committed: Razy cannot tell it from a crash after committed work, so
+> it does not guess, and a crash during a deploy now needs that one manual step.** **Known limit, not fixed:** a
+> migration that ends the transaction with a bare `ROLLBACK` (raw PDO handle) and then writes can, if the connection
+> is lost before Razy checks, leave committed work behind that the record does not show; the file is blocked for
+> review, but nothing tells the operator whether the later writes were committed, so check the database. **A
+> migration that opens its own transaction with `PDO::beginTransaction()` is refused; use
+> `Database::beginTransaction()` or `Database::transaction()`, which nest as savepoints. [If the maintainer adopts the
+> refusal of §4.1:] a `Database::commit()` or `Database::rollback()` without its own `beginTransaction()` before it
+> is refused too.** `getStatus()` rows gain `state` and `atomic`, and `getStatus()`, `verifyChecksums()` and
+> `migrate --status` no longer create or alter tables, on every driver. `migrate --status` exits 1 for drift, a file
+> needing manual review or an indeterminate failure, and takes `--check` (exit 2 when files are pending); plain
+> `--status` with pending files still exits 0. MySQL, MariaDB and SQLite apply and roll back files exactly as before
+> (the status changes above still apply); atomicity is not enabled for them and was not verified on MySQL or MariaDB.
 
 ## 9. Implementation sketch (not the implementation)
 
@@ -333,8 +415,8 @@ All names are in `src/library/Razy/Database/MigrationManager.php` unless noted; 
 
 | Function | Change |
 |---|---|
-| `migrate()` `:445` | under the lock, before the loop: `recoverAttempts()`; refuse when a blocking record exists; in the loop replace `up()` + `recordMigration()` with `applyFile($name, $batch, $path, $migration)` |
-| `recoverAttempts()` *(new)* | the decisions of §4.4 for this scope, only called with the lock held (asserted); deletes clean `started` atomic records, leaves blocking ones |
+| `migrate()` `:445` | under the lock, before the loop: `assertNoBlockingAttempts()`; refuse when a blocking record exists; in the loop replace `up()` + `recordMigration()` with `applyFile($name, $batch, $path, $migration)` |
+| `assertNoBlockingAttempts()` *(new)* | the block rule of §4.5 for this scope, only called with the lock held (asserted); **reads, never deletes**: any leftover record refuses the run with the files named |
 | `applyFile()` *(new)* | `supportsTransactionalDdl() && isTransactional()` → `inFileTransaction()`; declared non-transactional → the direct path of §4.3; other drivers → today's code |
 | `inFileTransaction()` *(new)* | steps 1-6 of §4.2: record, `Database::beginTransaction()` (so savepoints and `SchemaBuilder::run()`'s `inTransaction()` check keep working), marker, run, witness, ledger write plus record delete, `commit()`; on `Throwable`, witness first, then roll back only an intact boundary, `clearStatementPool()`, delete the record only after a definite rollback; map `PDOException` "already an active transaction", `25001`, `2D000` to named refusals |
 | `StatementGuard` *(new, one concern, small)* | first-keyword scan of §4.1, applied on the `SchemaBuilder::raw()` and `Database` statement path for the duration of a file |
@@ -343,9 +425,10 @@ All names are in `src/library/Razy/Database/MigrationManager.php` unless noted; 
 | `getStatus()` `:590`, `verifyChecksums()` `:361`, `getApplied()` `:318` | no `ensureTrackingTable()`; a missing table reads as empty; `getStatus()` adds `state`, `atomic` and the in-memory derivation of §6 |
 | `resolveAttempt()` *(new)* | the two end states of §4.5, under the lock |
 | `Migration.php` | `isTransactional(): bool` returning `true` |
-| `Driver.php` | `supportsTransactionalDdl(): bool` returning `false`; `Driver/PostgreSQL.php` overrides to `true` |
+| `Driver.php` | `supportsTransactionalDdl(): bool` returning `false`; `Driver/PostgreSQL.php` overrides it as **`final`** returning `true`, so a subclass of that driver cannot switch atomicity off (§5) |
+| `Transaction.php` | PR 2, only if the refusal of §4.1 is adopted: an internal floor set by the manager while a file runs; `commit()` / `rollback()` that would take the level below it throw `TransactionException` |
 | `MigrationLock.php` | an `isHeldBySession()` check for the assertion above; no other change |
-| `src/system/terminal/migrate.inc.php` `:192` | `$renderStatus` returns drift, manual-review and pending counts; exit codes of §7; `--check`, `--resolve`; `[atomicity not enabled for this driver]` line; drop the `[OK]` line in status mode |
+| `src/system/terminal/migrate.inc.php` `:192` | `$renderStatus` returns drift, manual-review and pending counts (every leftover `started` with the lock free counts as manual review); exit codes of §7; `--check`, `--resolve`; `[atomicity not enabled for this driver]` line; drop the `[OK]` line in status mode |
 
 ### Prototype evidence
 
@@ -367,15 +450,19 @@ directly on PostgreSQL 16, with a script that touched nothing but a database it 
 - `COMMIT` inside a `DO` block or a `CALL`ed procedure in a transaction block fails with `2D000`; `VACUUM` fails
   with `25001`.
 
-The 22 contract tests of this revision (11 carried over from revision 1 and adjusted, 11 new) have **not** been run
-against an implementation; they were run only against the current code, where each fails on a `CONTRACT:` assertion (§10). That they pass against a
-correct implementation is unverified until PR 2.
+The 28 contract tests of this revision (22 of revision 2, four of them rewritten for the conservative rule, and 6 new)
+have **not** been run against an implementation; they were run only against the current code, where each fails on a
+`CONTRACT:` assertion or on "was expected to fail" (§10). That they pass against a correct implementation is
+unverified until PR 2. Revision 3 added no prototype either. The mechanisms it relies on were checked on PostgreSQL 16
+by hand-driven tests in the normal suite (§10, "Mechanism tests"): an unbalanced public `Database::rollback()` and a
+raw `ROLLBACK` both end the transaction and leave a rolled-back marker (`started`) with later writes committed; an
+unbalanced public `Database::commit()` commits the marker (`in_transaction`).
 
 ### Risks
 
 | # | Risk | Mitigation |
 |---|---|---|
-| R1 | A boundary the guard cannot see (raw PDO `COMMIT` / `ROLLBACK`). `COMMIT`: the work before it is committed; detected in-process and by the committed marker after a crash. Residual: a bare `ROLLBACK` through the raw handle plus later autocommit writes plus a crash before the witness runs (§4.4) | statement guard, transaction-id witness, independent record, manual review; the residual needs four conditions and code that drives transactions by hand; documented in the changelog |
+| R1 | **Open, contained, not fixed.** A transaction boundary the guard cannot see. `COMMIT` (raw handle, or an unbalanced public `Database::commit()`): the work before it is committed; detected while the connection lives and decidable after a crash through the committed marker. `ROLLBACK` (raw handle, or an unbalanced public `Database::rollback()`) followed by committed writes and a lost connection or process before the witness runs: the record reads `started`, which is also what an ordinary crash leaves (§4.4) | statement guard, transaction-id witness, independent record, **every leftover `started` is manual review and never re-run automatically** (maintainer ruling), refusal of the public route proposed in §4.1, the limit named in the changelog draft (§8). What is **not** mitigated: the manager cannot say what was committed, and cannot tell this state from an ordinary crash, so the operator verifies |
 | R2 | Authors whose files catch a failed statement and carry on | PostgreSQL aborts the transaction (`25P02`); document the savepoint pattern (§3) |
 | R3 | Lock duration: a long file holds its locks to commit | document; split backfills; consider `SET LOCAL lock_timeout` per file later |
 | R4 | Statement pool and plan cache after a rolled-back DDL | `clearStatementPool()` after a rollback, as `migrate()` already does before the loop |
@@ -384,7 +471,7 @@ correct implementation is unverified until PR 2.
 | R7 | Existing third-party files with `CONCURRENTLY` or `VACUUM` start failing after the upgrade | the `25001` mapping names the file and the fix; nothing is recorded; changelog says check before upgrading; the lint is a follow-up |
 | R8 | An author who relied on "partial progress survives a failure" (resumable backfills) | declare `isTransactional(): false`; the record makes the resume an explicit operator step |
 | R9 | `Database` and `Transaction` track the nesting level themselves | always go through `Database::beginTransaction()`; reset with `resetAfterPdoRollback` if PDO's state diverges (asserted by `testContractADirectPdoCommitIsDetected...`) |
-| R10 | A blocked scope is an outage for that module's deploys | the block is by design; PR 2 ships the `--resolve` verbs with it; status says which files and why |
+| R10 | A blocked scope is an outage for that module's deploys. Under the conservative rule it also follows an **ordinary crash** where nothing was committed | the block is by design; PR 2 ships the `--resolve` verbs with it; status says which files and why. The cost is one explicit `--resolve=<file>:not-applied` after the operator has looked, never a silent re-run |
 | R11 | An extra autocommit write per file (record) and an extra read (`txid_current()`) | measured to be negligible next to the DDL; the record also makes `running` observable |
 | R12 | `pg_locks` probe for `running` needs read access to `pg_locks` (granted to every role by default) | if the probe fails, status reports an indeterminate failure (exit 1), never a guess |
 
@@ -397,49 +484,75 @@ create for the run and drop at the end:
   exists, when `current_database()` is not that name, or when an object named like a fixture (`razy_migrations`,
   `razy_migration_attempts`, `rz_demo_a`, `rz_demo_b`) is already in it. They abort; they never drop to make room;
 - the only drop is `DROP DATABASE` of a name that matches the generated pattern, after the tool created it. There is
-  no fixed-name `DROP` or `DELETE`;
+  no fixed-name `DROP` or `DELETE`. `DROP DATABASE ... WITH (FORCE)` needs **PostgreSQL 13 or later**; both tools check
+  `server_version_num` before they create anything (the PHPUnit class skips, the script exits 2);
 - the pre-existing database in `RAZY_TEST_PGSQL_DB` is connected to only to run `CREATE DATABASE` / `DROP DATABASE`.
   The role needs `CREATEDB`; without it the PHPUnit class skips and the script exits 2 with a message;
 - configuration is read with strict patterns (host, port, user, database name) and a value that does not match is
-  refused without being printed. The script passes values over stdin to a JSON data file read by a static config; no
-  value is interpolated into shell-generated PHP source;
+  refused without being printed. The script passes values over stdin to a JSON data file read by a static config. **No
+  value, and no SQL, is part of shell-generated PHP source: the migration files of the script are fixed quoted
+  heredocs**;
 - messages never carry host, port, user, password or DSN: `Database::connectWithDriver()` already swallows driver
-  exceptions, the PHPUnit helpers fail with a fixed text, the script's `psql` errors are discarded and its CLI output
-  is whitelisted line by line.
+  exceptions, the PHPUnit helpers fail with a fixed text (including the check that the connection is the isolated
+  database, which is a boolean assertion so that PHPUnit does not print the actual name), the script's `psql` errors
+  are discarded and its CLI output is whitelisted line by line.
 
 Runs (all on PostgreSQL 16, throwaway server):
 
 | Run | Command | Expected |
 |---|---|---|
-| normal suite | `RAZY_TEST_PGSQL_HOST=... vendor/bin/phpunit tests/MigrationAtomicityTest.php` | the 4 `testToday*` pass, the 22 contract tests skip |
-| opt-in contract | `RAZY_RZ_G1_CONTRACT=1 ... phpunit tests/MigrationAtomicityTest.php` | **22 expected failures** on the current code, each on a `CONTRACT:` assertion or "was expected to fail"; 0 after PR 2 |
+| normal suite | `RAZY_TEST_PGSQL_HOST=... vendor/bin/phpunit tests/MigrationAtomicityTest.php` | the 4 `testToday*` and the 4 mechanism tests pass, the 28 contract tests skip |
+| opt-in contract | `RAZY_RZ_G1_CONTRACT=1 ... phpunit tests/MigrationAtomicityTest.php` | **28 expected failures** on the current code, each on a `CONTRACT:` assertion or "was expected to fail"; 0 after PR 2 |
 | CLI script, observation | `RAZY_PHAR=... RAZY_TEST_PGSQL_HOST=... tests/repro/migration-status-exit.sh` | prints, exits 0 |
 | CLI script, contract | the same with `RAZY_RZ_G1_CONTRACT=1` | **5 expected failures** today (`CONTRACT FAILED` lines), exit 1; none after PR 2 |
 | migration area | `MigrationLockTest`, `MigrationTest`, `MigrationGovernanceTest`, `MigrateCommandTest` | green, unchanged |
 
-Contract tests and the clause each pins:
+Mechanism tests (normal suite, pass today). They drive §4.2 steps 1-2 by hand with Razy's public API and assert what
+is true **today** about the residual. **They are not evidence that R1 is fixed, and they must be changed on purpose by
+any change that lets the manager tell R1 from an ordinary crash:**
+
+| Test | What it pins |
+|---|---|
+| `testKnownResidualR1ARawRollbackThenAWriteThenALostConnectionLeavesStartedWithCommittedWork` | raw `ROLLBACK`, then an autocommit write, then a lost connection: the record reads `started` and the write is committed |
+| `testKnownResidualR1BAnUnbalancedPublicRollbackThenAWriteThenALostConnectionLeavesTheSameRecord` | the same through the public `Database::rollback()`: it ends the real transaction (`PDO::inTransaction()` false), same record, same committed write |
+| `testKnownResidualR1CAnOrdinaryCrashLeavesTheSameRecordAsR1` | a crash with nothing committed leaves the identical record: the record alone cannot tell the two apart |
+| `testMechanismAnUnbalancedPublicCommitCommitsTheInTransactionMarker` | the unbalanced public `commit()` commits the marker (`in_transaction`); this is the decidable half, not a residual |
+
+Contract tests and the clause each pins (28):
 
 | Contract clause | Tests |
 |---|---|
 | §2.1, §2.2 all or nothing; complete rollback = plain pending | `AFailingSecondStatement...`, `ALedgerWriteFailure...`, `AFailingDown...`, `ALedgerDeleteFailure...`, `EarlierFilesStayApplied...`, `AnUncommittedFileIsInvisible...`, `ABalancedInnerTransaction...` |
 | §4.1 refused beforehand | `ATransactionControlStatementIsRefusedBeforeItIsSent`, `AFileThatOpensItsOwnPdoTransaction...`, `AnUndeclaredNonTransactionalStatement...` |
+| §4.1 public-API route, **proposed** refusal (a maintainer who rejects the refusal replaces these two by the alive-witness cases below) | `ProposedAnUnbalancedPublicCommitIsRefused...`, `ProposedAnUnbalancedPublicRollbackIsRefused...` |
 | §4.2 independent record, committed before the work, removed with the ledger row | `AnIntentRecordIsCommittedBeforeTheFileRuns...` |
-| §4.2 witness: runaway `COMMIT`, `COMMIT; BEGIN` | `ADirectPdoCommitIsDetected...`, `ACommitThatReopensATransactionIsStillDetected` |
+| §4.2 witness: runaway `COMMIT`, `COMMIT; BEGIN`, raw `ROLLBACK` (connection alive) | `ADirectPdoCommitIsDetected...`, `ACommitThatReopensATransactionIsStillDetected`, `ARawRollbackThenAWriteIsDetectedWhileTheConnectionLives` |
 | §4.3 declared file visible, recorded before it runs | `ADeclaredNonTransactionalFileRunsOutside...` |
-| §4.4 `up`: connection lost mid-file, atomic and declared; after a runaway commit; during `COMMIT` | `ALostConnectionDuringAnAtomicFile...`, `...DeclaredNonTransactionalFileRequiresManualReview`, `ALostConnectionAfterARunawayCommit...`, `AConnectionLostDuringCommit...` |
-| §4.4 `down`: connection lost, atomic and declared | `ALostConnectionDuringDown...`, `AnInterruptedNonTransactionalDown...` |
-| §4.5 block until resolved | the `manual review` assertions of the tests above |
-| §6 status writes nothing; transitions need the lock; `running` | `StatusNeverModifiesTheDatabase`, `AnInterruptedRecordIsOnlyClearedWhileHoldingTheRunnerLock` |
+| §4.4 `up`, connection lost: atomic (blocked, not re-run), declared, after a runaway commit, during `COMMIT`, after a raw `ROLLBACK` plus a write (R1, **still open**: blocked, not diagnosed) | `ALostConnectionDuringAnAtomicFileIsManualReview...`, `...DeclaredNonTransactionalFileRequiresManualReview`, `ALostConnectionAfterARunawayCommit...`, `AConnectionLostDuringCommitWithNoLedgerRow...`, `ARawRollbackThenAWriteThenALostConnectionIsBlocked...` |
+| §4.4 `down`: connection lost (blocked), declared, runaway `COMMIT` alive, runaway `COMMIT` then a crash with the ledger row still present | `ALostConnectionDuringDownIsManualReview...`, `AnInterruptedNonTransactionalDown...`, `ADirectPdoCommitDuringDown...`, `ALostConnectionAfterARunawayCommitDuringDown...` |
+| §4.5 block until resolved; any committed `in_transaction` blocks in both directions | the `manual review` assertions of the tests above |
+| §6 status writes nothing; a leftover is never cleared; `running` only while the lock is held | `StatusNeverModifiesTheDatabase`, `ALeftoverRecordIsNeverClearedAutomaticallyAndReadsRunningOnlyWhileTheLockIsHeld` |
 | §7 exit codes | CLI script scenarios 1 (pending: plain 0, `--check` exactly 2, apply non-zero), 2 (manual review: 1), 3 (drift plus pending: 1) |
 
 Tests added with the PRs, not yet written (they need the implementation): the `--resolve` verbs (all four end states,
-refusal without an explicit module, refusal while the lock is held); the statement guard against a table of
-statements (comments, quotes, dollar-quoted bodies, multi-statement strings); `getStatus()` on a driver without the
-capability (unchanged output, no attempts table); driver-double tests for the capability flag.
+refusal without an explicit module, refusal while the lock is held); **a known-limit test for R1 against the manager
+(PR 2), named as a limit and asserting that raw `ROLLBACK`, a write and a lost connection give the same record, the
+same `manual_review` status and the same message as an ordinary crash, so that no later change can report R1 as
+closed without changing it**; the statement guard against a table of statements (comments, quotes, dollar-quoted
+bodies, multi-statement strings); `getStatus()` on a driver without the capability (unchanged apply behaviour, status
+keys of §5, no attempts table); a driver-double test that a subclass of the PostgreSQL driver cannot override
+`supportsTransactionalDdl()`.
 
 Known gaps in the plan: a `COMMIT` that committed on the server while its acknowledgement was lost cannot be forced
 deterministically; it is covered by the decision table (ledger row present and no record), and the opposite outcome by
-`AConnectionLostDuringCommit...`. Nothing ran on MySQL, MariaDB or SQLite beyond the SQLite characterisation test.
+`AConnectionLostDuringCommit...`. A crash of the PHP process itself (as opposed to a killed backend) is simulated by
+ending the backend from a peer session; the proposal treats both the same, because the failure handler touches
+nothing once it has no connection. Nothing ran on MySQL, MariaDB or SQLite beyond the SQLite characterisation test.
+
+CI: the PostgreSQL job of the project's workflow filters its test run by class name
+(`ParameterBindingTest|SchemaPostgresLiveTest|DatabaseReconnectTest|MigrationLockTest`), so `MigrationAtomicityTest`
+does not run against a server in CI today and its four PostgreSQL characterisation and four mechanism tests skip
+there. Adding the class to that filter is a workflow change that belongs to PR 1 and is **not made here**.
 
 ## 11. Open decisions
 
@@ -449,9 +562,19 @@ deterministically; it is covered by the decision table (ledger row present and n
    block is per scope; the operator resolves first).
 3. Whether the record should also be written on a separate connection. Recommended: no. The runner holds no
    transaction when it writes it, a second connection adds no crash safety, and it adds a connection per run.
+4. Whether to adopt the refusal of an unbalanced public `Database::commit()` / `rollback()` while a file runs
+   (§4.1). Recommended: yes; it removes the public-API route to a runaway `COMMIT` and to R1, and it needs a change
+   inside `Transaction`. Without it the route stays open and only the witness and the conservative rule cover it.
+5. Whether a custom `Driver` subclass may opt in to the protocol by overriding `supportsTransactionalDdl()` (§5).
+   Kept in this text. Alternative: make the base method `final` as well and select drivers from a fixed list, which
+   removes the opt-in until a driver is verified in the framework itself.
+6. Whether the failing run's **own** removal of its record after a rollback it saw definitely happen (§4.2, §4.4)
+   stays. This text keeps it: the run holds the lock and the witness, so it is not a guess. The maintainer ruling on
+   R1 forbids clearing a leftover found by a *later* run, which this text does not do.
 
-Decided by the Chief and now in the text: staged exit codes (§7), SQLite not enabled in phase 1 (§5), no global
-switch (§2.4, §8), runaway boundaries handled in the first implementation (§4, §8).
+Decided by the maintainer and now in the text: staged exit codes (§7), SQLite not enabled in phase 1 (§5), no global
+switch (§2.4, §8), runaway boundaries handled in the first implementation (§4, §8), every leftover `started` record is
+manual review once the lock is gone (§4.4, R1).
 
 ## 12. Out of scope
 

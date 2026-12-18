@@ -25,13 +25,21 @@ use Throwable;
  * failure in between leaves earlier statements committed with no ledger row,
  * and the file stays pending forever.
  *
- * The class has two kinds of test, both on real PostgreSQL (the lock test's
- * RAZY_TEST_PGSQL_HOST harness; skipped without it) and both using generic
- * objects only (rz_demo_a, rz_demo_b):
+ * The class has four kinds of test. All but the SQLite one run on real
+ * PostgreSQL (the lock test's RAZY_TEST_PGSQL_HOST harness; skipped without it)
+ * and all use generic objects only (rz_demo_a, rz_demo_b):
  *
  *  - testToday*: CHARACTERISATION. Passes on the current code and pins the
- *    defect. The implementation change turns each one into its contract
- *    counterpart below and deletes it.
+ *    defect. The implementation change replaces each PostgreSQL one by its
+ *    contract counterpart below. testTodaySqlite* is NOT replaced: it keeps
+ *    pinning that atomicity is not enabled for SQLite in phase 1.
+ *  - testKnownResidual* and testMechanism*: MECHANISM. They drive the
+ *    proposal's protocol by hand on the current code (the intent table is
+ *    created by the test, not by Razy) and PIN WHAT IS KNOWN TO BE WRONG OR
+ *    UNDECIDABLE ABOUT RESIDUAL R1: that is the CURRENT behaviour, asserted as
+ *    it is. They pass today. They are not contract tests, and nothing in them
+ *    says R1 is fixed: a change that lets the manager tell R1 from an ordinary
+ *    crash has to change them on purpose.
  *  - testContract*: CONTRACT. Encodes the desired behaviour. It FAILS on the
  *    current code, so it is skipped unless RAZY_RZ_G1_CONTRACT=1 keeps the
  *    suite green until the change lands. Run:
@@ -88,9 +96,8 @@ class MigrationAtomicityTest extends TestCase
             $this->createIsolatedDatabase();
             $this->db = $this->postgres($this->isolated);
             $this->pdo = $this->db->getDBAdapter();
-            $this->assertSame(
-                $this->isolated,
-                $this->pdo->query('SELECT current_database()')->fetchColumn(),
+            $this->assertTrue(
+                $this->isolated === $this->pdo->query('SELECT current_database()')->fetchColumn(),
                 'refusing to run: the connection is not the isolated database',
             );
             foreach (['razy_migrations', 'razy_migration_meta', self::ATTEMPTS, 'rz_demo_a', 'rz_demo_b'] as $name) {
@@ -200,6 +207,66 @@ class MigrationAtomicityTest extends TestCase
 
         $this->assertTrue($sqlite->isTableExists('rz_demo_a'));
         $this->assertSame([], $manager->getApplied());
+    }
+
+    // ── Mechanism: residual R1 and the public-API boundary route (passes today; pins what is WRONG or UNDECIDABLE) ──
+    //
+    // These drive §4.2 steps 1-2 of the proposal by hand with Razy's own Database API (the intent table below is
+    // created here, Razy has none) and then end the transaction the way a migration file could. They assert the
+    // CURRENT behaviour. R1 is NOT fixed: the record cannot tell a rollback the manager did not see, followed by
+    // committed writes, from an ordinary crash. Each test fails if that ever changes, on purpose.
+
+    public function testKnownResidualR1ARawRollbackThenAWriteThenALostConnectionLeavesStartedWithCommittedWork(): void
+    {
+        $this->startHandDrivenAttempt();
+
+        $this->pdo->exec('ROLLBACK');
+        $this->assertFalse($this->pdo->inTransaction(), 'the raw ROLLBACK ended the manager\'s transaction through the raw handle');
+        $this->pdo->exec('CREATE TABLE rz_demo_b (id integer PRIMARY KEY)');
+        $this->loseTheConnection();
+
+        $this->assertSame(['up/started/atomic'], $this->attempts(), 'KNOWN RESIDUAL R1, NOT FIXED: the marker rolled back, so the record reads started');
+        $this->assertTrue($this->tableExists('rz_demo_b'), 'KNOWN RESIDUAL R1, NOT FIXED: and the write after the rollback is committed; the record does not show it');
+    }
+
+    public function testKnownResidualR1BAnUnbalancedPublicRollbackThenAWriteThenALostConnectionLeavesTheSameRecord(): void
+    {
+        $this->startHandDrivenAttempt();
+        $this->assertTrue($this->db->inTransaction(), 'the manager opened the file transaction at level 1');
+
+        // No beginTransaction() of the file's own before it: this is not a savepoint, it ends the real transaction.
+        $this->db->rollback();
+        $this->assertFalse($this->pdo->inTransaction(), 'the public rollback() ended the manager\'s PDO transaction (Transaction.php level 1 to 0)');
+        $this->pdo->exec('CREATE TABLE rz_demo_b (id integer PRIMARY KEY)');
+        $this->loseTheConnection();
+
+        $this->assertSame(['up/started/atomic'], $this->attempts(), 'KNOWN RESIDUAL R1, NOT FIXED, public-API route: the same record as the raw route');
+        $this->assertTrue($this->tableExists('rz_demo_b'), 'KNOWN RESIDUAL R1, NOT FIXED: the write after the rollback is committed');
+    }
+
+    public function testKnownResidualR1CAnOrdinaryCrashLeavesTheSameRecordAsR1(): void
+    {
+        $this->startHandDrivenAttempt();
+
+        // Nothing ended the transaction and nothing was written: the server rolls everything back with the session.
+        $this->loseTheConnection();
+
+        $this->assertSame(['up/started/atomic'], $this->attempts(), 'KNOWN LIMIT: identical to R1A and R1B; the record alone cannot tell them apart');
+        $this->assertFalse($this->tableExists('rz_demo_b'), 'KNOWN LIMIT: only the database content differs, which the manager does not read');
+    }
+
+    public function testMechanismAnUnbalancedPublicCommitCommitsTheInTransactionMarker(): void
+    {
+        $this->startHandDrivenAttempt();
+
+        $this->db->commit();
+        $this->assertFalse($this->pdo->inTransaction(), 'the public commit() ended the manager\'s PDO transaction');
+        $this->pdo->exec('CREATE TABLE rz_demo_b (id integer PRIMARY KEY)');
+        $this->loseTheConnection();
+
+        // Not a residual: the committed marker is what makes this crash decidable (a runaway COMMIT).
+        $this->assertSame(['up/in_transaction/atomic'], $this->attempts());
+        $this->assertTrue($this->tableExists('rz_demo_b'));
     }
 
     // ── Contract: the desired behaviour (fails today; opt in to run) ─
@@ -461,13 +528,13 @@ class MigrationAtomicityTest extends TestCase
         $this->expectFailure($manager);
 
         $this->assertSame(0, $this->ledgerRows(), 'CONTRACT: PDO::inTransaction() is true again, a transaction-id witness still catches it');
-        $this->assertSame(['up/manual_review/atomic'], $this->attempts());
+        $this->assertSame(['up/manual_review/atomic'], $this->attempts(), 'CONTRACT: the record flips to manual review');
         $this->assertFalse($this->tableExists('rz_demo_a'), 'the reopened transaction is rolled back');
         $this->assertFalse($this->pdo->inTransaction(), 'and nothing is left open');
     }
 
     #[Group('rz-g1-contract')]
-    public function testContractALostConnectionDuringAnAtomicFileLeavesNothingAndTheNextRunApplies(): void
+    public function testContractALostConnectionDuringAnAtomicFileIsManualReviewAndIsNeverRerunAutomatically(): void
     {
         $this->requireContract();
         $dir = $this->migrationDir(
@@ -481,10 +548,13 @@ class MigrationAtomicityTest extends TestCase
         $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT: the server rolled the file back with the connection');
         $this->assertSame(0, $this->ledgerRows());
         $this->assertSame(['up/started/atomic'], $this->attempts(), 'CONTRACT: the record written before the work survived the crash');
-        $this->assertSame('pending', $fresh->getStatus()[0]['state'] ?? null, 'nothing was committed, so not blocked');
-        $this->assertSame([self::FILE], $fresh->migrate(), 'CONTRACT: the next run clears the record under the lock and applies');
-        $this->assertSame([], $this->attempts());
-        $this->assertTrue($this->tableExists('rz_demo_a'));
+        // Maintainer ruling on R1: every leftover `started` is manual review once the lock is gone. The manager cannot
+        // infer what was committed, so even this ordinary crash (nothing committed) is not re-run by itself.
+        $this->assertSame('manual_review', $fresh->getStatus()[0]['state'] ?? null, 'CONTRACT: a leftover started record is manual review, never plain pending');
+        $this->assertStringContainsString('manual review', $this->expectFailure($fresh)->getMessage(), 'CONTRACT: the next run is refused, not applied');
+        $this->assertSame(['up/started/atomic'], $this->attempts(), 'CONTRACT: a refused run never clears the record');
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT: and never re-runs the file');
+        $this->assertSame(0, $this->ledgerRows());
     }
 
     #[Group('rz-g1-contract')]
@@ -530,7 +600,7 @@ class MigrationAtomicityTest extends TestCase
     }
 
     #[Group('rz-g1-contract')]
-    public function testContractALostConnectionDuringDownLeavesTheFileAppliedAndTheNextRollbackWorks(): void
+    public function testContractALostConnectionDuringDownIsManualReviewAndTheRowIsKept(): void
     {
         $this->requireContract();
         $dir = $this->migrationDir(
@@ -545,12 +615,12 @@ class MigrationAtomicityTest extends TestCase
 
         $this->assertTrue($this->tableExists('rz_demo_a'), 'CONTRACT: the down() transaction rolled back with the connection');
         $this->assertSame(1, $this->ledgerRows());
-        $this->assertSame(['down/started/atomic'], $this->attempts());
-        $this->assertSame('applied', $fresh->getStatus()[0]['state'] ?? null, 'nothing was committed, so still plainly applied');
-        $this->assertSame([self::FILE], $fresh->rollback(), 'CONTRACT: the next rollback clears the record under the lock and runs');
-        $this->assertFalse($this->tableExists('rz_demo_a'));
-        $this->assertSame(0, $this->ledgerRows());
-        $this->assertSame([], $this->attempts());
+        $this->assertSame(['down/started/atomic'], $this->attempts(), 'CONTRACT: the down record survived the crash');
+        $this->assertSame('manual_review', $fresh->getStatus()[0]['state'] ?? null, 'CONTRACT: a leftover started record is manual review for down too, not plain applied');
+        $this->assertStringContainsString('manual review', $this->expectFailure($fresh, 'rollback')->getMessage(), 'CONTRACT: the next rollback is refused');
+        $this->assertSame(['down/started/atomic'], $this->attempts(), 'CONTRACT: a refused rollback never clears the record');
+        $this->assertTrue($this->tableExists('rz_demo_a'), 'CONTRACT: and never re-runs down()');
+        $this->assertSame(1, $this->ledgerRows());
     }
 
     #[Group('rz-g1-contract')]
@@ -570,13 +640,13 @@ class MigrationAtomicityTest extends TestCase
 
         $this->assertFalse($this->tableExists('rz_demo_a'), 'the DROP stayed committed');
         $this->assertSame(1, $this->ledgerRows(), 'and the row still says applied');
-        $this->assertSame(['down/started/direct'], $this->attempts());
+        $this->assertSame(['down/started/direct'], $this->attempts(), 'CONTRACT: the record existed before the first down statement ran');
         $this->assertSame('manual_review', $fresh->getStatus()[0]['state'] ?? null);
         $this->assertStringContainsString('manual review', $this->expectFailure($fresh, 'rollback')->getMessage());
     }
 
     #[Group('rz-g1-contract')]
-    public function testContractAConnectionLostDuringCommitIsDecidedByTheLedgerAndTheRecord(): void
+    public function testContractAConnectionLostDuringCommitWithNoLedgerRowIsManualReview(): void
     {
         $this->requireContract();
         $dir = $this->migrationDir($this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)'));
@@ -595,11 +665,149 @@ class MigrationAtomicityTest extends TestCase
 
         $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT: no ledger row and no effect, read from the database, not guessed');
         $this->assertSame(0, $this->ledgerRows());
-        $this->assertSame(['up/started/atomic'], $this->attempts());
+        $this->assertSame(['up/started/atomic'], $this->attempts(), 'CONTRACT: the record survived; no ledger row says the COMMIT did not happen');
         $this->pdo->exec('DROP TRIGGER rz_demo_die ON razy_migrations');
-        $this->assertSame('pending', $fresh->getStatus()[0]['state'] ?? null);
-        $this->assertSame([self::FILE], $fresh->migrate());
-        $this->assertSame([], $this->attempts());
+        // The run that lost its link is gone. The manager does not take "no ledger row" as proof that nothing else
+        // was committed: it is manual review, not an automatic re-run.
+        $this->assertSame('manual_review', $fresh->getStatus()[0]['state'] ?? null, 'CONTRACT: leftover started is manual review');
+        $this->assertStringContainsString('manual review', $this->expectFailure($fresh)->getMessage(), 'CONTRACT: refused, not re-run');
+        $this->assertSame(['up/started/atomic'], $this->attempts(), 'CONTRACT: and the record is not cleared');
+        $this->assertSame(0, $this->ledgerRows());
+    }
+
+    // §4.1 of the proposal (PROPOSED refusal, not built): the public Database::commit() / rollback() without a
+    // matching beginTransaction() ends the manager's transaction through documented API.
+
+    #[Group('rz-g1-contract')]
+    public function testContractProposedAnUnbalancedPublicCommitIsRefusedBeforeItEndsTheFileTransaction(): void
+    {
+        $this->requireContract();
+        $manager = $this->manager($this->migrationDir(
+            $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)') . "\$schema->getDatabase()->commit();\n",
+        ));
+
+        $e = $this->expectAnyFailure($manager);
+
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT (proposed refusal, §4.1): the unbalanced commit() was refused, so the file rolled back');
+        $this->assertSame(0, $this->ledgerRows());
+        $this->assertSame([], $this->attempts(), 'CONTRACT (proposed refusal): a definite rollback leaves no record');
+        $this->assertSame('pending', $manager->getStatus()[0]['state'] ?? null);
+        $this->assertStringContainsStringIgnoringCase('commit', $e->getMessage(), 'CONTRACT (proposed refusal): the refusal names the call');
+    }
+
+    #[Group('rz-g1-contract')]
+    public function testContractProposedAnUnbalancedPublicRollbackIsRefusedBeforeItEndsTheFileTransaction(): void
+    {
+        $this->requireContract();
+        $manager = $this->manager($this->migrationDir(
+            $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)')
+            . "\$schema->getDatabase()->rollback();\n"
+            . $this->raw('CREATE TABLE rz_demo_b (id integer PRIMARY KEY)'),
+        ));
+
+        $e = $this->expectAnyFailure($manager);
+
+        $this->assertFalse($this->tableExists('rz_demo_b'), 'CONTRACT (proposed refusal, §4.1): the write after the rollback() never ran');
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT (proposed refusal): the file rolled back as a whole');
+        $this->assertSame(0, $this->ledgerRows());
+        $this->assertSame([], $this->attempts(), 'CONTRACT (proposed refusal): a definite rollback leaves no record');
+        $this->assertSame('pending', $manager->getStatus()[0]['state'] ?? null);
+        $this->assertStringContainsStringIgnoringCase('rollback', $e->getMessage(), 'CONTRACT (proposed refusal): the refusal names the call');
+    }
+
+    // R1, the detectable half and the lost-connection half (R1 stays open: see the mechanism tests above).
+
+    #[Group('rz-g1-contract')]
+    public function testContractARawRollbackThenAWriteIsDetectedWhileTheConnectionLives(): void
+    {
+        $this->requireContract();
+        $dir = $this->migrationDir(
+            $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)')
+            . "\$schema->getDatabase()->getDBAdapter()->exec('ROLLBACK');\n"
+            . $this->raw('CREATE TABLE rz_demo_b (id integer PRIMARY KEY)'),
+        );
+        $manager = $this->manager($dir);
+
+        $this->expectFailure($manager);
+
+        $this->assertSame(0, $this->ledgerRows(), 'CONTRACT: never recorded as applied');
+        $this->assertSame(['up/manual_review/atomic'], $this->attempts(), 'CONTRACT: the witness saw PDO::inTransaction() false and flipped the record');
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'the CREATE before the ROLLBACK was rolled back');
+        $this->assertTrue($this->tableExists('rz_demo_b'), 'residual: the write after the ROLLBACK is committed; it cannot be promised undone');
+        $this->assertSame('manual_review', $manager->getStatus()[0]['state'] ?? null);
+        $this->assertStringContainsString('manual review', $this->expectFailure($this->manager($dir))->getMessage(), 'CONTRACT: automatic re-run is blocked');
+    }
+
+    #[Group('rz-g1-contract')]
+    public function testContractARawRollbackThenAWriteThenALostConnectionIsBlockedForManualReviewNotRerun(): void
+    {
+        $this->requireContract();
+        $dir = $this->migrationDir(
+            $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)')
+            . "\$schema->getDatabase()->getDBAdapter()->exec('ROLLBACK');\n"
+            . $this->raw('CREATE TABLE rz_demo_b (id integer PRIMARY KEY)')
+            . $this->killBackend() . $this->raw('SELECT 1'),
+        );
+        $this->armKiller();
+
+        $this->expectAnyFailure($this->manager($dir));
+        $fresh = $this->reconnect($dir);
+
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT: the CREATE before the ROLLBACK was rolled back');
+        $this->assertTrue($this->tableExists('rz_demo_b'), 'the write after the ROLLBACK is committed');
+        $this->assertSame(0, $this->ledgerRows());
+        // R1 stays OPEN: this record is what an ordinary crash leaves too (testKnownResidualR1C). What the rule
+        // buys is that the next run does not re-run the file on top of the committed write.
+        $this->assertSame(['up/started/atomic'], $this->attempts(), 'CONTRACT: the marker rolled back, the record reads started');
+        $this->assertSame('manual_review', $fresh->getStatus()[0]['state'] ?? null, 'CONTRACT: a leftover started record is manual review');
+        $this->assertStringContainsString('manual review', $this->expectFailure($fresh)->getMessage(), 'CONTRACT: refused, not re-run over the committed write');
+        $this->assertSame(['up/started/atomic'], $this->attempts(), 'CONTRACT: and not cleared');
+        $this->assertTrue($this->tableExists('rz_demo_b'));
+    }
+
+    // §4.4 / §4.5, the other direction: down() with a runaway COMMIT (the ledger row still exists in both cases).
+
+    #[Group('rz-g1-contract')]
+    public function testContractADirectPdoCommitDuringDownIsDetectedAndBlocksTheFileForManualReview(): void
+    {
+        $this->requireContract();
+        $dir = $this->migrationDir(
+            $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)'),
+            $this->raw('DROP TABLE rz_demo_a') . "\$schema->getDatabase()->getDBAdapter()->exec('COMMIT');\n",
+        );
+        $manager = $this->manager($dir);
+        $this->assertSame([self::FILE], $manager->migrate());
+
+        $this->expectFailure($manager, 'rollback');
+
+        $this->assertSame(1, $this->ledgerRows(), 'CONTRACT: the row is not removed after a runaway COMMIT');
+        $this->assertSame(['down/manual_review/atomic'], $this->attempts(), 'CONTRACT: the down record flips to manual review');
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'residual: the DROP before the COMMIT is committed while the row still says applied');
+        $this->assertSame('manual_review', $manager->getStatus()[0]['state'] ?? null);
+        $this->assertStringContainsString('manual review', $this->expectFailure($this->manager($dir), 'rollback')->getMessage(), 'CONTRACT: automatic re-run is blocked');
+    }
+
+    #[Group('rz-g1-contract')]
+    public function testContractALostConnectionAfterARunawayCommitDuringDownBlocksEvenThoughTheLedgerRowExists(): void
+    {
+        $this->requireContract();
+        $dir = $this->migrationDir(
+            $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)'),
+            $this->raw('DROP TABLE rz_demo_a')
+            . "\$schema->getDatabase()->getDBAdapter()->exec('COMMIT');\n"
+            . $this->killBackend() . $this->raw('SELECT 1'),
+        );
+        $this->assertSame([self::FILE], $this->manager($dir)->migrate());
+        $this->armKiller();
+
+        $this->expectAnyFailure($this->manager($dir), 'rollback');
+        $fresh = $this->reconnect($dir);
+
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'committed by the runaway COMMIT');
+        $this->assertSame(1, $this->ledgerRows(), 'the ledger row still exists: a block rule that needs "no ledger row" would let this through');
+        $this->assertSame(['down/in_transaction/atomic'], $this->attempts(), 'CONTRACT: the in-transaction marker committed with the down work');
+        $this->assertSame('manual_review', $fresh->getStatus()[0]['state'] ?? null, 'CONTRACT: any committed in_transaction record blocks, up or down');
+        $this->assertStringContainsString('manual review', $this->expectFailure($fresh, 'rollback')->getMessage(), 'CONTRACT: rollback() is refused');
     }
 
     // §7 of the proposal: status is read-only; every state transition takes the runner lock.
@@ -621,7 +829,7 @@ class MigrationAtomicityTest extends TestCase
     }
 
     #[Group('rz-g1-contract')]
-    public function testContractAnInterruptedRecordIsOnlyClearedWhileHoldingTheRunnerLock(): void
+    public function testContractALeftoverRecordIsNeverClearedAutomaticallyAndReadsRunningOnlyWhileTheLockIsHeld(): void
     {
         $this->requireContract();
         $dir = $this->migrationDir(
@@ -630,7 +838,7 @@ class MigrationAtomicityTest extends TestCase
         $this->armKiller();
         $this->expectAnyFailure($this->manager($dir));
         $fresh = $this->reconnect($dir);
-        $this->assertSame(['up/started/atomic'], $this->attempts());
+        $this->assertSame(['up/started/atomic'], $this->attempts(), 'CONTRACT: the record written before the work survived the crash');
 
         $holder = $this->postgres($this->isolated);
         [$k1, $k2] = MigrationLock::postgresKeyPair('razy_migrations', self::SCOPE);
@@ -644,8 +852,10 @@ class MigrationAtomicityTest extends TestCase
             $holder->getDBAdapter()->exec("SELECT pg_advisory_unlock({$k1}, {$k2})");
         }
 
-        $this->assertSame('pending', $fresh->getStatus()[0]['state'] ?? null);
-        $this->assertSame([self::FILE], $fresh->migrate());
+        $this->assertSame('manual_review', $fresh->getStatus()[0]['state'] ?? null, 'CONTRACT: with the lock free the same record is manual review');
+        $this->assertStringContainsString('manual review', $this->expectFailure($fresh)->getMessage(), 'CONTRACT: and the run is refused');
+        $this->assertSame(['up/started/atomic'], $this->attempts(), 'CONTRACT: no run, status call or lock release ever clears it');
+        $this->assertFalse($this->tableExists('rz_demo_a'));
     }
 
     // ── Helpers ──────────────────────────────────────────────────────
@@ -717,6 +927,10 @@ class MigrationAtomicityTest extends TestCase
         if ($stmt->fetchColumn() !== false) {
             $this->fail('refusing to run: the generated database name already exists (nothing was dropped)');
         }
+        // DROP DATABASE ... WITH (FORCE) needs PostgreSQL 13 or later.
+        if ((int) $pdo->query('SHOW server_version_num')->fetchColumn() < 130000) {
+            $this->markTestSkipped('PostgreSQL 13 or later is required (DROP DATABASE ... WITH (FORCE))');
+        }
         try {
             $pdo->exec('CREATE DATABASE "' . $name . '"');
         } catch (PDOException) {
@@ -752,12 +966,46 @@ class MigrationAtomicityTest extends TestCase
         throw new RuntimeException("could not drop the isolated test database {$name}; drop it by hand");
     }
 
-    /** Replace the (possibly killed) session with a new one on the same isolated database and return a manager on it. */
-    private function reconnect(string $dir): MigrationManager
+    /**
+     * Drive §4.2 steps 1 and 2 of the proposal by hand, with Razy's public Database API, on the isolated database:
+     * the intent table (created here; Razy has none), the record committed in autocommit as 'started', then the
+     * manager's transaction at level 1 and the marker UPDATE to 'in_transaction' as its first statement.
+     */
+    private function startHandDrivenAttempt(): void
+    {
+        $this->pdo->exec(
+            'CREATE TABLE razy_migration_attempts (scope text NOT NULL, migration text NOT NULL, direction text NOT NULL, '
+            . 'phase text NOT NULL, atomic boolean NOT NULL, PRIMARY KEY (scope, migration, direction))',
+        );
+        $insert = $this->pdo->prepare("INSERT INTO razy_migration_attempts VALUES (?, ?, 'up', 'started', true)");
+        $insert->execute([self::SCOPE, self::FILE]);
+
+        $this->db->beginTransaction();
+        $marker = $this->pdo->prepare("UPDATE razy_migration_attempts SET phase = 'in_transaction' WHERE scope = ? AND migration = ?");
+        $marker->execute([self::SCOPE, self::FILE]);
+    }
+
+    /** End the session under test from a peer session (a crash or a lost connection), then reopen on the same database. */
+    private function loseTheConnection(): void
+    {
+        $peer = $this->postgres($this->isolated);
+        $pid = (int) $this->pdo->query('SELECT pg_backend_pid()')->fetchColumn();
+        $peer->getDBAdapter()->exec('SELECT pg_terminate_backend(' . $pid . ')');
+        \usleep(300_000);
+        $this->reopenSession();
+    }
+
+    private function reopenSession(): void
     {
         unset($this->pdo, $this->db);
         $this->db = $this->postgres($this->isolated);
         $this->pdo = $this->db->getDBAdapter();
+    }
+
+    /** Replace the (possibly killed) session with a new one on the same isolated database and return a manager on it. */
+    private function reconnect(string $dir): MigrationManager
+    {
+        $this->reopenSession();
         $GLOBALS['__razy_atomic_kill'] = false;
 
         return $this->manager($dir);
