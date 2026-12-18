@@ -35,6 +35,12 @@ when six conditions all hold, including a run token and the real top-level `ROLL
 record (§4.2). The `manual_review` write has a bounded wait, a `COMMIT` the server refused is manual review, and the
 residuals are listed (§2.2, §4.4). R1 is still open, not fixed.
 
+Revision 6 (fix round 5, after the fourth independent review and a maintainer ruling). The `manual_review` write uses a
+configurable **positive** `lock_timeout` (default 2 s, its own setting, applied with `SET LOCAL` in that write's own
+transaction only; on timeout the record is kept and a rerun is blocked) (§4.2, §11). A custom driver's opt-in and the
+PDO-driver refusal are one rule (§5). The condition-6 contract test now commits the other round's token before step 2,
+which is the only way a conforming implementation can see it (§10). R1 is still open, not fixed.
+
 ## 1. The gap
 
 `MigrationManager::migrate()` runs a pending file as two separate steps, `up()` and then `recordMigration()`
@@ -178,7 +184,7 @@ write is committed (second independent review, finding N1; pinned as a known res
 let the next run re-run the file over committed work, with the process alive and the lock held. The proposal
 therefore never removes the record on the strength of `inTransaction()` or the txid.
 
-**Proof of a definite rollback (the only evidence on which a run removes its own record).** After an exception the
+**Proof of a definite rollback (conditions 3 to 5 of the six below; a run removes its own record only when all six hold).** After an exception the
 handler does, in this order:
 
 1. `ROLLBACK TO SAVEPOINT razy_rz_g1_witness`. It succeeds only if that savepoint still exists in the open
@@ -211,8 +217,13 @@ makes the scope manual review, and never re-runs the file automatically (maintai
 If a condition fails, throws, is unreadable or returns another value, the rollback is **not proven**. The handler
 then rolls back whatever transaction is open, tries to set the record to `manual_review`, **deletes nothing**, and
 rethrows the original exception with a "manual review" note. The `manual_review` write runs in its own short
-transaction with `SET LOCAL lock_timeout` from a typed configuration value (a bounded wait, proposed default 2 s,
-documented in the dist config and `.env.example` with PR 2, never a literal in code). Reason (third review, L17): a
+transaction with `SET LOCAL lock_timeout`, a **configurable positive value, default 2 s** (maintainer ruling). It is its own
+typed setting with its own name (proposed `manualReviewLockTimeout`), **not** the `lockTimeout` constructor argument of
+`MigrationManager`, which is the runner-lock wait. It is documented in the dist config and `.env.example` with PR 2 and is
+never a literal in code; zero and negative values are rejected, because `0` means "wait forever" to PostgreSQL. It is
+applied with `SET LOCAL` inside this one write's own transaction, so it ends with that transaction: it is **not** a time
+limit on the migration, on the file, or on the rest of the run. On timeout the write fails, the `started` record is
+**kept** and a rerun is **blocked** (manual review). Reason (third review, L17): a
 file that leaves a transaction **prepared** (`PREPARE TRANSACTION`, needs `max_prepared_transactions` above 0) keeps
 the record row locked, and an unbounded write would wait for it (probe: `55P03` under a 500 ms timeout;
 `testMechanismAPreparedTransactionHoldsTheRecordRow...`). If the write fails, the record stays `started`, which is
@@ -378,7 +389,7 @@ file is plainly pending and re-runs.
 | PostgreSQL | `true`, **not overridable**: the method on `Driver\PostgreSQL` is `final` | contract §2 and the protocol of §4 apply. Verified on PostgreSQL 16 by the tests of §10. A subclass of the PostgreSQL driver cannot return `false`: that would be a global off switch in code, with no per-file declaration and no record, which §2.4 rules out. The only way to run a file non-atomically is the per-file declaration of §4.3 |
 | MySQL / MariaDB | `false` | **No claim is made. Not verified: no MySQL or MariaDB server was available, and nothing in this proposal or its tests ran against either.** The vendors document that most DDL statements commit implicitly, which is why a wrapper is not attempted here. Behaviour is unchanged from today: no wrapper, no intent record, no `atomic` value. A later proposal needs its own run on each server |
 | SQLite | `false` | **Not enabled in phase 1.** SQLite does support transactional DDL, so this is a scope decision, not a limit. Phase 1 leaves SQLite exactly as it behaves today (the characterisation test `testTodaySqliteIsAlsoNotAtomicAndStaysPending` pins it, and **it stays after PR 2**, §8): no wrapper, no intent record, no `atomic` value. Enabling it needs the §4 protocol proved against SQLite's own locking (its lock is a file lock, and the transaction-id witness has no SQLite equivalent), as a separate change |
-| custom `Driver` subclass (not a PostgreSQL subclass) | `false` by default | opt in by overriding, which turns the protocol **on** for that driver after its own verification; unchanged until then. Opting in is a decision of the driver's author, never a way to turn atomicity off for PostgreSQL |
+| custom `Driver` subclass (not a PostgreSQL subclass) | `false` by default | one rule, the same as the refusal below: the protocol runs only when the real PDO is `pgsql` **and** the flag is `true`. A custom class may therefore opt in by overriding the flag, **but only over a real `pgsql` PDO** (for example a class that wraps the PostgreSQL driver and reports type `pgsql`); over any other PDO the same override is refused (phase 1 enables only PostgreSQL). Unchanged until a driver opts in. Opting in is a decision of the driver's author, never a way to turn atomicity off for PostgreSQL |
 
 **The registry is a second route to the same switch (second and third review, N2 and N3), and the manager decides
 from the ACTUAL PDO driver.** `Database::registerDriver()` accepts any `Driver` subclass for any type name, built-in
@@ -396,7 +407,8 @@ as it is. What is adopted, **as a proposal, neither built nor verified**:
   runner lock is used for work, before `ensureTrackingTable()`, before any intent record. It refuses when
   - the PDO driver is `pgsql` and `supportsTransactionalDdl()` is `false`; or
   - the two **contradict**: the driver's `getType()` says `pgsql` and the PDO says another name, or the flag says
-    `true` and the PDO is not `pgsql` (phase 1 enables only PostgreSQL); or
+    `true` and the PDO is not `pgsql` (phase 1 enables only PostgreSQL; this is also what limits a custom driver's
+    opt-in in the table above: it works only over a real `pgsql` PDO); or
   - it **cannot be confirmed**: no adapter, the attribute is unsupported, it throws or is not a string.
   The error names the cause ("the connection is PostgreSQL, the driver reports no transactional DDL; atomicity cannot
   be turned off"). It never falls back to applying files non-atomically.
@@ -593,10 +605,13 @@ directly on PostgreSQL 16, with a script that touched nothing but a database it 
 - `COMMIT` inside a `DO` block or a `CALL`ed procedure in a transaction block fails with `2D000`; `VACUUM` fails
   with `25001`.
 
-The 37 contract tests of this revision (33 of revision 4, four of them rewritten, one replaced, and 5 new)
-have **not** been run against an implementation; they were run only against the current code, where each fails on a
+The 37 contract test cases of this revision (36 test methods; the registry-route test runs with two data sets) are the
+33 cases of revision 4, minus the one test that was replaced in revision 5 (the registry route, now the PDO-driver
+refusal, 2 cases), plus three new methods (a refused `COMMIT`, condition 6, the legal nested savepoints). No other
+existing contract test body changed in revision 5; revision 6 only rewrites the condition-6 test in place (a committed
+other-round token, see §10). They have **not** been run against an implementation; they were run only against the current code, where each fails on a
 `CONTRACT:` assertion or on "was expected to fail" (§10). That they pass against a correct implementation is
-unverified until PR 2. Revisions 3 to 5 added no prototype either. The mechanisms they rely on were checked on
+unverified until PR 2. Revisions 3 to 6 added no prototype either. The mechanisms they rely on were checked on
 PostgreSQL 16 by hand-driven tests in the normal suite (§10, "Mechanism tests"), including the savepoint proof of §4.2
 for eight failure cases: an unbalanced public `Database::rollback()` and a
 raw `ROLLBACK` both end the transaction and leave a rolled-back marker (`started`) with later writes committed; an
@@ -682,7 +697,7 @@ Contract tests and the clause each pins (37):
 | §4.2 the discriminating pair (N1): an ordinary failing statement leaves no record and a plain pending file; raw `ROLLBACK`, write, raw `BEGIN`, failing statement keeps the record (manual review, not re-runnable); the same with raw `COMMIT`; the same through the public API (holds with or without the §4.1 refusal) | `AnOrdinaryFailingStatementLeavesNoRecord...`, `AnUnseenRollbackAReopenedTransactionAndAFailingStatementKeepTheRecord...`, `ARawCommitAReopenedTransactionAndAFailingStatementKeepTheRecord...`, `AnUnbalancedPublicRollbackAReopenedTransaction...NeverLeaveACommittedWriteUnderAPlainPendingFile` |
 | §5 the manager decides from the real PDO driver (N2, N3), **proposed**: two data sets, the built-in name and a custom alias | `ProposedTheManagerRefusesBeforeAnyFileWhenThePdoDriverIsPgsqlButTheCapabilityIsNot` |
 | §4.1 the pre-refusal keeps legal nested savepoints and a caught failure working, **proposed** | `ProposedTheRefusalKeepsLegalNestedSavepointsAndACaughtFailureWorking` |
-| §4.2 condition 6: a record that does not match this round exactly is never self-removed | `ARecordThatDoesNotMatchThisRoundExactlyIsNeverSelfRemoved` |
+| §4.2 condition 6: a record that does not match this round exactly is never self-removed. The other round's token is COMMITTED before step 2 by a `BEFORE INSERT` trigger on the intent table, installed after `ensureTrackingTable()` (an UPDATE from inside the file is rolled back with the transaction, and a peer UPDATE fails with `55P03` while the manager holds the row). Today it fails on the first assertion, that the intent table exists, because the table is implementation work | `ARecordThatDoesNotMatchThisRoundExactlyIsNeverSelfRemoved` |
 | §2.2 / §4.2: a `COMMIT` the server refused is manual review (proof cannot hold) | `ACommitTheServerRefusedIsManualReviewBecauseTheProofCannotHold` |
 | §4.4 `down`: connection lost (blocked), declared, runaway `COMMIT` alive, runaway `COMMIT` then a crash with the ledger row still present | `ALostConnectionDuringDownIsManualReview...`, `AnInterruptedNonTransactionalDown...`, `ADirectPdoCommitDuringDown...`, `ALostConnectionAfterARunawayCommitDuringDown...` |
 | §4.5 block until resolved; any committed `in_transaction` blocks in both directions | the `manual review` assertions of the tests above |
@@ -735,10 +750,17 @@ there (the SQLite pin runs). The implementation PR must:
    change inside `Transaction` that PR 2 must prove (a floor on the level, no public API change).
 5. **Decided (maintainer ruling): the manager decides from the actual PDO driver** and refuses before any file (§5);
    `registerDriver()` is not changed (refusal 1 is not adopted). Open: whether a custom `Driver` subclass may opt in to
-   the protocol by overriding `supportsTransactionalDdl()`. Kept in this text; the alternative is a fixed driver list.
+   the protocol by overriding `supportsTransactionalDdl()`. Kept in this text, as **one rule** (§5): the protocol runs
+   only when the real PDO is `pgsql` and the flag is `true`, so an opt-in works only for a custom class over a real
+   `pgsql` PDO and is refused over any other PDO; the alternative is a fixed driver list.
 6. **Decided (maintainer ruling): a run removes its own record only when all six conditions of §4.2 hold**; anything
    unclear keeps the record, makes the scope manual review and never re-runs automatically. Open, for the maintainer:
    the stricter alternative (no self-removal at all, every in-process failure needs `--resolve`).
+7. **The `lock_timeout` of the `manual_review` write (§4.2).** Maintainer ruling: a configurable positive value, default
+   **2 s**, applied with `SET LOCAL` inside that write's own transaction only (not a limit on the migration); on
+   timeout the `started` record is kept and a rerun is blocked. Open: the number. 2 s is a proposal, not a measured
+   figure: the probe only showed that 500 ms is enough to see `55P03` on a prepared transaction on one local server.
+   It needs a maintainer decision (and a name for the setting; `manualReviewLockTimeout` is proposed) before PR 2.
 
 Decided by the maintainer and now in the text: staged exit codes (§7), SQLite not enabled in phase 1 (§5), no global
 switch (§2.4, §8), runaway boundaries handled in the first implementation (§4, §8), every leftover `started` record is

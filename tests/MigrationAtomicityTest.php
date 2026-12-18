@@ -15,6 +15,7 @@ use Razy\Database\Driver\PostgreSQL;
 use Razy\Database\MigrationLock;
 use Razy\Database\MigrationManager;
 use Razy\Exception\DatabaseException;
+use ReflectionProperty;
 use RuntimeException;
 use Throwable;
 
@@ -357,10 +358,11 @@ class MigrationAtomicityTest extends TestCase
         $this->pdo->exec("PREPARE TRANSACTION '{$gid}'");
         $this->assertFalse($this->pdo->inTransaction());
 
-        $handler = $this->postgres($this->isolated);
         $state = 'no error';
 
         try {
+            // Opened inside the try: if this connection fails, ROLLBACK PREPARED still runs and the database can be dropped.
+            $handler = $this->postgres($this->isolated);
             $handler->getDBAdapter()->exec("SET lock_timeout = '300ms'");
             $stmt = $handler->getDBAdapter()->prepare("UPDATE razy_migration_attempts SET phase = 'manual_review' WHERE scope = ? AND migration = ?");
             $stmt->execute([self::SCOPE, self::FILE]);
@@ -1139,7 +1141,7 @@ class MigrationAtomicityTest extends TestCase
                 $outcome = 'refused';
             }
         } finally {
-            Database::registerDriver('pgsql', PostgreSQL::class);
+            $this->forgetStubDriver($name);
         }
 
         $this->assertSame('refused', $outcome, 'CONTRACT (proposed, §5): migrate() refuses on a real pgsql PDO whose driver reports no transactional DDL');
@@ -1180,22 +1182,38 @@ class MigrationAtomicityTest extends TestCase
 
     // Ruling: a run removes its own record only when the record matches this round EXACTLY (its run token).
 
+    /**
+     * Condition 6 of the proposal's six (§4.2): the record must match this round exactly. A file cannot stage this from
+     * inside its own transaction: an UPDATE of the record there is undone by the final ROLLBACK (which would make a
+     * matching record), and a peer session cannot change it while the manager's transaction holds the row (55P03). So
+     * the other round's token has to be COMMITTED BEFORE step 2. A BEFORE INSERT trigger on the intent table does that:
+     * step 1 (autocommit) then stores another token than the one this round remembers, the file fails ordinarily, all
+     * of conditions 1 to 5 hold, and only the conditional DELETE (run_id = this round's token) finds 0 rows.
+     *
+     * The trigger needs the intent table before migrate(), so this test depends on ensureTrackingTable() creating it
+     * (the proposal's implementation does). Today the table does not exist, so the test fails at that precondition with
+     * a CONTRACT message, and the token behaviour itself is only exercised once the implementation exists.
+     */
     #[Group('rz-g1-contract')]
     public function testContractARecordThatDoesNotMatchThisRoundExactlyIsNeverSelfRemoved(): void
     {
         $this->requireContract();
         $dir = $this->migrationDir(
             $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)')
-            // The proposal's record carries a run token (§4.2). Another round's token means it is not ours to remove.
-            . $this->raw("UPDATE razy_migration_attempts SET run_id = 'another-round' WHERE scope = '" . self::SCOPE . "'")
             . $this->raw('INSERT INTO rz_demo_missing (id) VALUES (1)'),
         );
         $manager = $this->manager($dir);
+        $manager->ensureTrackingTable();
+        $this->assertTrue($this->tableExists(self::ATTEMPTS), 'CONTRACT: ensureTrackingTable() creates the intent table, so a trigger can be put on it before migrate()');
+        $this->pdo->exec(
+            'CREATE FUNCTION rz_demo_other_round() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.run_id := \'another-round\'; RETURN NEW; END $$',
+        );
+        $this->pdo->exec('CREATE TRIGGER rz_demo_other_round BEFORE INSERT ON razy_migration_attempts FOR EACH ROW EXECUTE FUNCTION rz_demo_other_round()');
 
         $this->expectAnyFailure($manager);
 
         $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT: the savepoint proof held, so the file rolled back as a whole');
-        $this->assertNotSame([], $this->attempts(), 'CONTRACT: the record does not match this round exactly, so it is kept');
+        $this->assertNotSame([], $this->attempts(), 'CONTRACT: the record carries another token, it does not match this round exactly, so it is kept');
         $this->assertSame('manual_review', $manager->getStatus()[0]['state'] ?? null);
         $this->assertSame(0, $this->ledgerRows());
         $this->assertStringContainsString('manual review', $this->expectFailure($this->manager($dir))->getMessage(), 'CONTRACT: the next run is refused');
@@ -1506,6 +1524,24 @@ class MigrationAtomicityTest extends TestCase
         $GLOBALS['__razy_atomic_kill'] = false;
 
         return $this->manager($dir);
+    }
+
+    /**
+     * Undo registerDriver() for the stub. Database has no unregister API, so a custom alias is removed from the static
+     * registry by reflection (a test of the framework itself, never application code), and the built-in name is put
+     * back to the real class. Without this the alias would stay registered to the stub for the rest of the process.
+     */
+    private function forgetStubDriver(string $name): void
+    {
+        if (\strtolower($name) === 'pgsql') {
+            Database::registerDriver('pgsql', PostgreSQL::class);
+
+            return;
+        }
+        $registry = new ReflectionProperty(Database::class, 'driverRegistry');
+        $drivers = $registry->getValue();
+        unset($drivers[\strtolower($name)]);
+        $registry->setValue(null, $drivers);
     }
 
     private function manager(string $dir): MigrationManager
