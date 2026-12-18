@@ -10,6 +10,8 @@ use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 use Razy\Database;
+use Razy\Database\Driver;
+use Razy\Database\Driver\PostgreSQL;
 use Razy\Database\MigrationLock;
 use Razy\Database\MigrationManager;
 use Razy\Exception\DatabaseException;
@@ -25,7 +27,7 @@ use Throwable;
  * failure in between leaves earlier statements committed with no ledger row,
  * and the file stays pending forever.
  *
- * The class has four kinds of test. All but the SQLite one run on real
+ * The class has three kinds of test. All but the SQLite one run on real
  * PostgreSQL (the lock test's RAZY_TEST_PGSQL_HOST harness; skipped without it)
  * and all use generic objects only (rz_demo_a, rz_demo_b):
  *
@@ -39,7 +41,10 @@ use Throwable;
  *    UNDECIDABLE ABOUT RESIDUAL R1: that is the CURRENT behaviour, asserted as
  *    it is. They pass today. They are not contract tests, and nothing in them
  *    says R1 is fixed: a change that lets the manager tell R1 from an ordinary
- *    crash has to change them on purpose.
+ *    crash has to change them on purpose. testMechanismTheSavepointWitness*
+ *    probe the failure-handler proof that proposal section 4.2 specifies. They
+ *    are a hand-driven probe of PostgreSQL behaviour, not of the manager, which
+ *    does not exist yet.
  *  - testContract*: CONTRACT. Encodes the desired behaviour. It FAILS on the
  *    current code, so it is skipped unless RAZY_RZ_G1_CONTRACT=1 keeps the
  *    suite green until the change lands. Run:
@@ -71,6 +76,9 @@ class MigrationAtomicityTest extends TestCase
     private const FILE = '2026_12_19_000001_RzDemo';
 
     private const ATTEMPTS = 'razy_migration_attempts';
+
+    /** Savepoint the proposal's atomic path sets right after the marker (§4.2 step 2). */
+    private const WITNESS = 'razy_rz_g1_witness';
 
     /** Name pattern of the databases this class creates; the only names it will ever drop. */
     private const ISOLATED_NAME = '/^rzg1_[0-9a-f]{16}$/D';
@@ -119,6 +127,28 @@ class MigrationAtomicityTest extends TestCase
         $this->tempDirs = [];
         unset($GLOBALS['__razy_atomic_peer'], $GLOBALS['__razy_atomic_saw'], $GLOBALS['__razy_atomic_pid'], $GLOBALS['__razy_atomic_kill']);
         parent::tearDown();
+    }
+
+    /**
+     * @return array<string, array{string, array<string, mixed>}>
+     */
+    public static function witnessCases(): array
+    {
+        $unseen = ['inTransaction' => true, 'txidDirect' => '!25P02', 'rollbackTo' => '3B001', 'intact' => false, 'phase' => 'started', 'b' => true];
+
+        return [
+            // The ordinary failure: the proof holds, so the run may remove its own record.
+            'A ordinary failing statement' => ['ordinary-failure', ['inTransaction' => true, 'txidDirect' => '!25P02', 'rollbackTo' => 'ok', 'intact' => true, 'phase' => 'started', 'b' => false]],
+            'E PHP exception, no SQL error' => ['php-exception', ['inTransaction' => true, 'txidDirect' => 'T0', 'rollbackTo' => 'ok', 'intact' => true, 'phase' => 'started', 'b' => false]],
+            // Every case below leaves committed work or a different transaction: the proof must fail.
+            'B raw ROLLBACK, write, raw BEGIN, failing statement' => ['raw-rollback-write-begin-failure', $unseen],
+            'B2 public rollback(), write, public beginTransaction(), failing statement' => ['public-rollback-write-begin-failure', $unseen],
+            'C raw COMMIT, raw BEGIN, failing statement' => ['raw-commit-begin-failure', ['inTransaction' => true, 'txidDirect' => '!25P02', 'rollbackTo' => '3B001', 'intact' => false, 'phase' => 'in_transaction', 'b' => false]],
+            'D raw ROLLBACK, write, failing statement (no BEGIN)' => ['raw-rollback-write-failure', ['inTransaction' => false, 'txidDirect' => 'other-txid', 'rollbackTo' => '25P01', 'intact' => false, 'phase' => 'started', 'b' => true]],
+            'G file re-creates the witness savepoint in a new transaction' => ['raw-rollback-begin-same-savepoint-failure', ['inTransaction' => true, 'txidDirect' => '!25P02', 'rollbackTo' => 'ok', 'intact' => false, 'phase' => 'started', 'b' => true]],
+            // A file that releases our savepoint then fails: unprovable, so manual review. A false positive by design.
+            'H file releases the witness savepoint, failing statement' => ['file-releases-the-witness-failure', ['inTransaction' => true, 'txidDirect' => '!25P02', 'rollbackTo' => '3B001', 'intact' => false, 'phase' => 'started', 'b' => false]],
+        ];
     }
 
     // ── Characterisation: what the current code does (passes today) ──
@@ -267,6 +297,39 @@ class MigrationAtomicityTest extends TestCase
         // Not a residual: the committed marker is what makes this crash decidable (a runaway COMMIT).
         $this->assertSame(['up/in_transaction/atomic'], $this->attempts());
         $this->assertTrue($this->tableExists('rz_demo_b'));
+    }
+
+    /**
+     * Probe of the proof the proposal specifies for the failure handler (§4.2): ROLLBACK TO the witness savepoint,
+     * then compare txid_current() with T0. NOT a test of the manager. The expectations are what PostgreSQL does.
+     *
+     * @param array<string, mixed> $expected
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('witnessCases')]
+    public function testMechanismTheSavepointWitnessProvesOnlyAnIntactBoundaryAfterAFailedStatement(string $case, array $expected): void
+    {
+        $this->assertSame($expected, $this->probeFailureWitness($case, self::FILE));
+    }
+
+    /**
+     * KNOWN RESIDUAL R1, NOT FIXED, pinned as the CAUSE of finding N1: after a failed statement the transaction is
+     * aborted, so the txid witness is unreadable (25P02), and PDO::inTransaction() is true for the original
+     * transaction and for a reopened one. An ordinary failure (A) and an unseen rollback with a committed write and a
+     * reopened transaction (B) therefore look identical to a handler that has only those two, and leave the same
+     * record, while B's write is committed. A handler that removed its record on that evidence would let the next run
+     * re-run the file over committed work. This is why the proposal does not rely on them.
+     */
+    public function testKnownResidualR1DAFailedStatementHidesTheTxidSoAnUnseenRollbackLooksLikeAnOrdinaryFailure(): void
+    {
+        $ordinary = $this->probeFailureWitness('ordinary-failure', self::FILE);
+        $this->reopenSession();
+        $unseen = $this->probeFailureWitness('raw-rollback-write-begin-failure', self::FILE . '_unseen');
+
+        foreach (['inTransaction', 'txidDirect', 'phase'] as $key) {
+            $this->assertSame($ordinary[$key], $unseen[$key], "KNOWN RESIDUAL R1, NOT FIXED: '{$key}' cannot tell the ordinary failure from the unseen rollback");
+        }
+        $this->assertFalse($ordinary['b'], 'the ordinary failure committed nothing');
+        $this->assertTrue($unseen['b'], 'KNOWN RESIDUAL R1, NOT FIXED: the unseen rollback left a committed write the record does not show');
     }
 
     // ── Contract: the desired behaviour (fails today; opt in to run) ─
@@ -810,7 +873,180 @@ class MigrationAtomicityTest extends TestCase
         $this->assertStringContainsString('manual review', $this->expectFailure($fresh, 'rollback')->getMessage(), 'CONTRACT: rollback() is refused');
     }
 
-    // §7 of the proposal: status is read-only; every state transition takes the runner lock.
+    // N1 of the second review: the failure handler cannot read txid_current() after a failed statement. The pair below
+    // separates the ordinary failure (the run may remove its own record: provably definite) from a boundary the
+    // manager did not see (the record is kept, manual review, never a plain pending file).
+
+    #[Group('rz-g1-contract')]
+    public function testContractAnOrdinaryFailingStatementLeavesNoRecordAndAPlainPendingFile(): void
+    {
+        $this->requireContract();
+        $manager = $this->manager($this->migrationDir(
+            $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)') . $this->raw('INSERT INTO rz_demo_missing (id) VALUES (1)'),
+        ));
+
+        $this->expectFailure($manager);
+
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT: the file rolled back as a whole');
+        $this->assertSame([], $this->attempts(), 'CONTRACT: a provably definite rollback (savepoint proof) removes the run\'s own record');
+        $this->assertSame('pending', $manager->getStatus()[0]['state'] ?? null, 'CONTRACT: plain pending');
+    }
+
+    #[Group('rz-g1-contract')]
+    public function testContractAnUnseenRollbackAReopenedTransactionAndAFailingStatementKeepTheRecordForManualReview(): void
+    {
+        $this->requireContract();
+        $dir = $this->migrationDir(
+            $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)')
+            . "\$pdo = \$schema->getDatabase()->getDBAdapter();\n"
+            . "\$pdo->exec('ROLLBACK');\n"
+            . $this->raw('CREATE TABLE rz_demo_b (id integer PRIMARY KEY)')
+            . "\$pdo->exec('BEGIN');\n"
+            . $this->raw('INSERT INTO rz_demo_missing (id) VALUES (1)'),
+        );
+        $manager = $this->manager($dir);
+
+        $this->expectFailure($manager);
+
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT: the CREATE before the ROLLBACK was rolled back');
+        $this->assertTrue($this->tableExists('rz_demo_b'), 'the write after the ROLLBACK is committed');
+        $kept = $this->attempts();
+        $this->assertContains($kept, [['up/started/atomic'], ['up/manual_review/atomic']], 'CONTRACT: the record is kept, never self-removed, because the rollback cannot be proven definite');
+        $this->assertSame('manual_review', $manager->getStatus()[0]['state'] ?? null, 'CONTRACT: manual review, not a plain pending file');
+        $this->assertSame(0, $this->ledgerRows());
+        $this->assertStringContainsString('manual review', $this->expectFailure($this->manager($dir))->getMessage(), 'CONTRACT: the next run is refused over the committed write');
+    }
+
+    #[Group('rz-g1-contract')]
+    public function testContractARawCommitAReopenedTransactionAndAFailingStatementKeepTheRecordForManualReview(): void
+    {
+        $this->requireContract();
+        $dir = $this->migrationDir(
+            $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)')
+            . "\$pdo = \$schema->getDatabase()->getDBAdapter();\n"
+            . "\$pdo->exec('COMMIT');\n"
+            . "\$pdo->exec('BEGIN');\n"
+            . $this->raw('INSERT INTO rz_demo_missing (id) VALUES (1)'),
+        );
+        $manager = $this->manager($dir);
+
+        $this->expectFailure($manager);
+
+        $this->assertTrue($this->tableExists('rz_demo_a'), 'committed by the runaway COMMIT');
+        $this->assertContains($this->attempts(), [['up/in_transaction/atomic'], ['up/manual_review/atomic']], 'CONTRACT: the handler reads the committed marker and deletes nothing');
+        $this->assertSame('manual_review', $manager->getStatus()[0]['state'] ?? null);
+        $this->assertSame(0, $this->ledgerRows());
+        $this->assertStringContainsString('manual review', $this->expectFailure($this->manager($dir))->getMessage(), 'CONTRACT: the next run is refused');
+    }
+
+    /**
+     * Through public API only (rollback(), beginTransaction()). The assertion holds with or without the proposed
+     * refusal of §4.1: with it the unbalanced rollback() never runs and the file rolls back as a whole; without it
+     * the committed write must not be left under a plain pending file.
+     */
+    #[Group('rz-g1-contract')]
+    public function testContractAnUnbalancedPublicRollbackAReopenedTransactionAndAFailingStatementNeverLeaveACommittedWriteUnderAPlainPendingFile(): void
+    {
+        $this->requireContract();
+        $dir = $this->migrationDir(
+            $this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)')
+            . "\$db = \$schema->getDatabase();\n"
+            . "\$db->rollback();\n"
+            . $this->raw('CREATE TABLE rz_demo_b (id integer PRIMARY KEY)')
+            . "\$db->beginTransaction();\n"
+            . $this->raw('INSERT INTO rz_demo_missing (id) VALUES (1)'),
+        );
+        $manager = $this->manager($dir);
+
+        $this->expectAnyFailure($manager);
+
+        $this->assertFalse($this->tableExists('rz_demo_a'), 'CONTRACT: the file never leaves its first statement committed');
+        if ($this->tableExists('rz_demo_b')) {
+            $this->assertNotSame([], $this->attempts(), 'CONTRACT: a committed write after an unseen rollback keeps the record');
+            $this->assertSame('manual_review', $manager->getStatus()[0]['state'] ?? null, 'CONTRACT: and the file is manual review');
+        } else {
+            $this->assertSame('pending', $manager->getStatus()[0]['state'] ?? null, 'CONTRACT: refused beforehand, so a plain pending file');
+        }
+        $this->assertSame(0, $this->ledgerRows());
+    }
+
+    // N2 of the second review: the driver registry must not be a second route to a global off switch.
+
+    #[Group('rz-g1-contract')]
+    public function testContractProposedRegisteringANonConformingDriverUnderTheBuiltInPgsqlNameIsRefused(): void
+    {
+        $this->requireContract();
+        $stub = new class() extends Driver {
+            public function getType(): string
+            {
+                return 'pgsql';
+            }
+
+            public function connect(array $config): bool
+            {
+                return false;
+            }
+
+            public function getConnectionOptions(): array
+            {
+                return [];
+            }
+
+            public function tableExists(string $tableName): bool
+            {
+                return false;
+            }
+
+            public function getCharset(): array
+            {
+                return [];
+            }
+
+            public function getCollation(string $charset): array
+            {
+                return [];
+            }
+
+            public function setTimezone(string $timezone): void
+            {
+            }
+
+            public function getLimitSyntax(int $position, int $length): string
+            {
+                return '';
+            }
+
+            public function getAutoIncrementSyntax(int $length): string
+            {
+                return '';
+            }
+
+            public function getUpsertSyntax(string $tableName, array $columns, array $duplicateKeys, callable $valueGetter): string
+            {
+                return '';
+            }
+
+            public function getConcatSyntax(array $parts): string
+            {
+                return '';
+            }
+        };
+
+        $refused = false;
+
+        try {
+            Database::registerDriver('pgsql', $stub::class);
+        } catch (Throwable) {
+            $refused = true;
+        } finally {
+            // The registry is process-wide: put the built-in driver back whatever happened above.
+            Database::registerDriver('pgsql', PostgreSQL::class);
+        }
+
+        $this->assertTrue($refused, 'CONTRACT (proposed, §5): a built-in type name cannot be re-registered with a driver that reports no transactional DDL');
+    }
+
+    // §6 of the proposal: status is read-only; every state transition takes the runner lock.
 
     #[Group('rz-g1-contract')]
     public function testContractStatusNeverModifiesTheDatabase(): void
@@ -971,18 +1207,102 @@ class MigrationAtomicityTest extends TestCase
      * the intent table (created here; Razy has none), the record committed in autocommit as 'started', then the
      * manager's transaction at level 1 and the marker UPDATE to 'in_transaction' as its first statement.
      */
-    private function startHandDrivenAttempt(): void
+    private function startHandDrivenAttempt(string $migration = self::FILE): void
     {
         $this->pdo->exec(
-            'CREATE TABLE razy_migration_attempts (scope text NOT NULL, migration text NOT NULL, direction text NOT NULL, '
+            'CREATE TABLE IF NOT EXISTS razy_migration_attempts (scope text NOT NULL, migration text NOT NULL, direction text NOT NULL, '
             . 'phase text NOT NULL, atomic boolean NOT NULL, PRIMARY KEY (scope, migration, direction))',
         );
         $insert = $this->pdo->prepare("INSERT INTO razy_migration_attempts VALUES (?, ?, 'up', 'started', true)");
-        $insert->execute([self::SCOPE, self::FILE]);
+        $insert->execute([self::SCOPE, $migration]);
 
         $this->db->beginTransaction();
         $marker = $this->pdo->prepare("UPDATE razy_migration_attempts SET phase = 'in_transaction' WHERE scope = ? AND migration = ?");
-        $marker->execute([self::SCOPE, self::FILE]);
+        $marker->execute([self::SCOPE, $migration]);
+    }
+
+    /**
+     * §4.2 step 2 of the proposal, the witness part: read T0 inside the manager's transaction and set the witness
+     * savepoint. Returns T0.
+     */
+    private function armWitness(): string
+    {
+        $t0 = (string) $this->pdo->query('SELECT txid_current()')->fetchColumn();
+        $this->pdo->exec('SAVEPOINT ' . self::WITNESS);
+
+        return $t0;
+    }
+
+    /** A scalar read that reports an error as its SQLSTATE instead of throwing: "!25P02". */
+    private function scalarOrState(string $sql): string
+    {
+        try {
+            return (string) $this->pdo->query($sql)->fetchColumn();
+        } catch (PDOException $e) {
+            return '!' . $e->getCode();
+        }
+    }
+
+    /**
+     * Probe what a failure handler can read, and whether the proposed proof holds, after the file did `$case`.
+     * The case runs on the session under test, after steps 1-2 and the witness savepoint, then a statement fails
+     * (or, for `php-exception`, only a PHP exception is raised). Nothing here is the manager.
+     *
+     * @return array{inTransaction: bool, txidDirect: string, rollbackTo: string, intact: bool, phase: string, b: bool}
+     */
+    private function probeFailureWitness(string $case, string $migration): array
+    {
+        $this->startHandDrivenAttempt($migration);
+        $t0 = $this->armWitness();
+        $fail = static function (PDO $pdo): void {
+            try {
+                $pdo->exec('INSERT INTO rz_demo_missing (id) VALUES (1)');
+            } catch (PDOException) {
+                // expected: the statement fails and PostgreSQL aborts the transaction
+            }
+        };
+        $makeB = fn () => $this->pdo->exec('CREATE TABLE IF NOT EXISTS rz_demo_b (id integer PRIMARY KEY)');
+
+        match ($case) {
+            'ordinary-failure' => $fail($this->pdo),
+            'php-exception' => null,
+            'raw-rollback-write-begin-failure' => [$this->pdo->exec('ROLLBACK'), $makeB(), $this->pdo->exec('BEGIN'), $fail($this->pdo)],
+            'public-rollback-write-begin-failure' => [$this->db->rollback(), $makeB(), $this->db->beginTransaction(), $fail($this->pdo)],
+            'raw-commit-begin-failure' => [$this->pdo->exec('COMMIT'), $this->pdo->exec('BEGIN'), $fail($this->pdo)],
+            'raw-rollback-write-failure' => [$this->pdo->exec('ROLLBACK'), $makeB(), $fail($this->pdo)],
+            'raw-rollback-begin-same-savepoint-failure' => [
+                $this->pdo->exec('ROLLBACK'), $makeB(), $this->pdo->exec('BEGIN'), $this->pdo->exec('SAVEPOINT ' . self::WITNESS), $fail($this->pdo),
+            ],
+            'file-releases-the-witness-failure' => [$this->pdo->exec('RELEASE SAVEPOINT ' . self::WITNESS), $fail($this->pdo)],
+        };
+
+        // What the failure handler sees first: PDO's flag and the txid, which PostgreSQL refuses in an aborted transaction.
+        $inTransaction = $this->pdo->inTransaction();
+        $txidDirect = $this->scalarOrState('SELECT txid_current()');
+        // The proof of the proposal: ROLLBACK TO the witness savepoint, then read the txid and compare it with T0.
+        $rollbackTo = 'ok';
+        try {
+            $this->pdo->exec('ROLLBACK TO SAVEPOINT ' . self::WITNESS);
+        } catch (PDOException $e) {
+            $rollbackTo = (string) $e->getCode();
+        }
+        $intact = $rollbackTo === 'ok' && $this->scalarOrState('SELECT txid_current()') === $t0;
+
+        // What an unconditional "boundary intact" handler would do next, to show the record it would leave.
+        if ($this->pdo->inTransaction()) {
+            $this->pdo->exec('ROLLBACK');
+        }
+        $phase = $this->pdo->prepare('SELECT phase FROM razy_migration_attempts WHERE scope = ? AND migration = ?');
+        $phase->execute([self::SCOPE, $migration]);
+
+        return [
+            'inTransaction' => $inTransaction,
+            'txidDirect' => $txidDirect === $t0 ? 'T0' : (\ctype_digit($txidDirect) ? 'other-txid' : $txidDirect),
+            'rollbackTo' => $rollbackTo,
+            'intact' => $intact,
+            'phase' => (string) $phase->fetchColumn(),
+            'b' => $this->tableExists('rz_demo_b'),
+        ];
     }
 
     /** End the session under test from a peer session (a crash or a lost connection), then reopen on the same database. */

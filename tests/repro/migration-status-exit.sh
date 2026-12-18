@@ -183,7 +183,7 @@ out="$(cli rz_demo/atomic)"; apply_exit=$?
 printf '%s\n' "$out" | show
 leftover="$(table_a)"
 echo "  rz_demo_a exists after the failed apply: $leftover"
-[ "$leftover" = f ]; expect_true 'the first statement stayed committed (a complete rollback leaves nothing)' $?
+[ "$leftover" = f ]; expect_true 'a complete rollback leaves no table behind (today the first statement stays committed)' $?
 expect 'apply on the failing file' nonzero "$([ "$apply_exit" != 0 ] && echo nonzero || echo "$apply_exit")"
 echo '$ migrate rz_demo --status'
 out="$(cli --status)"; status_exit=$?
