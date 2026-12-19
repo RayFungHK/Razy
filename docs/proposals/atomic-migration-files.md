@@ -52,6 +52,14 @@ and `down` together, with the `25001` / `2D000` mapping, and is the first PR tha
 and atomicity in both directions; **PR 3** is the advisory lint. The contradiction of revision 6, where §8 put `down`
 in a third PR while §10 expected all 37 contract tests green after PR 2, is removed. R1 is still open, not fixed.
 
+Revision 7.1 (fix of six Lows of the r6 review). One driver rule written the same in §5, §8, §9, §11.5 and both
+changelog drafts: a non-`pgsql` PDO with the flag `false` keeps today's apply and rollback, unchanged and not refused;
+only a contradictory or unconfirmable answer is refused (L1). The leftover alternative to §11.4 in §10 is gone (L2).
+§10's runs table has TODAY, AFTER PR 1 and AFTER PR 2 columns; the PR 1 and PR 2 counts are expected, not run, and
+cases are counted by test group and execution result (L3, L6). The PR 1 changelog marks drift and an unreadable config
+as existing exit-1 behaviour (L4). Status on a ledger without the `atomic` column reads `null` without DDL, and a real
+read failure is never taken for a missing column (L5). R1 is still open, not fixed.
+
 ## 1. The gap
 
 `MigrationManager::migrate()` runs a pending file as two separate steps, `up()` and then `recordMigration()`
@@ -404,8 +412,8 @@ file is plainly pending and re-runs.
 |---|---|---|
 | PostgreSQL | `true`, **not overridable**: the method on `Driver\PostgreSQL` is `final` | contract §2 and the protocol of §4 apply. Verified on PostgreSQL 16 by the tests of §10. A subclass of the PostgreSQL driver cannot return `false`: that would be a global off switch in code, with no per-file declaration and no record, which §2.4 rules out. The only way to run a file non-atomically is the per-file declaration of §4.3 |
 | MySQL / MariaDB | `false` | **No claim is made. Not verified: no MySQL or MariaDB server was available, and nothing in this proposal or its tests ran against either.** The vendors document that most DDL statements commit implicitly, which is why a wrapper is not attempted here. Behaviour is unchanged from today: no wrapper, no intent record, no `atomic` value. A later proposal needs its own run on each server |
-| SQLite | `false` | **Not enabled in phase 1.** SQLite does support transactional DDL, so this is a scope decision, not a limit. Phase 1 leaves SQLite exactly as it behaves today (the characterisation test `testTodaySqliteIsAlsoNotAtomicAndStaysPending` pins it, and **it stays after PR 2**, §8): no wrapper, no intent record, no `atomic` value. Enabling it needs the §4 protocol proved against SQLite's own locking (its lock is a file lock, and the transaction-id witness has no SQLite equivalent), as a separate change |
-| custom `Driver` subclass (not a PostgreSQL subclass) | `false` by default | one rule, the same as the refusal below (maintainer ruling, §11.5, decided 2026-12-19): the protocol and the custom opt-in are enabled only when `PDO::ATTR_DRIVER_NAME === 'pgsql'` **and** `supportsTransactionalDdl() === true`; a contradictory or unconfirmable pair is refused. A custom class may therefore opt in by overriding the flag, **but only over a real `pgsql` PDO** (for example a class that wraps the PostgreSQL driver and reports type `pgsql`); over any other PDO the same override is refused (phase 1 enables only PostgreSQL). Unchanged until a driver opts in. Opting in is a decision of the driver's author, never a way to turn atomicity off for PostgreSQL |
+| SQLite | `false` | **Not enabled in phase 1.** SQLite does support transactional DDL, so this is a scope decision, not a limit. Phase 1 leaves SQLite exactly as it behaves today, with no refusal (non-`pgsql` PDO, flag `false`: the second row of the driver rule below; the characterisation test `testTodaySqliteIsAlsoNotAtomicAndStaysPending` pins it, and **it stays after PR 2**, §8): no wrapper, no intent record, no `atomic` value. Enabling it needs the §4 protocol proved against SQLite's own locking (its lock is a file lock, and the transaction-id witness has no SQLite equivalent), as a separate change |
+| custom `Driver` subclass (not a PostgreSQL subclass) | `false` by default | one rule, the same as the driver rule below (maintainer ruling, §11.5, decided 2026-12-19): the protocol and the custom opt-in are enabled only when `PDO::ATTR_DRIVER_NAME === 'pgsql'` **and** `supportsTransactionalDdl() === true`. A custom class whose PDO is not `pgsql` and whose flag is `false` keeps today's apply and rollback behaviour, unchanged and not refused. Only a contradictory or unconfirmable answer is refused. A custom class may therefore opt in by overriding the flag, **but only over a real `pgsql` PDO** (for example a class that wraps the PostgreSQL driver and reports type `pgsql`); the same override over any other PDO is a contradiction and is refused (phase 1 enables only PostgreSQL). Unchanged until a driver opts in. Opting in is a decision of the driver's author, never a way to turn atomicity off for PostgreSQL |
 
 **The registry is a second route to the same switch (second and third review, N2 and N3), and the manager decides
 from the ACTUAL PDO driver.** `Database::registerDriver()` accepts any `Driver` subclass for any type name, built-in
@@ -419,23 +427,28 @@ changes framework API behaviour for no gain, so it is **not adopted** (maintaine
 `registerDriver()` stays as it is. What is adopted, **as a proposal, neither built nor verified** (built in PR 2):
 
 - **The manager decides from the real PDO driver name** (`PDO::getAttribute(PDO::ATTR_DRIVER_NAME)` of the adapter it
-  will run on), for `migrate()`, `rollback()` and `reset()`, and **refuses before it runs any file**: before the
-  runner lock is used for work, before `ensureTrackingTable()`, before any intent record. It refuses when
-  - the PDO driver is `pgsql` and `supportsTransactionalDdl()` is `false`; or
-  - the two **contradict**: the driver's `getType()` says `pgsql` and the PDO says another name, or the flag says
-    `true` and the PDO is not `pgsql` (phase 1 enables only PostgreSQL; this is also what limits a custom driver's
-    opt-in in the table above: it works only over a real `pgsql` PDO); or
-  - it **cannot be confirmed**: no adapter, the attribute is unsupported, it throws or is not a string.
+  will run on), for `migrate()`, `rollback()` and `reset()`, before the runner lock is used for work, before
+  `ensureTrackingTable()` and before any intent record. One rule (§11.5), three outcomes:
+
+  | PDO driver name | `supportsTransactionalDdl()` | Outcome |
+  |---|---|---|
+  | `pgsql` | `true` | the protocol of §4 runs (built-in PostgreSQL driver, or a custom opt-in over a real `pgsql` PDO) |
+  | not `pgsql` | `false` | **today's apply and rollback behaviour, unchanged; no refusal** (MySQL, MariaDB, SQLite, a custom non-PostgreSQL driver) |
+  | `pgsql` | `false` | **contradictory**: the connection is PostgreSQL but the driver denies transactional DDL. Refused before any file |
+  | not `pgsql` | `true` | **contradictory** (phase 1 enables only PostgreSQL; this is what limits a custom opt-in to a real `pgsql` PDO). Refused before any file |
+  | the driver's `getType()` says `pgsql`, the PDO says another name | any | **contradictory**. Refused before any file |
+  | **cannot be confirmed**: no adapter, the attribute is unsupported, it throws or is not a string | any | refused before any file |
+
   The error names the cause ("the connection is PostgreSQL, the driver reports no transactional DDL; atomicity cannot
   be turned off"). It never falls back to applying files non-atomically.
-- Registry compatibility is kept: custom type names stay registrable, and a driver that really is not PostgreSQL keeps
-  working as today.
+- Registry compatibility is kept: custom type names stay registrable, and a driver that really is not PostgreSQL (its
+  PDO is not `pgsql` and its flag is `false`) keeps working as today and is never refused.
 
 Tests: the contract test `testContractProposedTheManagerRefusesBeforeAnyFileWhenThePdoDriverIsPgsqlButTheCapabilityIsNot`
 with **two data sets, the built-in name `pgsql` and a custom alias** (it restores the registry in `finally`), and PR 2
 tests for the contradictory and the unconfirmable cases.
 
-On a driver whose real PDO driver is **not** `pgsql` and whose flag is `false`, the manager **applies and rolls back files exactly as it does today**, so
+On a driver whose real PDO driver is **not** `pgsql` and whose flag is `false` (the second row of the table above), the manager **applies and rolls back files exactly as it does today**, with no refusal, so
 `isTransactional()` is read but has no effect, there is no intent record and no `atomic` value, and the CLI prints
 `[atomicity not enabled for this driver]` per module (from PR 2) so nothing is presented as atomic. The status changes
 of PR 1 are **not** per driver and are not "as today" on any driver: the read-only status paths (no
@@ -464,7 +477,8 @@ file drops the runner lock itself (§2.2, R13).
 
 `--status` **never modifies a table without a lock, and in fact never modifies one at all.** From PR 1 on, the read
 paths no longer call `ensureTrackingTable()`; a missing ledger, meta or attempts table reads as "empty" (every file pending, no
-record), and the first locked run creates them. A transition of the intent record (the flip to `manual_review`, a
+record), a ledger without the `atomic` column reads `atomic` as `null` (§7), and the first locked run creates or
+alters them. A transition of the intent record (the flip to `manual_review`, a
 resolve; there is no auto-clear of a leftover) is a write and happens only inside the closure of `withRunnerLock()`: the code that writes records goes through one private method that asserts the lock is held by this
 session, so a future caller cannot reach it from a status path. If the lock is held elsewhere the transition is
 refused with the existing lock-timeout error and the record is untouched
@@ -505,10 +519,15 @@ and exits 1. `--status` never clears anything.
 | Key | Values |
 |---|---|
 | `state` | `applied`, `pending`, `running`, `manual_review`. Checksum drift stays in `verifyChecksums()` as today and is rendered as `[DRIFT]` |
-| `atomic` | `true`, `false`, or `null` (pending, a row written before this change, or a driver without the capability) |
+| `atomic` | `true`, `false`, or `null`. `null` means not known: a pending file; a row written before RZ-G1; **a row written by the PR 1 release** (PR 1 writes `NULL` and claims nothing); a ledger that has **no `atomic` column yet** (status read before the first locked `migrate` added it; status never adds it); or a driver without the capability |
 
 Ledger gains one column, `atomic SMALLINT NULL` (`1` committed in one transaction, `0` declared non-transactional,
-`NULL` unknown). There is no `state` column in the ledger: in-flight and blocked states live only in the intent
+`NULL` unknown; from PR 2 on only, `1` and `0` are written). **A ledger without the column** (an older database that
+no locked run has touched since the upgrade) is read without it: status learns whether the column exists from a
+catalog read (`information_schema.columns` on PostgreSQL and MySQL, `PRAGMA table_info` on SQLite), not by catching a
+failed `SELECT`, and then reads `atomic` as `null`. It issues no DDL and no write. **A real read failure** (permission
+denied, a lost connection, any query error, also on the catalog read) is never taken for a missing column: it is an
+indeterminate failure, exit 1. There is no `state` column in the ledger: in-flight and blocked states live only in the intent
 record, so `getAppliedWithChecksum()`, `getApplied()`, `getPending()` and `verifyChecksums()` need no filter.
 
 `migrate <dist> --status` exit codes (**staged**, maintainer ruling):
@@ -534,7 +553,9 @@ cannot produce a state that needs the intent record:
 | `state = applied` / `pending` from the ledger, on every driver | yes | unchanged |
 | `atomic` key: `null` for every row, because PR 1 writes `atomic = NULL` (unknown) and claims no atomicity | yes | `true` / `false` for rows written by the atomic or the declared path; `null` stays for older rows and drivers without the capability |
 | status paths read-only (no `ensureTrackingTable()`; a missing table reads as empty) | yes (`testContractStatusNeverModifiesTheDatabase`) | unchanged |
-| exit 1 for drift; exit 1 for an indeterminate failure when the database or a module's config cannot be read | yes | unchanged |
+| a ledger without the `atomic` column: `atomic` reads `null`, the table is **not** altered (no DDL, no write) | yes | unchanged (`null` for such rows) |
+| exit 1 for drift, and for a module whose database config cannot be read or connected | **existing behaviour** (today's CLI already exits 1; unchanged) | unchanged |
+| exit 1 for a status read that fails after connecting (permission, connection, query error, also on the catalog read); never read as a missing column | yes (made explicit; today's exit code on this path is **not verified**, §10) | unchanged |
 | `--check`: exit 2 with a pending file and no exit-1 condition (script scenario 1, the `--check` line) | yes | also for `running` |
 | no `[OK]` line in status mode | yes | unchanged |
 | `state = running` / `manual_review`; exit 1 for manual review; exit 1 when the intent table cannot be read or the lock probe fails | **no**: there is no intent table before PR 2 | yes |
@@ -554,7 +575,7 @@ its own CHANGELOG entry, so no release announces behaviour that is not in it.
 
 | Release | Behaviour |
 |---|---|
-| the first release with PR 1 | **Status only.** Status paths read-only on every driver, `getStatus()` rows gain `state` (`applied`, `pending`) and `atomic` (`null`), ledger column `atomic` (written as `NULL`), `--check` added, drift and indeterminate failure exit 1, no `[OK]` line in status mode. Applying and rolling back files is **unchanged**; nothing is claimed atomic |
+| the first release with PR 1 | **Status only.** Status paths read-only on every driver, `getStatus()` rows gain `state` (`applied`, `pending`) and `atomic` (`null`), ledger column `atomic` (written as `NULL`), `--check` added, drift and an unreadable module config still exit 1 (existing behaviour), a failed status read exits 1 explicitly, a ledger without the `atomic` column is read as `null` without DDL, no `[OK]` line in status mode. Applying and rolling back files is **unchanged**; nothing is claimed atomic |
 | N, the first release with PR 2 | Atomic by default on PostgreSQL, **`up` and `down`**. `Migration::isTransactional()` permanent. Intent record, manual-review state (`running`, `manual_review`, exit 1) and the `--resolve` verbs. Raw `PDO::beginTransaction()` and an unbalanced public `commit()` / `rollback()` in a migration refused; `25001` / `2D000` mapped to named refusals. Every leftover intent record is manual review (§4.4). **No global off switch of any kind: no flag, no setter, no config key** |
 | the release with PR 3 | the advisory lint; no behaviour change |
 | later | nothing scheduled for the exit-code default (§7) |
@@ -572,19 +593,21 @@ Pull requests:
 2. **PR 2, `up` and `down` together; the first implementation, which does not merge without everything in it.**
    `Driver::supportsTransactionalDdl()` (`final` on the PostgreSQL driver), `Migration::isTransactional()`, the intent
    table, the statement guard, the refusal of an unbalanced public `commit()` / `rollback()` (§4.1, §11.4; legal nested
-   savepoints keep working and `Transaction`'s public API is shown unbroken), the manager's refusal to run unless the
-   real PDO driver is `pgsql` and the capability flag is `true` (§5, §11.5), the savepoint proof and the six removal
+   savepoints keep working and `Transaction`'s public API is shown unbroken), the manager's driver rule (§5, §11.5: the
+   protocol runs only when the real PDO driver is `pgsql` and the flag is `true`; a non-`pgsql` PDO with the flag
+   `false` keeps today's apply and rollback behaviour, unchanged and not refused; only a contradictory or unconfirmable
+   answer is refused), the savepoint proof and the six removal
    conditions (§4.2, §11.6), the transaction witness, `applyFile()` / `inFileTransaction()` on PostgreSQL for `up`,
    **`rollbackMigrations()` on the same machinery for `down` (`direction = down` records)**, the **`25001` and `2D000`
    mappings** to named refusals, the setting `manualReviewLockTimeout` (§4.2, §11.7), the manual-review block for
    `migrate()`, `rollback()` and `reset()` (read, never clear; §11.2), the `--resolve=<file>:applied|not-applied`
    verbs (§11.1), the CLI changes that need the intent record (`running`, `manual_review`, exit 1 for manual review,
    `[atomicity not enabled for this driver]`), the manager R1 known-limit tests for `up` and `down` (§10), and the two-way
-   CHANGELOG entry (draft below). **All 37 contract cases are unskipped and green**; PR 2 is the first PR that may say
+   CHANGELOG entry (draft below). **The remaining 36 contract cases run in the required opt-in job and are green, so all 37 are green** (with the one PR 1 moved into the normal suite); PR 2 is the first PR that may say
    so and the first that may claim atomicity, in both directions. **The three PostgreSQL `testToday*`
    characterisation tests are replaced by the matching contract tests in this PR (they pin a defect and cannot stay
    green);** **`testTodaySqliteIsAlsoNotAtomicAndStaysPending` is kept**, because it is the guard that "not enabled"
-   for SQLite stays true. R1 is **not** fixed by PR 2; its seven residuals (§4.4) stay listed and its limit tests stay.
+   for SQLite stays true and that the driver rule does not refuse a non-`pgsql` driver. R1 is **not** fixed by PR 2; its seven residuals (§4.4) stay listed and its limit tests stay.
 3. **PR 3, the advisory lint** (static scan of `SchemaBuilder::raw()` literals for declared-only statements, warning
    only). No behaviour change.
 
@@ -594,10 +617,12 @@ announces only PR 1's behaviour):
 > **RZ-G1 (status)** — **Behaviour change in status, none in applying migrations.** `getStatus()`, `verifyChecksums()`,
 > `getApplied()` and `migrate --status` no longer create or alter tables, on every driver: on a database where the
 > migration tables do not exist yet, status reads every file as pending and the first `migrate` run creates them.
-> `getStatus()` rows gain `state` (`applied` or `pending`) and `atomic` (`null`: not known); the ledger gains a nullable
-> `atomic` column, added by the next `migrate` run. `migrate --status` exits 1 for checksum drift or when the database
-> or a module's configuration cannot be read, takes `--check` (exit 2 when files are pending and nothing exits 1), and
-> no longer prints `[OK] Migration pass complete.` **Compatibility:** plain `--status` with pending files still exits 0;
+> `getStatus()` rows gain `state` (`applied` or `pending`) and `atomic` (`null`: not known, also for every row this
+> release writes); the ledger gains a nullable `atomic` column, added by the next `migrate` run, and status reads a
+> ledger that does not have it yet without altering it. A status read that fails (permission, connection, query error)
+> reports `[FAIL]` and exits 1. `migrate --status` takes `--check` (exit 2 when files are pending and nothing
+> exits 1) and no longer prints `[OK] Migration pass complete.`; it still exits 1 for checksum drift and when a module's
+> configuration cannot be read, as before. **Compatibility:** plain `--status` with pending files still exits 0;
 > code that relied on a status call creating the tracking tables must run `migrate` first; code that reads status rows
 > by key is unaffected (existing keys unchanged). This release does **not** change how migration files are applied or
 > rolled back and makes no atomicity claim.
@@ -623,12 +648,15 @@ unshipped behaviour:
 > migration that opens its own transaction with `PDO::beginTransaction()` is refused; use
 > `Database::beginTransaction()` or `Database::transaction()`, which nest as savepoints. A
 > `Database::commit()` or `Database::rollback()` without its own `beginTransaction()` before it is refused too, and
-> a connection that is PostgreSQL while its driver reports no transactional DDL is refused before any file runs.**
+> a contradictory driver (a PostgreSQL connection whose driver reports no transactional DDL, or a driver that claims
+> transactional DDL on a non-PostgreSQL connection) is refused before any file runs.**
 > `getStatus()` `state` can now also be `running` or `manual_review`, and `atomic` is `true` or `false` for rows written
-> from this release (`null` for older rows); `migrate --status` exits 1 for a file needing manual review. New setting
+> from this release (`null` for older rows, including those written by the release with the RZ-G1 status entry,
+> and while a ledger has not yet been given the column); `migrate --status` exits 1 for a file needing manual review. New setting
 > `manualReviewLockTimeout` (seconds, positive, default 2): the lock wait of the one write that marks a file for manual
-> review, nothing else. MySQL, MariaDB and SQLite apply and roll back files exactly as before (the status changes of
-> the earlier RZ-G1 status entry still apply); atomicity is not enabled for them and was not verified on MySQL or MariaDB.
+> review, nothing else. MySQL, MariaDB, SQLite and custom non-PostgreSQL drivers apply and roll back files exactly as
+> before and are not refused (the status changes of the earlier RZ-G1 status entry still apply); atomicity is not
+> enabled for them and was not verified on MySQL or MariaDB.
 
 ## 9. Implementation sketch (not the implementation)
 
@@ -637,7 +665,7 @@ column follows §8.
 
 | Function | PR | Change |
 |---|---|---|
-| `getStatus()` `:590`, `verifyChecksums()` `:361`, `getApplied()` `:318` | 1, 2 | PR 1: no `ensureTrackingTable()`; a missing table reads as empty; `getStatus()` adds `state` (`applied`, `pending`) and `atomic` (`null`). PR 2: the in-memory derivation of §6 (`running`, `manual_review`) from the intent records, and `atomic` from the ledger column |
+| `getStatus()` `:590`, `verifyChecksums()` `:361`, `getApplied()` `:318` | 1, 2 | PR 1: no `ensureTrackingTable()`; a missing table reads as empty; `getStatus()` adds `state` (`applied`, `pending`) and `atomic` (`null`); a ledger without the `atomic` column is detected by a catalog read and read as `null`, without DDL; a failed read (including the catalog read) is a read failure, never a missing column. PR 2: the in-memory derivation of §6 (`running`, `manual_review`) from the intent records, and `atomic` from the ledger column (a ledger without the column still reads `null`, without DDL) |
 | `ensureTrackingTable()` `:185` | 1, 2 | PR 1: called **only** from locked paths; `ADD COLUMN IF NOT EXISTS atomic` on PostgreSQL, tolerant duplicate-column handling elsewhere; `recordMigration()` writes `atomic = NULL`. PR 2: also creates the attempts table |
 | `src/system/terminal/migrate.inc.php` `:192` | 1, 2 | PR 1: `$renderStatus` returns drift and pending counts; the exit codes of §7 for drift, indeterminate failure and `--check`; drop the `[OK]` line in status mode. PR 2: manual-review count (every leftover `started` with the lock free counts as manual review) and its exit 1, `--resolve`, the `[atomicity not enabled for this driver]` line |
 | `migrate()` `:445` | 2 | under the lock, before the loop: `assertNoBlockingAttempts()`; refuse when a blocking record exists; in the loop replace `up()` + `recordMigration()` with `applyFile($name, $batch, $path, $migration)` |
@@ -649,7 +677,7 @@ column follows §8.
 | `resolveAttempt()` *(new)* | 2 | the two end states of §4.5 (§11.1), under the lock |
 | `manualReviewLockTimeout` *(new setting)* | 2 | seconds, required positive (`<= 0` rejected when read), default `2`; dist config and `.env.example`; used only by the `SET LOCAL lock_timeout` of the `manual_review` write (§4.2, §11.7) |
 | `Migration.php` | 2 | `isTransactional(): bool` returning `true` |
-| `MigrationManager.php` capability check *(new)* | 2 | the refusal of §5 (§11.5): before any work, compare the adapter's `PDO::ATTR_DRIVER_NAME` with `getType()` and `supportsTransactionalDdl()`; run the protocol only on `pgsql` with the flag `true`; refuse on `pgsql` with a false flag, on a contradiction, or when the name cannot be confirmed. `registerDriver()` is not changed |
+| `MigrationManager.php` capability check *(new)* | 2 | the driver rule of §5 (§11.5): before any work, compare the adapter's `PDO::ATTR_DRIVER_NAME` with `getType()` and `supportsTransactionalDdl()`; run the protocol only on `pgsql` with the flag `true`; keep today's apply and rollback, unchanged and not refused, on a non-`pgsql` PDO with the flag `false`; refuse only a contradiction (`pgsql` with a false flag, the flag `true` on a non-`pgsql` PDO, `getType()` `pgsql` on another PDO) or a name that cannot be confirmed. `registerDriver()` is not changed |
 | `Driver.php` | 2 | `supportsTransactionalDdl(): bool` returning `false`; `Driver/PostgreSQL.php` overrides it as **`final`** returning `true`, so a subclass of that driver cannot switch atomicity off (§5) |
 | `Transaction.php` | 2 | refusal of §4.1 (§11.4): an internal floor set by the manager while a file runs; `commit()` / `rollback()` that would take the level below it throw `TransactionException`; the public API and its existing tests unchanged |
 | `MigrationLock.php` | 2 | an `isHeldBySession()` check for the assertion above; no other change |
@@ -728,15 +756,24 @@ create for the run and drop at the end:
   database, which is a boolean assertion so that PHPUnit does not print the actual name), the script's `psql` errors
   are discarded and its CLI output is whitelisted line by line.
 
-Runs (all on PostgreSQL 16, throwaway server):
+Runs (all on PostgreSQL 16, throwaway server). The TODAY column was run on the current code (revision 6, carried
+unchanged); the AFTER PR 1 and AFTER PR 2 columns are **expected** counts, derived by reading the test assertions and
+the script, **not** from a run (no implementation exists). A case is counted by its test group (`rz-g1-contract`) and
+by its actual execution result in the JUnit log (passed, failed, skipped), never by a `testContract` name prefix: the
+case PR 1 moves keeps its name.
 
-| Run | Command | Expected |
-|---|---|---|
-| normal suite | `RAZY_TEST_PGSQL_HOST=... vendor/bin/phpunit tests/MigrationAtomicityTest.php` | the 4 `testToday*` and the 15 mechanism tests pass (the prepared-transaction test skips on a server with `max_prepared_transactions = 0`, the default), the 37 contract tests skip |
-| opt-in contract | `RAZY_RZ_G1_CONTRACT=1 ... phpunit tests/MigrationAtomicityTest.php` | **37 expected failures** on the current code, each on a `CONTRACT:` assertion or "was expected to fail"; **36** after PR 1 (`StatusNeverModifiesTheDatabase` moved, unchanged, into the normal suite, where it passes); **0** after PR 2, which unskips all 37 cases |
-| CLI script, observation | `RAZY_PHAR=... RAZY_TEST_PGSQL_HOST=... tests/repro/migration-status-exit.sh` | prints, exits 0 |
-| CLI script, contract | the same with `RAZY_RZ_G1_CONTRACT=1` | **5 expected failures** today (`CONTRACT FAILED` lines), exit 1; **4** after PR 1 (the `--check` exit 2 of scenario 1 passes), still exit 1; none after PR 2 |
-| migration area | `MigrationLockTest`, `MigrationTest`, `MigrationGovernanceTest`, `MigrateCommandTest` | green, unchanged |
+| Run | Command | TODAY (run) | AFTER PR 1 (expected) | AFTER PR 2 (expected) |
+|---|---|---|---|---|
+| normal suite | `RAZY_TEST_PGSQL_HOST=... vendor/bin/phpunit tests/MigrationAtomicityTest.php` | the 4 `testToday*` and the 15 mechanism tests pass (the prepared-transaction test skips on a server with `max_prepared_transactions = 0`, the default); the 37 contract cases (group `rz-g1-contract`) skip | as today, plus `testContractStatusNeverModifiesTheDatabase` passes outside the group; the other 36 contract cases skip | the three PostgreSQL `testToday*` are replaced by their contract counterparts, the SQLite pin and the mechanism tests stay; the remaining 36 contract cases skip here and run in the opt-in job |
+| opt-in contract | `RAZY_RZ_G1_CONTRACT=1 ... phpunit tests/MigrationAtomicityTest.php` | **37 failures**, each on a `CONTRACT:` assertion or "was expected to fail" | **36 failures**: the moved case is no longer in the group; the other 36 still fail, each for a PR 2 reason | **0 failures**: the remaining 36 turn green, so all 37 cases are green in total (36 in the group plus the moved one) |
+| CLI script, observation | `RAZY_PHAR=... RAZY_TEST_PGSQL_HOST=... tests/repro/migration-status-exit.sh` | prints, exits 0 | prints, exits 0 | prints, exits 0 |
+| CLI script, contract | the same with `RAZY_RZ_G1_CONTRACT=1` | **5** `CONTRACT FAILED` lines, exit 1 | **4**, exit 1: scenario 1's `--status --check` exit 2 passes; scenario 1's "no table left" and scenario 2's three lines still fail | **0**, exit 0 |
+| migration area | `MigrationLockTest`, `MigrationTest`, `MigrationGovernanceTest`, `MigrateCommandTest` | green | green, unchanged | green; `testPostgresMigrationRollsBackOpenTransactionBeforeUnlock` changes its expected message (§9, prototype evidence) |
+
+Not verified by any run: today's exit code of `migrate --status` when a status **read** fails after the module's
+database was connected (a permission error on the ledger, a lost connection, a query error). Today that path is an
+uncaught throw inside `$renderStatus`; its exit code was not determined, and nothing here claims the old CLI was
+tested on it. PR 1 makes it an explicit `[FAIL]` and exit 1 (§7) and tests that.
 
 Mechanism tests (normal suite, pass today). They drive §4.2 steps 1-2 by hand with Razy's public API and assert what
 is true **today** about the residual, and what PostgreSQL does for the proposed savepoint proof. **They are not evidence that R1 is fixed, and they must be changed on purpose by
@@ -759,7 +796,7 @@ Contract tests and the clause each pins (37):
 |---|---|
 | §2.1, §2.2 all or nothing; complete rollback = plain pending | `AFailingSecondStatement...`, `ALedgerWriteFailure...`, `AFailingDown...`, `ALedgerDeleteFailure...`, `EarlierFilesStayApplied...`, `AnUncommittedFileIsInvisible...`, `ABalancedInnerTransaction...` |
 | §4.1 refused beforehand | `ATransactionControlStatementIsRefusedBeforeItIsSent`, `AFileThatOpensItsOwnPdoTransaction...`, `AnUndeclaredNonTransactionalStatement...` |
-| §4.1 public-API route, **proposed** refusal (a maintainer who rejects the refusal replaces these two by the alive-witness cases below) | `ProposedAnUnbalancedPublicCommitIsRefused...`, `ProposedAnUnbalancedPublicRollbackIsRefused...` |
+| §4.1 public-API route, **proposed** refusal (adopted, §11.4; "proposed" means not built yet) | `ProposedAnUnbalancedPublicCommitIsRefused...`, `ProposedAnUnbalancedPublicRollbackIsRefused...` |
 | §4.2 independent record, committed before the work, removed with the ledger row | `AnIntentRecordIsCommittedBeforeTheFileRuns...` |
 | §4.2 witness: runaway `COMMIT`, `COMMIT; BEGIN`, raw `ROLLBACK` (connection alive) | `ADirectPdoCommitIsDetected...`, `ACommitThatReopensATransactionIsStillDetected`, `ARawRollbackThenAWriteIsDetectedWhileTheConnectionLives` |
 | §4.3 declared file visible, recorded before it runs | `ADeclaredNonTransactionalFileRunsOutside...` |
@@ -784,7 +821,11 @@ Contract tests and the clause each pins (37):
 
 Tests added with the PRs, not yet written (they need the implementation). **PR 1:** `getStatus()` on a driver without
 the capability (status keys of §5 and §7, `atomic` `null`, no attempts table, apply behaviour unchanged); the ledger
-column added under the lock and written as `NULL`; the `--check` and exit-code paths of the PR 1 column of §7.
+column added under the lock, and every row the PR 1 release writes reads `atomic` `null`; **an old ledger without the
+`atomic` column: status reads `null`, and afterwards the table definition is unchanged (no column added, no DDL, no
+row written)**; **a real read failure** (permission revoked on the ledger, a lost connection, a query error, each also
+on the catalog read) is reported as a read failure with exit 1 and never as a missing column; the `--check` and
+exit-code paths of the PR 1 column of §7.
 **PR 2:** the `--resolve` verbs (all four end states, refusal without an explicit module, refusal while the lock is
 held) and the block refusing `migrate()`, `rollback()` and `reset()` alike until resolved (§11.2); **the manager R1
 known-limit tests, for `up` and for `down`, named as limits and asserting that raw `ROLLBACK`, a write and a lost
@@ -792,8 +833,9 @@ connection give the same record, the same `manual_review` status and the same me
 later change can report R1 as closed without changing them**; the statement guard against a table of statements
 (comments, quotes, dollar-quoted bodies, multi-statement strings); the `25001` and `2D000` named refusals in both
 directions; a driver-double test that a subclass of the PostgreSQL driver cannot override
-`supportsTransactionalDdl()`; the §5 refusal for the contradictory and the unconfirmable cases (the `pgsql`-with-false
-case is the existing contract test), and a custom driver that opts in over a real `pgsql` PDO (§11.5); the
+`supportsTransactionalDdl()`; the §5 driver rule: refusal for the contradictory and the unconfirmable cases (the `pgsql`-with-false
+case is the existing contract test), and **no** refusal for a non-`pgsql` PDO with the flag `false` (apply and rollback
+as today; the SQLite pin is one such case), and a custom driver that opts in over a real `pgsql` PDO (§11.5); the
 `manualReviewLockTimeout` setting (default 2, `0` and negative values rejected, applied only by `SET LOCAL` in the
 `manual_review` write; on timeout the record stays `started` and the rerun is blocked); the savepoint proof inside the
 manager (all eight cases of the §4.2 table, plus `Database::transaction()` nesting levels, which the hand-driven probe
@@ -814,8 +856,12 @@ there (the SQLite pin runs). PR 1 must, and every later RZ-G1 PR keeps:
 1. add `MigrationAtomicityTest` to that filter;
 2. add a step that proves the class is **collected** and actually ran: for example
    `phpunit --list-tests --filter MigrationAtomicityTest` must list the expected number of tests, and the JUnit log of
-   the live run must show them executed, not skipped, with the opt-in contract cases the only skips;
-3. list the **normal suite** (opt-in contract cases skipped, green) and the **opt-in contract run**
+   the live run must show them executed, not skipped, with the only skips being the cases in the `rz-g1-contract`
+   group (item 4 keeps the prepared-transaction test out of the skips). The check keys on the **test group and the
+   actual execution result** in the JUnit log, never on a `testContract` name prefix: from PR 1 on,
+   `testContractStatusNeverModifiesTheDatabase` keeps its name, leaves the group and must be reported as executed and
+   passed;
+3. list the **normal suite** (the `rz-g1-contract` group skipped, everything else executed and green) and the **opt-in contract run**
    (`RAZY_RZ_G1_CONTRACT=1`) separately. Before PR 2 the contract run is red by design and is a manual run, not a CI
    gate; from PR 2 on it is a required job and must be green;
 4. start the job's PostgreSQL with `max_prepared_transactions` above 0 so the prepared-transaction mechanism test is not
@@ -839,8 +885,11 @@ built and tested in PR 2 (§8).
    beforehand, by a floor on `Transaction`'s level that keeps legal nested savepoints and a caught failure working.
    PR 2 proves that `Transaction`'s public API is not broken. Until PR 2 the route is open (R1 residual 3).
 5. **11.5 One driver rule.** The protocol, and a custom `Driver`'s opt-in, are enabled only when
-   `PDO::ATTR_DRIVER_NAME === 'pgsql'` **and** `supportsTransactionalDdl() === true`; a contradictory or unconfirmable
-   pair is refused before any file (§5). `registerDriver()` is unchanged (refusal 1 is not adopted).
+   `PDO::ATTR_DRIVER_NAME === 'pgsql'` **and** `supportsTransactionalDdl() === true`. A non-`pgsql` PDO with the flag
+   `false` (MySQL, MariaDB, SQLite, a custom non-PostgreSQL driver) keeps today's apply and rollback behaviour,
+   unchanged and not refused. Only a contradictory answer (a `pgsql` PDO with the flag `false`, the flag `true` on a
+   non-`pgsql` PDO, `getType()` `pgsql` on another PDO) or an unconfirmable one is refused before any file (§5).
+   `registerDriver()` is unchanged (refusal 1 is not adopted).
 6. **11.6 Self-cleaning.** A run removes its own intent record only when all six conditions of §4.2 hold; otherwise the
    record and the block stay, and the file is never re-run automatically.
 7. **11.7 `manualReviewLockTimeout`.** The setting's name is `manualReviewLockTimeout`: seconds, required positive
