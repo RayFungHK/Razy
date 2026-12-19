@@ -212,8 +212,7 @@ class MigrationManager
                 . '`batch` INT NOT NULL, '
                 . '`executed_at` DATETIME DEFAULT CURRENT_TIMESTAMP, '
                 . '`scope` VARCHAR(190) NOT NULL DEFAULT \'\', '
-                . '`checksum` VARCHAR(64) NOT NULL DEFAULT \'\', '
-                . '`atomic` SMALLINT NULL'
+                . '`checksum` VARCHAR(64) NOT NULL DEFAULT \'\''
                 . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
             'pgsql' => "CREATE TABLE IF NOT EXISTS \"{$tableName}\" ("
                 . '"id" SERIAL PRIMARY KEY, '
@@ -221,8 +220,7 @@ class MigrationManager
                 . '"batch" INTEGER NOT NULL, '
                 . '"executed_at" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, '
                 . '"scope" VARCHAR(190) NOT NULL DEFAULT \'\', '
-                . '"checksum" VARCHAR(64) NOT NULL DEFAULT \'\', '
-                . '"atomic" SMALLINT NULL'
+                . '"checksum" VARCHAR(64) NOT NULL DEFAULT \'\''
                 . ')',
             default => "CREATE TABLE IF NOT EXISTS \"{$tableName}\" ("
                 . '"id" INTEGER PRIMARY KEY AUTOINCREMENT, '
@@ -230,13 +228,13 @@ class MigrationManager
                 . '"batch" INTEGER NOT NULL, '
                 . '"executed_at" DATETIME DEFAULT CURRENT_TIMESTAMP, '
                 . '"scope" VARCHAR(190) NOT NULL DEFAULT \'\', '
-                . '"checksum" VARCHAR(64) NOT NULL DEFAULT \'\', '
-                . '"atomic" SMALLINT NULL'
+                . '"checksum" VARCHAR(64) NOT NULL DEFAULT \'\''
                 . ')',
         };
 
         $this->database->execute($this->database->prepare($sql));
 
+        // `atomic` is never in the CREATE: the same locked ALTER adds it to new and old tables alike.
         $this->healTrackingColumns($driverType, $tableName);
 
         // M4 manifest table (same memo: one DDL pass per instance)
