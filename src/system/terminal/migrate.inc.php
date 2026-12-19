@@ -54,6 +54,10 @@
  *   php Razy.phar migrate mysite
  *   php Razy.phar migrate mysite razymod/permissions --rollback=1
  *
+ * PostgreSQL upgrade: the first locked run (migrate, or rollback if that
+ * comes first) adds the ledger `atomic` column, which needs the table owner;
+ * a non-owner fails before any file or down() runs. Run it once as the owner.
+ *
  * Module database resolution follows the config-connect contract
  * (dossier §4.2 option 1, pioneered by razymod/permissions): each module's
  * per-distributor config declares {database: {type, connection[, name]}};
@@ -107,6 +111,8 @@ return function () {
         $this->writeLineLogging('  Bulk apply only runs modules declaring \'migration\' => \'deploy\' (package.php);', true);
         $this->writeLineLogging('  naming a module explicitly is the manual sign-off. --status always shows all.', true);
         $this->writeLineLogging('  Policy: web requests never migrate; this CLI is the migration surface.', true);
+        $this->writeLineLogging('  PostgreSQL upgrade: run the first locked run (migrate, or rollback) as the ledger owner, once;', true);
+        $this->writeLineLogging('  it adds the atomic column. Later runs need no ownership.', true);
         $this->writeLineLogging('', true);
     };
 

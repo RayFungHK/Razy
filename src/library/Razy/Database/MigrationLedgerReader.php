@@ -45,7 +45,9 @@ use Razy\Exception\DatabaseException;
  *    follows fails: a read failure, never a missing column. A role without
  *    USAGE on the ledger's schema gets NULL from to_regclass(); pg_class still
  *    shows the relation in that search_path schema, so that is a read failure
- *    too (postgresTableExists()), never a missing ledger.
+ *    too (postgresTableExists()), never a missing ledger. search_path is split
+ *    by PostgresSearchPath (quoted names, commas and "" in names, $user); a
+ *    value it cannot split reliably is a read failure as well.
  *  - mysql, mariadb: information_schema.tables / .columns, limited to
  *    DATABASE(). Known residuals, by reading only, NOT verified (no server was
  *    available): information_schema hides a table the role has no privilege
@@ -185,26 +187,34 @@ final class MigrationLedgerReader
      * the role has no USAGE on, exactly as for a missing one. So a NULL is read
      * as "absent" only when pg_class holds no relation of that name in a
      * search_path schema the role cannot use; otherwise it is a read failure
-     * (fail closed: a privilege problem is never a missing ledger).
+     * (fail closed: a privilege problem is never a missing ledger). The
+     * search_path entries are split by PostgresSearchPath, which throws when
+     * they cannot be decided reliably. A name that resolves wins: the ledger
+     * the unqualified statements use is readable, whatever else is hidden.
      */
     private function postgresTableExists(string $table): bool
     {
-        // No "::" casts: the statement compiler reads ":name" as a placeholder.
         // `resolved` is an integer, so the answer does not depend on how the PDO driver returns a boolean.
+        // No "::" casts: the statement compiler reads ":name" as a placeholder.
         $sql = 'SELECT CASE WHEN to_regclass(' . $this->literal($this->quote($table)) . ') IS NULL THEN 0 ELSE 1 END AS resolved, '
-            . '(SELECT string_agg(n.nspname, \', \') FROM pg_catalog.pg_class c '
-            . 'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = ' . $this->literal($table)
-            . " AND NOT pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND n.nspname IN ("
-            . "SELECT CASE WHEN btrim(s) IN ('\$user', '\"\$user\"') THEN CAST(current_user AS text) ELSE btrim(btrim(s), '\"') END "
-            . "FROM unnest(string_to_array(current_setting('search_path'), ',')) AS s)) AS hidden";
+            . "current_setting('search_path') AS search_path, CAST(current_user AS text) AS user_name";
         $row = $this->database->execute($this->database->prepare($sql))->fetchAll()[0] ?? [];
-
         if ((int) ($row['resolved'] ?? 0) === 1) {
             return true;
         }
 
-        if (($row['hidden'] ?? null) !== null) {
-            throw new DatabaseException("Migration status cannot read table '{$table}': it exists in schema '{$row['hidden']}', "
+        $schemas = PostgresSearchPath::schemas((string) ($row['search_path'] ?? ''), (string) ($row['user_name'] ?? ''));
+        if ($schemas === []) {
+            return false;
+        }
+        $sql = 'SELECT string_agg(n.nspname, \', \') AS hidden FROM pg_catalog.pg_class c '
+            . 'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = ' . $this->literal($table)
+            . " AND NOT pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND n.nspname IN ("
+            . \implode(', ', \array_map($this->literal(...), $schemas)) . ')';
+        $hidden = $this->database->execute($this->database->prepare($sql))->fetchAll()[0]['hidden'] ?? null;
+
+        if ($hidden !== null) {
+            throw new DatabaseException("Migration status cannot read table '{$table}': it exists in schema '{$hidden}', "
                 . 'which this connection may not use (no USAGE). A privilege problem is not a missing ledger.');
         }
 

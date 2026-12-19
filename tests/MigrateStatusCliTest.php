@@ -109,6 +109,22 @@ class MigrateStatusCliTest extends TestCase
         $this->assertSame([], $this->tables(), 'nothing was applied');
     }
 
+    /** The refusal comes before the distributor loads: the module's __onLoad never ran, and no distributor is even looked up. */
+    public function testCheckWithoutStatusIsRefusedBeforeTheDistributorLoads(): void
+    {
+        $this->site();
+        [$code, $out] = self::execute([\PHP_BINARY, $this->root . '/Razy.phar', 'migrate', 'rz_nosuch', '--check'], $this->root);
+        $this->assertSame(1, $code, $out);
+        $this->assertStringContainsString('--check requires --status', $out);
+        $this->assertStringNotContainsString('Distributor folder not found', $out);
+
+        $this->assertSame(1, $this->cli('rz_demo/cli', '--check')[0]);
+        $this->assertFileDoesNotExist($this->root . '/loaded', 'the distributor loaded the module');
+
+        $this->assertSame(0, $this->cli('--status')[0]);
+        $this->assertFileExists($this->root . '/loaded', 'a status run does load the module (the probe works)');
+    }
+
     public function testTheUsageTextSaysCheckRequiresStatusAndWritesNothingWithoutIt(): void
     {
         [$code, $out] = self::execute([\PHP_BINARY, $this->root . '/Razy.phar', 'migrate'], $this->root);
@@ -117,6 +133,7 @@ class MigrateStatusCliTest extends TestCase
         $this->assertStringContainsString('--check', $out);
         $this->assertStringContainsString('Requires --status', $out);
         $this->assertStringContainsString('(without --status: exit 1, nothing is written)', $out);
+        $this->assertStringContainsString('PostgreSQL upgrade: run the first locked run (migrate, or rollback) as the ledger owner, once;', $out);
     }
 
     // ── Helpers ──────────────────────────────────────────────────────
@@ -134,7 +151,8 @@ class MigrateStatusCliTest extends TestCase
         \file_put_contents($module . '/default/package.php', "<?php\nreturn ['name' => 'cli', 'version' => '0.0.1', 'author' => 'demo', "
             . "'description' => 'demo', 'api_name' => 'rz_demo_cli'];\n");
         \file_put_contents($module . '/default/controller/cli.php', "<?php\nnamespace Razy\\Module\\rz_demo_cli;\nuse Razy\\Agent;\nuse Razy\\Controller;\n"
-            . "return new class () extends Controller { public function __onLoad(Agent \$agent): bool { return true; } };\n");
+            . 'return new class () extends Controller { public function __onLoad(Agent $agent): bool { file_put_contents('
+            . \var_export($this->root . '/loaded', true) . ", 'x', FILE_APPEND); return true; } };\n");
         $config = $declareDatabase ? ['database' => ['type' => 'sqlite', 'connection' => ['database' => $this->root . '/cli.sqlite']]] : [];
         \file_put_contents($this->root . '/config/rz_demo/cli.php', '<?php return ' . \var_export($config, true) . ';');
         $this->migration(self::FILE, 'CREATE TABLE rz_cli_a (id INTEGER PRIMARY KEY)');

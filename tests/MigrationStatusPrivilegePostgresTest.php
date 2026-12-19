@@ -130,10 +130,7 @@ class MigrationStatusPrivilegePostgresTest extends TestCase
     {
         $this->createOldLedger();
         $this->writeMigration('2026_12_19_000002_RzStatusNext', 'CREATE TABLE rz_status_b (id integer PRIMARY KEY)');
-        $role = $this->createRole();
-        $this->pdo()->exec("GRANT USAGE, CREATE ON SCHEMA public TO {$role}");
-        $this->pdo()->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON razy_migrations, razy_migration_meta TO {$role}");
-        $this->pdo()->exec("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {$role}");
+        $role = $this->nonOwner();
         $before = $this->fingerprint();
 
         $this->assertReadFailure(fn () => $this->manager($this->asRole($role))->migrate(), 'must be owner of table razy_migrations', '(a) migrate');
@@ -151,5 +148,42 @@ class MigrationStatusPrivilegePostgresTest extends TestCase
         $this->assertSame([], \preg_grep('/^\s*ALTER\b/i', $db->getQueried()), '(c) the non-owner sent an ALTER');
         $this->assertNotSame($role, $this->pdo()->query("SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'razy_migrations'::regclass")
             ->fetchColumn(), '(d) the role does not own the ledger');
+    }
+
+    /**
+     * N5 (measured): a rollback is a locked run too, and runs the same heal. A non-owner whose first locked run after
+     * the upgrade is a rollback fails with "must be owner" before any down() runs, ledger unchanged. After the owner's
+     * one run, the same non-owner rolls back with no ALTER.
+     */
+    public function testAFirstRollbackByANonOwnerFailsBeforeAnyDownLikeTheFirstMigrate(): void
+    {
+        $marker = $this->migrationDir() . '/down-ran';
+        \file_put_contents($this->migrationDir() . '/' . self::FILE . '.php', "<?php\nreturn new class extends \\Razy\\Database\\Migration {\n"
+            . "    public function up(\\Razy\\Database\\SchemaBuilder \$schema): void { \$schema->raw('CREATE TABLE rz_status_a (id integer PRIMARY KEY)'); }\n"
+            . '    public function down(\Razy\Database\SchemaBuilder $schema): void { file_put_contents(' . \var_export($marker, true) . ", 'ran'); }\n};\n");
+        $this->createOldLedger();
+        $role = $this->nonOwner();
+        $before = $this->fingerprint();
+
+        $this->assertReadFailure(fn () => $this->manager($this->asRole($role))->rollback(), 'must be owner of table razy_migrations', 'rollback');
+        $this->assertFileDoesNotExist($marker, 'a down() ran');
+        $this->assertSame($before, $this->fingerprint(), 'the ledger changed');
+
+        $this->assertSame([], $this->manager($this->connect((string) $this->isolated))->migrate(), 'the owner runs once');
+        $db = $this->asRole($role);
+        $this->assertSame([self::FILE], $this->manager($db)->rollback());
+        $this->assertFileExists($marker);
+        $this->assertSame([], \preg_grep('/^\s*ALTER\b/i', $db->getQueried()), 'the non-owner sent an ALTER');
+    }
+
+    /** A role with schema USAGE and CREATE, ledger and manifest DML and the sequences, but no ownership. */
+    private function nonOwner(): string
+    {
+        $role = $this->createRole();
+        $this->pdo()->exec("GRANT USAGE, CREATE ON SCHEMA public TO {$role}");
+        $this->pdo()->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON razy_migrations, razy_migration_meta TO {$role}");
+        $this->pdo()->exec("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {$role}");
+
+        return $role;
     }
 }

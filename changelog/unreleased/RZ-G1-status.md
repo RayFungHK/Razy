@@ -3,7 +3,7 @@
 **Behaviour change in status, none in applying migrations.** `getStatus()`, `verifyChecksums()`,
 `getApplied()`, `getPending()`, `isUpToDate()` and `migrate --status` no longer create or alter tables, on every
 driver. On a database where the migration tables do not exist yet, status reads every file as pending and the first
-`migrate` run creates them. `getStatus()` rows gain `state` (`applied` or `pending`) and `atomic` (`null`: not known,
+`migrate` run creates them (one PostgreSQL exception, a same-named ledger the role may not use: see Compatibility). `getStatus()` rows gain `state` (`applied` or `pending`) and `atomic` (`null`: not known,
 for every row, also for a row whose column holds a value). The ledger gains a nullable `atomic` column, which the next
 `migrate` run adds under the runner lock. Status reads a ledger that does not have it yet without altering it, and
 does the same for an older ledger without the `scope` or `checksum` column (pre-M0 rows still read as scope `''`).
@@ -15,21 +15,31 @@ when it cannot read the manifest, or it does not match, it reads the ledger and 
 
 `migrate --status` takes `--check` (exit 2 when files are pending and nothing exits 1) and no longer prints
 `[OK] Migration pass complete.`. As before, it exits 1 for checksum drift and when a module's configuration cannot be
-read. `--check` requires `--status`: without it the command exits 1 before anything is loaded, so nothing is written
-(no table, no DDL, no row) and no migration file runs.
+read. `--check` requires `--status`: without it the command exits 1 before the distributor loads or any database is
+connected, so nothing is written (no table, no DDL, no row) and no migration file runs.
 
 This release does **not** change how migration files are applied or rolled back and makes no atomicity claim.
 
 ## Compatibility
 
-- **PostgreSQL upgrade: run the first `migrate` after this release as a role that owns the ledger table.** That run
-  adds the `atomic` column (`ALTER TABLE razy_migrations ADD COLUMN IF NOT EXISTS atomic ...`), and PostgreSQL allows
+- **PostgreSQL upgrade: run the first locked run after this release (`migrate`, or `rollback` if that comes first) as a
+  role that owns the ledger table.** That run adds the `atomic` column (`ALTER TABLE razy_migrations ADD COLUMN IF NOT EXISTS atomic ...`), and PostgreSQL allows
   `ALTER TABLE` only to the table's owner. A role with schema `CREATE` and ledger DML but not ownership fails with
   `must be owner of table razy_migrations` under the runner lock, before any migration file runs, so nothing is
-  half-applied. Do it once: run that first `migrate` as the owner. Ownership is needed for that run only: once the
-  column exists, `migrate` reads the catalog and sends no `ALTER TABLE`, so the same non-owner role then migrates as
-  before. SQLite has no owners. On MySQL and MariaDB the same run needs the `ALTER` privilege on the table (by
+  half-applied. A non-owner's first `rollback` fails the same way, before any `down()` runs (measured on PostgreSQL
+  16). Do it once: run that first `migrate` as the owner. Ownership is needed for that run only: once the column
+  exists, `migrate` and `rollback` read the catalog and send no `ALTER TABLE`, so the same non-owner role then migrates
+  and rolls back as before. SQLite has no owners. On MySQL and MariaDB the same run needs the `ALTER` privilege on the table (by
   reading the documentation; not run).
+- **PostgreSQL, shared `search_path`: status fails until the role's first `migrate`.** Status cannot tell a privilege
+  mistake from another role's ledger. Take a role whose `search_path` reaches a same-named ledger in a schema it may
+  not use (no `USAGE`), and which has no ledger of its own yet. For that role every status path fails (`--status` and
+  `--status --check` exit 1, `isUpToDate()` throws) instead of reading every file as pending. A deploy step that waits
+  for `--status --check` to return 2 before it runs `migrate` stops there. The way out: run `migrate` (it creates the
+  role's own ledger, which then resolves and is read normally), or take the other schema off that role's
+  `search_path`.
+- PostgreSQL `search_path` is split by the server's rules (quoted names, a comma or `""` inside a quoted name, `$user`).
+  A value that cannot be split reliably (for example a name over 63 bytes) is a read failure, never a missing ledger.
 - Plain `--status` with pending files still exits 0.
 - Exit 1 for checksum drift and for a module whose database config cannot be read or connected is **existing
   behaviour**, unchanged. Exit 1 for a status read that fails after connecting is **new and explicit**. Before, that

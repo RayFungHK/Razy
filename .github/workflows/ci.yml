@@ -392,7 +392,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          filter="ParameterBindingTest|SchemaPostgresLiveTest|DatabaseReconnectTest|MigrationLockTest|MigrationAtomicityTest|MigrationStatusPostgresTest|MigrationStatusPrivilegePostgresTest|MigrateCliPostgresTest"
+          filter="ParameterBindingTest|SchemaPostgresLiveTest|DatabaseReconnectTest|MigrationLockTest|MigrationAtomicityTest|MigrationStatusPostgresTest|MigrationStatusPrivilegePostgresTest|MigrationStatusSearchPathPostgresTest|MigrateCliPostgresTest"
           vendor/bin/phpunit --list-tests-xml pg-all.xml --filter "$filter" >/dev/null
           vendor/bin/phpunit --list-tests-xml pg-group.xml --group rz-g1-contract --filter "$filter" >/dev/null
           status=0
@@ -400,7 +400,8 @@ jobs:
             --fail-on-deprecation --fail-on-phpunit-deprecation --fail-on-phpunit-warning --fail-on-incomplete 2>&1 | tee pg.log || status=$?
           python3 -B tools/contract_group_check.py --mode normal --all pg-all.xml --group pg-group.xml --junit pg-junit.xml \
             --expect 'Razy\Tests\MigrationAtomicityTest=56' --expect 'Razy\Tests\MigrationStatusPostgresTest=12' \
-            --expect 'Razy\Tests\MigrationStatusPrivilegePostgresTest=16' --expect 'Razy\Tests\MigrateCliPostgresTest=4' \
+            --expect 'Razy\Tests\MigrationStatusPrivilegePostgresTest=17' --expect 'Razy\Tests\MigrateCliPostgresTest=4' \
+            --expect 'Razy\Tests\MigrationStatusSearchPathPostgresTest=20' \
             --expect-group 36 || status=1
           [ "$status" = 0 ] || echo "::error::postgres-backed suites not fully green (see the log and the check above)"
           exit "$status"
