@@ -286,6 +286,12 @@ $pending    = $manager->getPending();       // :213
 $manager->ensureTrackingTable();            // :111 — applied-migrations bookkeeping
 ```
 
+Status is read-only (RZ-G1 status): `getStatus()`, `verifyChecksums()`, `getApplied()`, `getPending()` and
+`isUpToDate()` never create or alter a table. A missing ledger reads as every file pending, and a failed read throws.
+Each `getStatus()` row also carries `state` (`'applied'` or `'pending'`) and `atomic` (`null`: not known; this
+release claims no atomicity). `php Razy.phar migrate <dist> --status` exits 1 for drift or a failed read. Add
+`--check` to also exit 2 when files are pending (plain `--status` still exits 0 for pending files).
+
 (`Database/Migration.php:52` abstract class; `SchemaBuilder.php:43`.)
 
 ## 6. ORM

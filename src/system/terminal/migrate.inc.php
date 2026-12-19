@@ -20,6 +20,8 @@
  *   php Razy.phar migrate <dist> <module_code>   Apply pending (one module,
  *                                                naming it IS the manual sign-off)
  *   php Razy.phar migrate <dist> --status        Show migration state without taking the runner lock
+ *   php Razy.phar migrate <dist> --status --check
+ *                                                Same, and exit 2 when files are pending
  *   php Razy.phar migrate <dist> <module_code> --rollback[=n]
  *                                                Rollback last n batches of ONE
  *                                                module (explicit module required —
@@ -32,8 +34,12 @@
  * deploy/manual) degrades to manual WITH a loud warning, never silently.
  *
  * Options:
- *   --status                 Print per-module applied/pending/drift table; exit non-zero
- *                            when any checksum drift is detected (deploy gate)
+ *   --status                 Print per-module applied/pending/drift table. Read-only: it
+ *                            never creates or alters a table. Exit 1 for checksum drift, a
+ *                            module whose database cannot be read or connected, or a status
+ *                            read that fails; else exit 0, also with pending files
+ *   --check                  With --status only: exit 2 when files are pending and nothing
+ *                            exits 1 (MigrationStatusExit holds the rule)
  *   --rollback[=n]           Roll back n batches (default 1); requires a module code
  *   --force                  Pass through to migrate(): proceed despite checksum drift
  *                            (operator decision only — never wire automation into it)
@@ -57,6 +63,7 @@
 namespace Razy;
 
 use Razy\Database\MigrationManager;
+use Razy\Database\MigrationStatusExit;
 use Razy\Database\ModuleDatabaseConnector;
 use Razy\Util\PathUtil;
 use Throwable;
@@ -84,9 +91,10 @@ return function () {
         $this->writeLineLogging('{@s:b}Migrate — deploy-time module schema management{@reset}', true);
         $this->writeLineLogging('', true);
         $this->writeLineLogging('Usage:', true);
-        $this->writeLineLogging('  {@c:cyan}php Razy.phar migrate <dist> [module_code] [--status|--rollback=n] [--force] [--lock-timeout=N]{@reset}', true);
+        $this->writeLineLogging('  {@c:cyan}php Razy.phar migrate <dist> [module_code] [--status [--check]|--rollback=n] [--force] [--lock-timeout=N]{@reset}', true);
         $this->writeLineLogging('', true);
-        $this->writeLineLogging('  {@c:green}--status{@reset}                  Show applied/pending/drift per module (skips runner lock)', true);
+        $this->writeLineLogging('  {@c:green}--status{@reset}                  Show applied/pending/drift per module (read-only, skips runner lock)', true);
+        $this->writeLineLogging('  {@c:green}--check{@reset}                   With --status: exit 2 when files are pending', true);
         $this->writeLineLogging('  {@c:green}--rollback[=n]{@reset}            Rollback n batches of ONE module (module code required)', true);
         $this->writeLineLogging('  {@c:green}--force{@reset}                   Proceed despite checksum drift (operator only)', true);
         $this->writeLineLogging('  {@c:green}--lock-timeout=<seconds>{@reset}  Seconds to wait for the runner lock (default: 30; 0 = fail fast)', true);
@@ -105,7 +113,13 @@ return function () {
 
     $domain = (string) ($options['domain'] ?? '*');
     $statusOnly = isset($options['status']);
+    $check = isset($options['check']);
     $force = isset($options['force']);
+
+    if ($check && !$statusOnly) {
+        $this->writeLineLogging('{@c:red}[ERROR]{@reset} --check is only valid with --status (it never applies anything)', true);
+        exit(1);
+    }
 
     $rollbackSteps = null;
 
@@ -167,6 +181,7 @@ return function () {
     $this->writeLineLogging('', true);
 
     $failures = 0;
+    $pendingFiles = 0;
     $considered = 0;
     /** @var list<string> $skippedManual */
     $skippedManual = [];
@@ -189,15 +204,27 @@ return function () {
     };
 
     /**
-     * Read-only --status render; returns true when checksum drift is present
-     * (the deploy gate: command exit code reflects it).
+     * Read-only --status render. Returns the module's drift and pending
+     * counts, or null when a status read failed (permission, connection,
+     * query error, catalog read): that is reported as [FAIL], never as an
+     * empty or pending ledger.
+     *
+     * @return array{drift: int, pending: int}|null
      */
-    $renderStatus = function (MigrationManager $manager): bool {
-        $drift = $manager->verifyChecksums();
+    $renderStatus = function (MigrationManager $manager): ?array {
+        try {
+            $drift = $manager->verifyChecksums();
+            $rows = $manager->getStatus();
+        } catch (Throwable $e) {
+            $this->writeLineLogging('  {@c:red}[FAIL]{@reset} status read failed: ' . $e->getMessage(), true);
+
+            return null;
+        }
+
         $applied = 0;
         $pending = 0;
 
-        foreach ($manager->getStatus() as $row) {
+        foreach ($rows as $row) {
             $marker = $row['applied'] ? '{@c:green}applied{@reset}' : '{@c:yellow}pending{@reset}';
 
             if ($row['applied']) {
@@ -230,7 +257,7 @@ return function () {
 
         $this->writeLineLogging(\sprintf('  {@c:cyan}summary{@reset} applied=%d pending=%d drift=%d', $applied, $pending, \count($drift)), true);
 
-        return $drift !== [];
+        return ['drift' => \count($drift), 'pending' => $pending];
     };
 
     $codes = \array_keys($modulesInfo);
@@ -280,7 +307,9 @@ return function () {
         $manager->addPath($migrationDir);
 
         if ($statusOnly) {
-            $failures += $renderStatus($manager) ? 1 : 0;
+            $counts = $renderStatus($manager);
+            $failures += ($counts === null || $counts['drift'] > 0) ? 1 : 0;
+            $pendingFiles += $counts['pending'] ?? 0;
 
             continue;
         }
@@ -343,6 +372,17 @@ return function () {
     if ($failures > 0) {
         $this->writeLineLogging("{@c:red}[FAIL]{@reset} {$failures} module(s) reported problems (see above)", true);
         exit(1);
+    }
+
+    if ($statusOnly) {
+        // A read-only run reports state; it completes no migration pass, so no [OK] line.
+        $exitCode = MigrationStatusExit::code($failures, $pendingFiles, $check);
+
+        if ($exitCode === MigrationStatusExit::PENDING) {
+            $this->writeLineLogging("{@c:yellow}[PENDING]{@reset} {$pendingFiles} file(s) pending (--check)", true);
+        }
+
+        exit($exitCode);
     }
 
     $this->writeLineLogging('{@c:green}[OK]{@reset} Migration pass complete.', true);

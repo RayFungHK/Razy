@@ -37,6 +37,14 @@ use Throwable;
  *   - migration: Migration filename (unique identifier)
  *   - batch: Batch number (incremented per migrate() call)
  *   - executed_at: Timestamp of execution
+ *   - scope, checksum: see M0 and M1 below
+ *   - atomic: NULL (unknown). This release writes NULL for every row and
+ *     claims no atomicity for any file (RZ-G1 status).
+ *
+ * Status reads (getStatus(), verifyChecksums(), getApplied(), getPending(),
+ * isUpToDate()) take no lock and never write: they go through
+ * MigrationLedgerReader, a missing table reads as empty, and only the locked
+ * migrate()/rollback()/reset() create or alter the tracking tables.
  *
  * Usage:
  *   $manager = new MigrationManager($database);                  // legacy '' scope
@@ -181,6 +189,11 @@ class MigrationManager
      *
      * Creates the table on first call. Uses driver-appropriate DDL
      * for MySQL, PostgreSQL, and SQLite.
+     *
+     * This writes (DDL). Inside the manager it runs only under the runner
+     * lock, from migrate(), rollback() and reset(); no status read calls it
+     * (RZ-G1 status). It stays public for compatibility: a caller that uses
+     * it directly runs DDL without the lock, as before.
      */
     public function ensureTrackingTable(): void
     {
@@ -199,7 +212,8 @@ class MigrationManager
                 . '`batch` INT NOT NULL, '
                 . '`executed_at` DATETIME DEFAULT CURRENT_TIMESTAMP, '
                 . '`scope` VARCHAR(190) NOT NULL DEFAULT \'\', '
-                . '`checksum` VARCHAR(64) NOT NULL DEFAULT \'\''
+                . '`checksum` VARCHAR(64) NOT NULL DEFAULT \'\', '
+                . '`atomic` SMALLINT NULL'
                 . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
             'pgsql' => "CREATE TABLE IF NOT EXISTS \"{$tableName}\" ("
                 . '"id" SERIAL PRIMARY KEY, '
@@ -207,7 +221,8 @@ class MigrationManager
                 . '"batch" INTEGER NOT NULL, '
                 . '"executed_at" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, '
                 . '"scope" VARCHAR(190) NOT NULL DEFAULT \'\', '
-                . '"checksum" VARCHAR(64) NOT NULL DEFAULT \'\''
+                . '"checksum" VARCHAR(64) NOT NULL DEFAULT \'\', '
+                . '"atomic" SMALLINT NULL'
                 . ')',
             default => "CREATE TABLE IF NOT EXISTS \"{$tableName}\" ("
                 . '"id" INTEGER PRIMARY KEY AUTOINCREMENT, '
@@ -215,35 +230,14 @@ class MigrationManager
                 . '"batch" INTEGER NOT NULL, '
                 . '"executed_at" DATETIME DEFAULT CURRENT_TIMESTAMP, '
                 . '"scope" VARCHAR(190) NOT NULL DEFAULT \'\', '
-                . '"checksum" VARCHAR(64) NOT NULL DEFAULT \'\''
+                . '"checksum" VARCHAR(64) NOT NULL DEFAULT \'\', '
+                . '"atomic" SMALLINT NULL'
                 . ')',
         };
 
         $this->database->execute($this->database->prepare($sql));
 
-        // Self-heal pre-M0 tables: CREATE IF NOT EXISTS is a no-op on existing
-        // tables, so ADD any missing governance column (idempotent per driver).
-        $existing = $this->trackingColumns($driverType, $tableName);
-        $columnDdl = match ($driverType) {
-            'mysql', 'mariadb' => [
-                'scope' => "ALTER TABLE `{$tableName}` ADD COLUMN `scope` VARCHAR(190) NOT NULL DEFAULT ''",
-                'checksum' => "ALTER TABLE `{$tableName}` ADD COLUMN `checksum` VARCHAR(64) NOT NULL DEFAULT ''",
-            ],
-            'pgsql' => [
-                'scope' => "ALTER TABLE \"{$tableName}\" ADD COLUMN \"scope\" VARCHAR(190) NOT NULL DEFAULT ''",
-                'checksum' => "ALTER TABLE \"{$tableName}\" ADD COLUMN \"checksum\" VARCHAR(64) NOT NULL DEFAULT ''",
-            ],
-            default => [
-                'scope' => "ALTER TABLE \"{$tableName}\" ADD COLUMN \"scope\" VARCHAR(190) NOT NULL DEFAULT ''",
-                'checksum' => "ALTER TABLE \"{$tableName}\" ADD COLUMN \"checksum\" VARCHAR(64) NOT NULL DEFAULT ''",
-            ],
-        };
-
-        foreach ($columnDdl as $column => $alter) {
-            if (!\in_array($column, $existing, true)) {
-                $this->database->execute($this->database->prepare($alter));
-            }
-        }
+        $this->healTrackingColumns($driverType, $tableName);
 
         // M4 manifest table (same memo: one DDL pass per instance)
         $metaTable = $this->qualifiedManifestName();
@@ -325,24 +319,15 @@ class MigrationManager
      * ('' = recorded before M1, unverifiable). Duplicated names (should not
      * exist within one scope) collapse to the LAST recorded hash.
      *
+     * Read-only: a missing ledger reads as [] and a failed read throws.
+     *
      * @return array<string, string>
      */
     public function getAppliedWithChecksum(): array
     {
-        $this->ensureTrackingTable();
-
-        $quoted = $this->quotedTableName();
-        $quotedScope = $this->database->getDBAdapter()->quote($this->scope);
-
-        $query = $this->database->execute(
-            $this->database->prepare(
-                "SELECT migration, checksum FROM {$quoted} WHERE scope = {$quotedScope} ORDER BY id ASC",
-            ),
-        );
-
         $map = [];
-        foreach ($query->fetchAll() as $row) {
-            $map[$row['migration']] = (string) ($row['checksum'] ?? '');
+        foreach ($this->ledgerReader()->rows() as $row) {
+            $map[$row['migration']] = $row['checksum'];
         }
 
         return $map;
@@ -409,14 +394,15 @@ class MigrationManager
      * fail-loud business (its `--status` deploy gate reports it); treating
      * drift as "not ready" would re-hash every applied file on every
      * request and silently merge two different failures into one answer.
+     *
+     * Read-only (RZ-G1 status): it runs per request without the runner lock,
+     * so it never creates or alters a table; missing tables read as pending.
      */
     public function isUpToDate(): bool
     {
-        $this->ensureTrackingTable();
-
         $manifest = $this->manifestHash();
 
-        if ($manifest !== null && $this->manifestMatches($manifest)) {
+        if ($manifest !== null && $this->ledgerReader()->manifest() === $manifest) {
             return true;
         }
 
@@ -582,55 +568,33 @@ class MigrationManager
      *   - batch: Batch number (null if not applied)
      *   - executed_at: Execution timestamp (null if not applied)
      *   - checksum: Recorded sha256 ('' = pending, or applied pre-M1)
+     *   - state: 'applied' or 'pending'
+     *   - atomic: null (not known) for every row: this release writes NULL
+     *     and claims no atomicity; a ledger without the column reads null too
      *
-     * Reads are scoped to this manager's scope (M0).
+     * Reads are scoped to this manager's scope (M0). Read-only: no table is
+     * created or altered, a missing ledger reads as every file pending, and a
+     * failed read throws (never read as "missing").
      *
-     * @return array<int, array{name: string, applied: bool, batch: int|null, executed_at: string|null, checksum: string}>
+     * @return array<int, array{name: string, applied: bool, batch: int|null, executed_at: string|null, checksum: string, state: string, atomic: bool|null}>
      */
     public function getStatus(): array
     {
-        $this->ensureTrackingTable();
-
-        $all = $this->discover();
-        $quoted = $this->quotedTableName();
-        $quotedScope = $this->database->getDBAdapter()->quote($this->scope);
-
-        // Get applied migration details (this scope)
-        $query = $this->database->execute(
-            $this->database->prepare(
-                "SELECT migration, batch, executed_at, checksum FROM {$quoted} WHERE scope = {$quotedScope} ORDER BY id ASC",
-            ),
-        );
-        $appliedRows = $query->fetchAll();
         $appliedMap = [];
-        foreach ($appliedRows as $row) {
+        foreach ($this->ledgerReader()->rows() as $row) {
             $appliedMap[$row['migration']] = $row;
         }
 
         $status = [];
 
-        // Include all discovered migrations
-        foreach ($all as $name => $path) {
-            $record = $appliedMap[$name] ?? null;
-            $status[] = [
-                'name' => $name,
-                'applied' => $record !== null,
-                'batch' => $record ? (int) $record['batch'] : null,
-                'executed_at' => $record['executed_at'] ?? null,
-                'checksum' => (string) ($record['checksum'] ?? ''),
-            ];
+        // Every discovered file, then applied rows whose files are gone (orphaned)
+        foreach ($this->discover() as $name => $path) {
+            $status[] = $this->statusRow($name, $appliedMap[$name] ?? null);
             unset($appliedMap[$name]);
         }
 
-        // Include applied migrations whose files are no longer present (orphaned)
         foreach ($appliedMap as $name => $record) {
-            $status[] = [
-                'name' => $name,
-                'applied' => true,
-                'batch' => (int) $record['batch'],
-                'executed_at' => $record['executed_at'] ?? null,
-                'checksum' => (string) ($record['checksum'] ?? ''),
-            ];
+            $status[] = $this->statusRow($name, $record);
         }
 
         return $status;
@@ -693,7 +657,9 @@ class MigrationManager
     }
 
     /**
-     * Physical column names of the tracking table, per driver catalog.
+     * Physical column names of the tracking table, per driver catalog. Used
+     * by the locked DDL path only; status reads use MigrationLedgerReader
+     * (SHOW COLUMNS throws on a missing table).
      *
      * @return list<string>
      */
@@ -703,8 +669,9 @@ class MigrationManager
 
         $sql = match ($driverType) {
             'mysql', 'mariadb' => "SHOW COLUMNS FROM {$quoted}",
-            'pgsql' => 'SELECT column_name AS name FROM information_schema.columns WHERE table_name = '
-                . $this->database->getDBAdapter()->quote($tableName),
+            // The same relation the unqualified statements resolve (search_path), not filtered by privileges.
+            'pgsql' => 'SELECT attname AS name FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass('
+                . $this->database->getDBAdapter()->quote($quoted) . ') AND attnum > 0 AND NOT attisdropped',
             default => "PRAGMA table_info({$quoted})",
         };
 
@@ -714,6 +681,63 @@ class MigrationManager
             static fn (array $row): string => (string) ($driverType === 'mysql' || $driverType === 'mariadb' ? $row['Field'] : $row['name']),
             $rows,
         ));
+    }
+
+    /**
+     * @param array{batch: int, executed_at: string|null, checksum: string}|null $record
+     *
+     * @return array{name: string, applied: bool, batch: int|null, executed_at: string|null, checksum: string, state: string, atomic: bool|null}
+     */
+    private function statusRow(string $name, ?array $record): array
+    {
+        return [
+            'name' => $name,
+            'applied' => $record !== null,
+            'batch' => $record['batch'] ?? null,
+            'executed_at' => $record['executed_at'] ?? null,
+            'checksum' => $record['checksum'] ?? '',
+            'state' => $record !== null ? 'applied' : 'pending',
+            // Nothing in this release is claimed atomic; reading the ledger's
+            // `atomic` value into this key is later work (proposal RZ-G1 §9).
+            'atomic' => null,
+        ];
+    }
+
+    private function ledgerReader(): MigrationLedgerReader
+    {
+        return new MigrationLedgerReader($this->database, $this->qualifiedTableName(), $this->qualifiedManifestName(), $this->scope);
+    }
+
+    /**
+     * Self-heal older tables: CREATE IF NOT EXISTS is a no-op on an existing
+     * table, so ADD any missing column. PostgreSQL adds `atomic` with ADD
+     * COLUMN IF NOT EXISTS; elsewhere an ALTER that fails is ignored only
+     * when the catalog then shows the column (a concurrent add), else it is
+     * rethrown. Runs under the runner lock (see ensureTrackingTable()).
+     */
+    private function healTrackingColumns(string $driverType, string $tableName): void
+    {
+        $existing = $this->trackingColumns($driverType, $tableName);
+        $q = $this->quoteIdentifier($tableName);
+        $columnDdl = [
+            'scope' => "ALTER TABLE {$q} ADD COLUMN " . $this->quoteIdentifier('scope') . " VARCHAR(190) NOT NULL DEFAULT ''",
+            'checksum' => "ALTER TABLE {$q} ADD COLUMN " . $this->quoteIdentifier('checksum') . " VARCHAR(64) NOT NULL DEFAULT ''",
+            'atomic' => "ALTER TABLE {$q} ADD COLUMN " . ($driverType === 'pgsql' ? 'IF NOT EXISTS ' : '') . $this->quoteIdentifier('atomic') . ' SMALLINT NULL',
+        ];
+
+        foreach ($columnDdl as $column => $alter) {
+            if (\in_array($column, $existing, true)) {
+                continue;
+            }
+
+            try {
+                $this->database->execute($this->database->prepare($alter));
+            } catch (Throwable $e) {
+                if ($driverType === 'pgsql' || !\in_array($column, $this->trackingColumns($driverType, $tableName), true)) {
+                    throw $e;
+                }
+            }
+        }
     }
 
     /**
@@ -728,14 +752,15 @@ class MigrationManager
     }
 
     /**
-     * Record a migration as applied in the tracking table.
+     * Record a migration as applied in the tracking table. `atomic` is
+     * written as NULL (unknown): this release claims no atomicity.
      */
     private function recordMigration(string $name, int $batch, string $checksum = ''): void
     {
         $pdo = $this->database->getDBAdapter();
         $quoted = $this->quotedTableName();
         $sql = \sprintf(
-            'INSERT INTO %s (migration, batch, scope, checksum) VALUES (%s, %d, %s, %s)',
+            'INSERT INTO %s (migration, batch, scope, checksum, atomic) VALUES (%s, %d, %s, %s, NULL)',
             $quoted,
             $pdo->quote($name),
             $batch,
