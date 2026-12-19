@@ -18,13 +18,26 @@
     "v2",
     "x86"
   ],
-  "raises": [],
+  "raises": [
+    {
+      "key": "tools",
+      "from": 2,
+      "to": 3,
+      "reason": "RZ-G1 PR 1: unit tests of contract_group_check.py, the Postgres job's group/JUnit execution check"
+    },
+    {
+      "key": ".github/workflows/ci.yml",
+      "from": 43,
+      "to": 48,
+      "reason": "RZ-G1 PR 1: prepared-transactions step (max_prepared_transactions > 0) and the manual opt-in rz-g1-contract job (proposal 10, CI requirement)"
+    }
+  ],
   "modules": {
     ".github": 1,
-    "tools": 2
+    "tools": 3
   },
   "workflows": {
-    ".github/workflows/ci.yml": 43,
+    ".github/workflows/ci.yml": 48,
     ".github/workflows/docker-publish.yml": 9
   }
 }

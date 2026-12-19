@@ -545,6 +545,11 @@ file is an ordinary pending one; that is what makes plain pending an honest "not
 
 `--status` also stops printing `[OK] Migration pass complete.` for a read-only run.
 
+**`--check` requires `--status`** (maintainer ruling, RZ-G1 PR 1). `migrate <dist> [module] --check` without
+`--status` exits 1 with an error, and it is refused before the distributor loads or any database is connected:
+nothing is written (no ledger or other table, no DDL, no row) and no migration file runs. It never falls back to an
+apply run.
+
 **What lands in which pull request (§8).** PR 1 changes status only and does not change how files are applied, so it
 cannot produce a state that needs the intent record:
 
@@ -558,6 +563,7 @@ cannot produce a state that needs the intent record:
 | exit 1 for a status read that fails after connecting (permission, connection, query error, also on the catalog read); never read as a missing column | yes (made explicit; today's exit code on this path is **not verified**, §10) | unchanged |
 | `--check`: exit 2 with a pending file and no exit-1 condition (script scenario 1, the `--check` line) | yes | also for `running` |
 | no `[OK]` line in status mode | yes | unchanged |
+| `--check` without `--status`: exit 1, nothing written, no file run | yes | unchanged |
 | `state = running` / `manual_review`; exit 1 for manual review; exit 1 when the intent table cannot be read or the lock probe fails | **no**: there is no intent table before PR 2 | yes |
 | a half-applied declared file exits 1, a second apply says "manual review" (script scenario 2); a failed apply leaves no table (scenario 1, first line) | **no**: needs `isTransactional()` and the atomic path | yes |
 

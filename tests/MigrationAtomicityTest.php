@@ -52,6 +52,9 @@ use Throwable;
  *        RAZY_RZ_G1_CONTRACT=1 RAZY_TEST_PGSQL_HOST=... vendor/bin/phpunit \
  *            tests/MigrationAtomicityTest.php
  *    Every assertion in a testContract* method is a contract assertion.
+ *    The opt-in set is the rz-g1-contract group, not the name prefix:
+ *    testContractStatusNeverModifiesTheDatabase passes since RZ-G1 PR 1 and
+ *    runs in the normal suite under its old name.
  *    Where a contract assertion names an API that does not exist yet
  *    (Migration::isTransactional(), the 'atomic' and 'state' status keys, the
  *    razy_migration_attempts table), the proposal defines it and the comment
@@ -1242,11 +1245,11 @@ class MigrationAtomicityTest extends TestCase
     }
 
     // §6 of the proposal: status is read-only; every state transition takes the runner lock.
+    // RZ-G1 PR 1 made this case pass, so it left the rz-g1-contract group and runs in the normal suite. Its name and
+    // its five assertions are unchanged.
 
-    #[Group('rz-g1-contract')]
     public function testContractStatusNeverModifiesTheDatabase(): void
     {
-        $this->requireContract();
         $manager = $this->manager($this->migrationDir($this->raw('CREATE TABLE rz_demo_a (id integer PRIMARY KEY)')));
 
         $status = $manager->getStatus();

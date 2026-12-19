@@ -230,6 +230,11 @@ class MigrationGovernanceTest extends TestCase
         $this->assertSame(['legacy_one'], $legacy->getApplied(), 'legacy rows visible to scope-\'\' manager (backward compat)');
         $this->assertSame([], $scoped->getApplied(), 'scoped manager does NOT silently adopt legacy rows (strict M0)');
 
+        // RZ-G1 status: reads never alter the table; the next locked run heals it.
+        $columns = \array_column($this->db->getDBAdapter()->query('PRAGMA table_info(' . MigrationManager::TRACKING_TABLE . ')')->fetchAll(), 'name');
+        $this->assertNotContains('scope', $columns, 'a status read must not add columns');
+        $this->assertSame([], $legacy->migrate());
+
         $rows = $this->trackingPdoRows();
         $this->assertSame('', $rows[0]['scope'], 'legacy row untouched, scope defaults to \'\'');
         $this->assertSame('', $rows[0]['checksum']);

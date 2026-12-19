@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [ main, master, develop ]
+  # RZ-G1: a manual run also runs the opt-in contract job (rz-g1-contract below).
+  workflow_dispatch:
   pull_request:
     # ready_for_review is what re-runs CI after a draft is marked ready (WS-26, 13w24).
     types: [opened, synchronize, reopened, ready_for_review]
@@ -218,6 +220,8 @@ jobs:
           # 13w32a: test-home ratchet joins this step (same python toolchain).
           python3 -B -m unittest discover -s tools -p 'test_lint_tests.py' -v
           python3 -B tools/lint_tests.py
+          # RZ-G1: the Postgres job's group/JUnit check keys on the group and the real outcome.
+          python3 -B -m unittest discover -s tools -p 'test_contract_group_check.py' -v
 
       - name: Setup PHP
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
@@ -356,13 +360,102 @@ jobs:
       - name: Install dependencies
         run: composer install --prefer-dist --no-progress --no-interaction
 
+      # RZ-G1: a service container takes no server flags, so raise
+      # max_prepared_transactions with ALTER SYSTEM and a restart, then prove it
+      # (MigrationAtomicityTest's prepared-transaction case must run, not skip).
+      - name: Enable prepared transactions on the job PostgreSQL
+        shell: bash
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$PG_CONTAINER" psql -U razy -d razy_test -qc "ALTER SYSTEM SET max_prepared_transactions = 10"
+          docker restart "$PG_CONTAINER" >/dev/null
+          for _ in $(seq 1 30); do docker exec "$PG_CONTAINER" pg_isready -U razy -d razy_test >/dev/null && break; sleep 1; done
+          mpt="$(docker exec "$PG_CONTAINER" psql -U razy -d razy_test -Atc "SHOW max_prepared_transactions")"
+          [ "$mpt" -gt 0 ] || { echo "::error::max_prepared_transactions is $mpt, must be above 0"; exit 1; }
+
       # RZ-02: parameter binding must hold on Postgres (booleans, quotes, JSON,
       # LIKE). RZ-07: the schema DSL and MigrationManager run real DDL here.
       # RZ-DB-SESSION: one server session per Database instance.
-      # Skips here are FAILURES — the service exists.
-      - name: Run Postgres-backed suites
+      # RZ-G1: MigrationAtomicityTest and the MigrationStatus*/MigrateCli PostgreSQL
+      # tests run here too, with every class count pinned below.
+      # A deprecation, notice, warning, risky or incomplete test fails the run (the
+      # --fail-on-* flags; PHPUnit exits 0 for those otherwise).
+      # Skips here are FAILURES — the service exists — with ONE exception: the
+      # opt-in contract cases of the PHPUnit group rz-g1-contract, which skip in
+      # the normal suite by design. tools/contract_group_check.py enforces both
+      # from the JUnit log: every collected test executed exactly once, every
+      # test outside the group passed, the only skips are group members. The
+      # group comes from --list-tests-xml --group, never from a test name.
+      - name: Run Postgres-backed suites (normal suite)
         shell: bash
         run: |
           set -o pipefail
-          vendor/bin/phpunit --no-coverage --filter "ParameterBindingTest|SchemaPostgresLiveTest|DatabaseReconnectTest|MigrationLockTest" 2>&1 | tee pg.log
-          grep -qE '^OK \([0-9]+ tests' pg.log || { echo "::error::postgres-backed suites not fully green (skips or failures — see log above)"; exit 1; }
+          filter="ParameterBindingTest|SchemaPostgresLiveTest|DatabaseReconnectTest|MigrationLockTest|MigrationAtomicityTest|MigrationStatusPostgresTest|MigrationStatusPrivilegePostgresTest|MigrationStatusSearchPathPostgresTest|MigrationStatusEncodingPostgresTest|MigrateCliPostgresTest"
+          vendor/bin/phpunit --list-tests-xml pg-all.xml --filter "$filter" >/dev/null
+          vendor/bin/phpunit --list-tests-xml pg-group.xml --group rz-g1-contract --filter "$filter" >/dev/null
+          status=0
+          vendor/bin/phpunit --no-coverage --filter "$filter" --log-junit pg-junit.xml --fail-on-warning --fail-on-risky --fail-on-notice \
+            --fail-on-deprecation --fail-on-phpunit-deprecation --fail-on-phpunit-warning --fail-on-incomplete 2>&1 | tee pg.log || status=$?
+          python3 -B tools/contract_group_check.py --mode normal --all pg-all.xml --group pg-group.xml --junit pg-junit.xml \
+            --expect 'Razy\Tests\MigrationAtomicityTest=56' --expect 'Razy\Tests\MigrationStatusPostgresTest=12' \
+            --expect 'Razy\Tests\MigrationStatusPrivilegePostgresTest=17' --expect 'Razy\Tests\MigrateCliPostgresTest=5' \
+            --expect 'Razy\Tests\MigrationStatusSearchPathPostgresTest=31' --expect 'Razy\Tests\MigrationStatusEncodingPostgresTest=2' \
+            --expect-group 36 || status=1
+          [ "$status" = 0 ] || echo "::error::postgres-backed suites not fully green (see the log and the check above)"
+          exit "$status"
+
+  # RZ-G1 opt-in contract run, listed apart from the normal suite. It is red by
+  # design until the atomic implementation lands (36 expected failures), so it
+  # runs only on a manual dispatch and is not a gate. The check still fails when
+  # a group member is skipped or missing, or a non-member is counted; the gate
+  # with --require-green comes with the implementation.
+  rz-g1-contract:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    name: RZ-G1 contract (opt-in, manual)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: razy
+          POSTGRES_PASSWORD: razy
+          POSTGRES_DB: razy_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U razy -d razy_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      RAZY_TEST_PGSQL_HOST: 127.0.0.1
+      RAZY_TEST_PGSQL_PORT: 5432
+      RAZY_TEST_PGSQL_DB: razy_test
+      RAZY_TEST_PGSQL_USER: razy
+      RAZY_TEST_PGSQL_PASSWORD: razy
+      RAZY_RZ_G1_CONTRACT: '1'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.3'
+          extensions: zip, curl, json, mbstring, pdo_sqlite, pdo_pgsql, ftp, openssl, sodium
+          coverage: none
+          tools: composer:v2
+
+      - name: Install dependencies
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Run the rz-g1-contract group (every member executed, none skipped)
+        shell: bash
+        run: |
+          set -o pipefail
+          vendor/bin/phpunit --list-tests-xml rzg1-all.xml tests/MigrationAtomicityTest.php >/dev/null
+          vendor/bin/phpunit --list-tests-xml rzg1-group.xml --group rz-g1-contract tests/MigrationAtomicityTest.php >/dev/null
+          vendor/bin/phpunit --no-coverage --group rz-g1-contract --log-junit rzg1-contract.xml tests/MigrationAtomicityTest.php 2>&1 | tee rzg1.log || true
+          python3 -B tools/contract_group_check.py --mode contract --all rzg1-all.xml --group rzg1-group.xml --junit rzg1-contract.xml --expect-group 36
