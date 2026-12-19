@@ -13,7 +13,10 @@ use Razy\Database\Driver\SQLite;
 use Razy\Database\MigrationLedgerReader;
 use Razy\Database\MigrationManager;
 use Razy\Database\MigrationStatusExit;
+use Razy\Database\Query;
+use Razy\Database\Statement;
 use ReflectionProperty;
+use RuntimeException;
 use Throwable;
 
 /**
@@ -224,6 +227,29 @@ class MigrationStatusReadOnlyTest extends TestCase
             unset($drivers['rzdemocustom']);
             $registry->setValue(null, $drivers);
         }
+    }
+
+    /** A table-catalog read that fails is a read failure, never a missing ledger (every file pending). */
+    public function testAFailedTableCatalogReadIsAReadFailureNeverAMissingLedger(): void
+    {
+        $dir = $this->dir();
+        $this->writeFile($dir, self::FILE, 'CREATE TABLE rz_status_a (id INTEGER PRIMARY KEY)');
+        $db = new class('rz_status_' . \bin2hex(\random_bytes(4))) extends Database {
+            public function execute(Statement $statement): Query
+            {
+                if (\str_contains($statement->getSyntax(), 'sqlite_master')) {
+                    throw new RuntimeException('rz-demo: injected catalog failure');
+                }
+
+                return parent::execute($statement);
+            }
+        };
+        $this->assertTrue($db->connectWithDriver('sqlite', ['database' => $dir . '/status.sqlite']));
+        $manager = new MigrationManager($db, self::SCOPE, lockTimeout: 0);
+        $manager->addPath($dir);
+
+        $this->expectExceptionMessage('injected catalog failure');
+        $manager->getStatus();
     }
 
     #[DataProvider('exitCases')]
