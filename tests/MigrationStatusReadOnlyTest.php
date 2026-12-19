@@ -233,27 +233,21 @@ class MigrationStatusReadOnlyTest extends TestCase
     }
 
     /**
-     * The case RZ-G1 PR 1 moved out of the rz-g1-contract group must keep its five assertions word for word (proposal
-     * §10: moved, never weakened) and must not be back in the group or behind the opt-in guard.
+     * The case RZ-G1 PR 1 moved out of the rz-g1-contract group is pinned whole (proposal §10: moved, never weakened):
+     * the SHA-256 of its body, arrange lines included, from `public function` to its closing brace. Any edit (an
+     * assertion, or getStatus() swapped for a literal) fails here and has to be made on purpose, with a new hash.
+     * It must also not be back in the group or behind the opt-in guard.
      */
-    public function testTheMovedContractCaseKeepsItsFiveAssertionsAndLeftTheGroup(): void
+    public function testTheMovedContractCaseIsUnchangedAndLeftTheGroup(): void
     {
         $source = (string) \file_get_contents(__DIR__ . '/MigrationAtomicityTest.php');
-        $start = \strpos($source, 'public function testContractStatusNeverModifiesTheDatabase(): void');
+        $start = \strpos($source, '    public function testContractStatusNeverModifiesTheDatabase(): void');
         $this->assertIsInt($start);
-        $end = \strpos($source, "\n    }\n", $start);
+        $end = (int) \strpos($source, "\n    }\n", $start) + 6;
         $body = \substr($source, $start, $end - $start);
         $before = \substr($source, \max(0, $start - 300), 300);
 
-        foreach ([
-            "\$this->assertFalse(\$this->tableExists('razy_migrations'), 'CONTRACT: the status path creates no table');",
-            "\$this->assertFalse(\$this->tableExists('razy_migration_meta'));",
-            '$this->assertFalse($this->tableExists(self::ATTEMPTS));',
-            "\$this->assertFalse(\$status[0]['applied']);",
-            "\$this->assertSame('pending', \$status[0]['state'] ?? null);",
-        ] as $assertion) {
-            $this->assertStringContainsString($assertion, $body);
-        }
+        $this->assertSame('554df4b357c39d4397f64730cbd774502929e455b4b44a7ecdf3565ea02c100c', \hash('sha256', $body), "the moved case changed:\n{$body}");
         $this->assertSame(5, \substr_count($body, '$this->assert'), 'exactly the five original assertions');
         $this->assertStringNotContainsString('requireContract', $body);
         $this->assertStringNotContainsString("#[Group('rz-g1-contract')]", \substr($before, (int) \strrpos($before, '}')));

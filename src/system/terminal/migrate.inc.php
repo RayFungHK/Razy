@@ -22,6 +22,7 @@
  *   php Razy.phar migrate <dist> --status        Show migration state without taking the runner lock
  *   php Razy.phar migrate <dist> --status --check
  *                                                Same, and exit 2 when files are pending
+ *                                                (--check requires --status)
  *   php Razy.phar migrate <dist> <module_code> --rollback[=n]
  *                                                Rollback last n batches of ONE
  *                                                module (explicit module required —
@@ -38,8 +39,10 @@
  *                            never creates or alters a table. Exit 1 for checksum drift, a
  *                            module whose database cannot be read or connected, or a status
  *                            read that fails; else exit 0, also with pending files
- *   --check                  With --status only: exit 2 when files are pending and nothing
- *                            exits 1 (MigrationStatusExit holds the rule)
+ *   --check                  Requires --status: exit 2 when files are pending and nothing
+ *                            exits 1 (MigrationStatusExit holds the rule). Without --status
+ *                            the command exits 1 before the distributor loads: nothing is
+ *                            written and no migration file runs
  *   --rollback[=n]           Roll back n batches (default 1); requires a module code
  *   --force                  Pass through to migrate(): proceed despite checksum drift
  *                            (operator decision only — never wire automation into it)
@@ -94,7 +97,8 @@ return function () {
         $this->writeLineLogging('  {@c:cyan}php Razy.phar migrate <dist> [module_code] [--status [--check]|--rollback=n] [--force] [--lock-timeout=N]{@reset}', true);
         $this->writeLineLogging('', true);
         $this->writeLineLogging('  {@c:green}--status{@reset}                  Show applied/pending/drift per module (read-only, skips runner lock)', true);
-        $this->writeLineLogging('  {@c:green}--check{@reset}                   With --status: exit 2 when files are pending', true);
+        $this->writeLineLogging('  {@c:green}--check{@reset}                   Requires --status: exit 2 when files are pending', true);
+        $this->writeLineLogging('                            (without --status: exit 1, nothing is written)', true);
         $this->writeLineLogging('  {@c:green}--rollback[=n]{@reset}            Rollback n batches of ONE module (module code required)', true);
         $this->writeLineLogging('  {@c:green}--force{@reset}                   Proceed despite checksum drift (operator only)', true);
         $this->writeLineLogging('  {@c:green}--lock-timeout=<seconds>{@reset}  Seconds to wait for the runner lock (default: 30; 0 = fail fast)', true);
@@ -116,8 +120,9 @@ return function () {
     $check = isset($options['check']);
     $force = isset($options['force']);
 
+    // Refused before anything loads or connects: no table, DDL, row or migration file (proposal §7).
     if ($check && !$statusOnly) {
-        $this->writeLineLogging('{@c:red}[ERROR]{@reset} --check is only valid with --status (it never applies anything)', true);
+        $this->writeLineLogging('{@c:red}[ERROR]{@reset} --check requires --status; nothing was applied or written', true);
         exit(1);
     }
 

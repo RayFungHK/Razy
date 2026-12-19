@@ -287,10 +287,13 @@ $manager->ensureTrackingTable();            // :111 — applied-migrations bookk
 ```
 
 Status is read-only (RZ-G1 status): `getStatus()`, `verifyChecksums()`, `getApplied()`, `getPending()` and
-`isUpToDate()` never create or alter a table. A missing ledger reads as every file pending, and a failed read throws.
+`isUpToDate()` never create or alter a table. A missing ledger reads as every file pending, and a failed read throws
+(`isUpToDate()` still answers `true` from a readable, matching manifest without reading the ledger rows).
 Each `getStatus()` row also carries `state` (`'applied'` or `'pending'`) and `atomic` (`null`: not known; this
 release claims no atomicity). `php Razy.phar migrate <dist> --status` exits 1 for drift or a failed read. Add
-`--check` to also exit 2 when files are pending (plain `--status` still exits 0 for pending files).
+`--check` to also exit 2 when files are pending (plain `--status` still exits 0 for pending files). `--check`
+requires `--status`: without it the command exits 1 and writes nothing. On PostgreSQL, run the first `migrate` after
+the upgrade as the ledger table's owner: it adds the `atomic` column, which needs ownership.
 
 (`Database/Migration.php:52` abstract class; `SchemaBuilder.php:43`.)
 

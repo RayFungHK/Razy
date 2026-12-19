@@ -655,23 +655,24 @@ class MigrationManager
     }
 
     /**
-     * Physical column names of the tracking table, per driver catalog. Used
-     * by the locked DDL path only; status reads use MigrationLedgerReader
-     * (SHOW COLUMNS throws on a missing table).
+     * Physical column names of the tracking table, per driver catalog, for the
+     * locked DDL path (SHOW COLUMNS throws on a missing table). PostgreSQL
+     * uses the status reader's catalog read, which fails closed on a schema
+     * the role may not use; an ALTER is issued only for a column it does not
+     * list, because ALTER TABLE needs the owner even when it would do nothing.
      *
      * @return list<string>
      */
     private function trackingColumns(string $driverType, string $tableName): array
     {
-        $quoted = $this->quotedTableName();
+        if ($driverType === 'pgsql') {
+            $reader = $this->ledgerReader();
 
-        $sql = match ($driverType) {
-            'mysql', 'mariadb' => "SHOW COLUMNS FROM {$quoted}",
-            // The same relation the unqualified statements resolve (search_path), not filtered by privileges.
-            'pgsql' => 'SELECT attname AS name FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass('
-                . $this->database->getDBAdapter()->quote($quoted) . ') AND attnum > 0 AND NOT attisdropped',
-            default => "PRAGMA table_info({$quoted})",
-        };
+            return $reader->tableExists($tableName) ? $reader->ledgerColumns() : [];
+        }
+
+        $quoted = $this->quotedTableName();
+        $sql = $driverType === 'mysql' || $driverType === 'mariadb' ? "SHOW COLUMNS FROM {$quoted}" : "PRAGMA table_info({$quoted})";
 
         $rows = $this->database->execute($this->database->prepare($sql))->fetchAll();
 
@@ -708,8 +709,10 @@ class MigrationManager
 
     /**
      * Self-heal older tables: CREATE IF NOT EXISTS is a no-op on an existing
-     * table, so ADD any missing column. PostgreSQL adds `atomic` with ADD
-     * COLUMN IF NOT EXISTS; elsewhere an ALTER that fails is ignored only
+     * table, so ADD a column the catalog does not list, and only then (once it
+     * exists, no ALTER is sent, so only the first run needs the PostgreSQL
+     * owner). PostgreSQL adds `atomic` with ADD COLUMN IF NOT EXISTS (a
+     * concurrent add is a no-op); elsewhere an ALTER that fails is ignored only
      * when the catalog then shows the column (a concurrent add), else it is
      * rethrown. Runs under the runner lock (see ensureTrackingTable()).
      */

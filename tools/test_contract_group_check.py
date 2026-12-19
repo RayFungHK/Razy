@@ -33,12 +33,14 @@ def list_xml(ids: list[str]) -> str:
     return f'<?xml version="1.0"?><testSuite xmlns="https://xml.phpunit.de/testSuite"><tests><testClass>{body}</testClass></tests></testSuite>'
 
 
-def junit_xml(outcomes: dict[str, str]) -> str:
+def junit_xml(outcomes: dict[str, str] | list[tuple[str, str]], indexed: bool = False) -> str:
+    """JUnit log; `indexed` writes a numeric data set the way PHPUnit names an unnamed one (`with data set #0`)."""
     cases = []
-    for test_id, outcome in outcomes.items():
+    for test_id, outcome in (outcomes.items() if isinstance(outcomes, dict) else outcomes):
         cls, rest = test_id.split("::", 1)
         method, _, data = rest.partition("#")
-        name = f'{method} with data set "{data}"' if data else method
+        name = (f"{method} with data set #{data}" if indexed and data.isdigit()
+                else f'{method} with data set "{data}"' if data else method)
         child = {"passed": "", "skipped": "<skipped/>", "failed": "<failure>x</failure>", "error": "<error>x</error>"}[outcome]
         cases.append(f"<testcase name={quoteattr(name)} class={quoteattr(cls)}>{child}</testcase>")
     return f'<?xml version="1.0"?><testsuites><testsuite>{"".join(cases)}</testsuite></testsuites>'
@@ -49,10 +51,11 @@ def normal_ok() -> dict[str, str]:
 
 
 class CheckTest(unittest.TestCase):
-    def run_check(self, mode: str, outcomes: dict[str, str], *extra: str, group: list[str] = GROUP) -> tuple[int, str]:
+    def run_check(self, mode: str, outcomes: dict[str, str] | list[tuple[str, str]], *extra: str, group: list[str] = GROUP,
+                  all_ids: list[str] = ALL, indexed: bool = False) -> tuple[int, str]:
         with tempfile.TemporaryDirectory() as tmp:
             paths = {}
-            for key, text in (("all", list_xml(ALL)), ("group", list_xml(group)), ("junit", junit_xml(outcomes))):
+            for key, text in (("all", list_xml(all_ids)), ("group", list_xml(group)), ("junit", junit_xml(outcomes, indexed))):
                 paths[key] = Path(tmp, f"{key}.xml")
                 paths[key].write_text(text, encoding="utf-8")
             out = io.StringIO()
@@ -107,6 +110,39 @@ class CheckTest(unittest.TestCase):
     def test_an_empty_group_fails(self):
         outcomes = {PREPARED: "passed", MOVED: "passed"}
         self.assertEqual(1, self.run_check("normal", outcomes, group=[])[0])
+
+    def test_an_empty_group_fails_on_its_own(self):
+        # The all-list lacks the members too, so nothing else is wrong: only the empty-group rule can fail this run.
+        code, out = self.run_check("normal", {PREPARED: "passed", MOVED: "passed"}, group=[], all_ids=[PREPARED, MOVED])
+        self.assertEqual(1, code)
+        self.assertEqual(["::error::the rz-g1-contract group lists no test (wrong group name or file)"],
+                         [line for line in out.splitlines() if line.startswith("::error::")])
+
+    def test_a_testcase_reported_twice_fails(self):
+        cases = list(normal_ok().items()) + [(PREPARED, "passed")]
+        code, out = self.run_check("normal", cases)
+        self.assertEqual(1, code)
+        self.assertIn(f"{PREPARED}: reported 2 times", out)
+
+    def test_an_error_is_counted_and_fails(self):
+        code, out = self.run_check("normal", normal_ok() | {PREPARED: "error"})
+        self.assertEqual(1, code)
+        self.assertIn(f"{PREPARED}: error (only rz-g1-contract members may skip)", out)
+        self.assertIn("'error': 1", out)
+        code, out = self.run_check("contract", {MEMBER: "error", DATASET: "passed", PLAIN_MEMBER: "passed"}, "--require-green")
+        self.assertEqual(1, code)
+        self.assertIn("contract member error", out)
+
+    def test_an_indexed_data_set_maps_to_its_list_id(self):
+        numbered = f"{CLS}::testContractNumbered#0"
+        code, out = self.run_check("contract", {m: "failed" for m in [*GROUP, numbered]}, group=[*GROUP, numbered],
+                                   all_ids=[*ALL, numbered], indexed=True)
+        self.assertEqual(0, code, out)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "j.xml")
+            path.write_text(junit_xml({numbered: "skipped"}, indexed=True), encoding="utf-8")
+            self.assertIn("with data set #0", path.read_text(encoding="utf-8"))
+            self.assertEqual([(numbered, "skipped")], chk.junit_results(str(path)))
 
     # opt-in contract run
 

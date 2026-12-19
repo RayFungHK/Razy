@@ -18,6 +18,7 @@ declare(strict_types=1);
 namespace Razy\Database;
 
 use Razy\Database;
+use Razy\Exception\DatabaseException;
 
 /**
  * Reads the migration ledger without writing anything (RZ-G1 status).
@@ -41,13 +42,17 @@ use Razy\Database;
  *    as the unqualified ledger SELECT (search_path) and neither is filtered by
  *    table privileges, unlike information_schema. A role without privilege on
  *    the ledger therefore sees the table, and the ledger SELECT that always
- *    follows fails: a read failure, never a missing column.
+ *    follows fails: a read failure, never a missing column. A role without
+ *    USAGE on the ledger's schema gets NULL from to_regclass(); pg_class still
+ *    shows the relation in that search_path schema, so that is a read failure
+ *    too (postgresTableExists()), never a missing ledger.
  *  - mysql, mariadb: information_schema.tables / .columns, limited to
- *    DATABASE(). Known residual, NOT verified (no server was available):
- *    information_schema hides a table the role has no privilege on at all, so
- *    such a role reads the ledger as absent (every file pending) instead of
- *    failing. A role with any privilege on the table sees it, and the ledger
- *    SELECT then fails if it cannot read the columns.
+ *    DATABASE(). Known residuals, by reading only, NOT verified (no server was
+ *    available): information_schema hides a table the role has no privilege
+ *    on at all, and with no default database DATABASE() is NULL; in both cases
+ *    the ledger reads as absent (every file pending) instead of failing. A role
+ *    with any privilege on the table sees it, and the ledger SELECT then fails
+ *    if it cannot read the columns.
  *  - any other type (sqlite, and a custom driver type, which also gets the
  *    SQLite DDL in ensureTrackingTable()): `sqlite_master` and
  *    `PRAGMA table_info`. A custom driver whose server cannot answer those is
@@ -155,11 +160,18 @@ final class MigrationLedgerReader
 
     /**
      * Whether a table exists, from the catalog (see the class comment).
+     *
+     * @throws DatabaseException On PostgreSQL, when the name does not resolve
+     *                           but a relation of that name sits in a
+     *                           search_path schema the role cannot use
      */
     public function tableExists(string $table): bool
     {
+        if ($this->driverType() === 'pgsql') {
+            return $this->postgresTableExists($table);
+        }
+
         $sql = match ($this->driverType()) {
-            'pgsql' => 'SELECT 1 WHERE to_regclass(' . $this->literal($this->quote($table)) . ') IS NOT NULL',
             'mysql', 'mariadb' => 'SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() '
                 . 'AND table_name = ' . $this->literal($table),
             default => "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = " . $this->literal($table),
@@ -168,12 +180,48 @@ final class MigrationLedgerReader
         return $this->database->execute($this->database->prepare($sql))->fetchAll() !== [];
     }
 
+    /**
+     * to_regclass() returns NULL, without an error, for a relation in a schema
+     * the role has no USAGE on, exactly as for a missing one. So a NULL is read
+     * as "absent" only when pg_class holds no relation of that name in a
+     * search_path schema the role cannot use; otherwise it is a read failure
+     * (fail closed: a privilege problem is never a missing ledger).
+     */
+    private function postgresTableExists(string $table): bool
+    {
+        // No "::" casts: the statement compiler reads ":name" as a placeholder.
+        // `resolved` is an integer, so the answer does not depend on how the PDO driver returns a boolean.
+        $sql = 'SELECT CASE WHEN to_regclass(' . $this->literal($this->quote($table)) . ') IS NULL THEN 0 ELSE 1 END AS resolved, '
+            . '(SELECT string_agg(n.nspname, \', \') FROM pg_catalog.pg_class c '
+            . 'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = ' . $this->literal($table)
+            . " AND NOT pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND n.nspname IN ("
+            . "SELECT CASE WHEN btrim(s) IN ('\$user', '\"\$user\"') THEN CAST(current_user AS text) ELSE btrim(btrim(s), '\"') END "
+            . "FROM unnest(string_to_array(current_setting('search_path'), ',')) AS s)) AS hidden";
+        $row = $this->database->execute($this->database->prepare($sql))->fetchAll()[0] ?? [];
+
+        if ((int) ($row['resolved'] ?? 0) === 1) {
+            return true;
+        }
+
+        if (($row['hidden'] ?? null) !== null) {
+            throw new DatabaseException("Migration status cannot read table '{$table}': it exists in schema '{$row['hidden']}', "
+                . 'which this connection may not use (no USAGE). A privilege problem is not a missing ledger.');
+        }
+
+        return false;
+    }
+
     private function driverType(): string
     {
         return $this->database->getDriverType() ?? 'sqlite';
     }
 
-    /** Identifier quoting, the same rule as MigrationManager::quoteIdentifier(). */
+    /**
+     * Identifier quoting with an embedded quote character doubled. This is NOT
+     * the same as MigrationManager::quoteIdentifier() and its DDL, which do not
+     * escape; the two differ only for a table prefix containing a quote
+     * character, which the manager's DDL cannot handle in the first place.
+     */
     private function quote(string $name): string
     {
         $type = $this->driverType();

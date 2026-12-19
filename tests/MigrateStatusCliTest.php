@@ -105,8 +105,18 @@ class MigrateStatusCliTest extends TestCase
         [$code, $out] = $this->cli('rz_demo/cli', '--check');
 
         $this->assertSame(1, $code, $out);
-        $this->assertStringContainsString('--check is only valid with --status', $out);
+        $this->assertStringContainsString('--check requires --status; nothing was applied or written', $out);
         $this->assertSame([], $this->tables(), 'nothing was applied');
+    }
+
+    public function testTheUsageTextSaysCheckRequiresStatusAndWritesNothingWithoutIt(): void
+    {
+        [$code, $out] = self::execute([\PHP_BINARY, $this->root . '/Razy.phar', 'migrate'], $this->root);
+
+        $this->assertSame(1, $code, $out);
+        $this->assertStringContainsString('--check', $out);
+        $this->assertStringContainsString('Requires --status', $out);
+        $this->assertStringContainsString('(without --status: exit 1, nothing is written)', $out);
     }
 
     // ── Helpers ──────────────────────────────────────────────────────

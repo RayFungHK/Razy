@@ -4,23 +4,37 @@
 `getApplied()`, `getPending()`, `isUpToDate()` and `migrate --status` no longer create or alter tables, on every
 driver. On a database where the migration tables do not exist yet, status reads every file as pending and the first
 `migrate` run creates them. `getStatus()` rows gain `state` (`applied` or `pending`) and `atomic` (`null`: not known,
-also for every row this release writes). The ledger gains a nullable `atomic` column, which the next `migrate` run adds
-under the runner lock. Status reads a ledger that does not have it yet without altering it, and does the same for an
-older ledger without the `scope` or `checksum` column (pre-M0 rows still read as scope `''`). A status read that fails
-(permission, connection, query error, including the catalog read) reports `[FAIL]` and exits 1. It is never read as a
-missing table or column. `migrate --status` takes `--check` (exit 2 when files are pending and nothing exits 1) and no
-longer prints `[OK] Migration pass complete.`. As before, it exits 1 for checksum drift and when a module's
-configuration cannot be read.
+for every row, also for a row whose column holds a value). The ledger gains a nullable `atomic` column, which the next
+`migrate` run adds under the runner lock. Status reads a ledger that does not have it yet without altering it, and
+does the same for an older ledger without the `scope` or `checksum` column (pre-M0 rows still read as scope `''`).
+
+A status read that fails (permission, connection, query error, including the catalog read) throws; `migrate --status`
+reports it as `[FAIL]` and exits 1. It is never read as a missing table or column. One method answers without reading
+the ledger rows: `isUpToDate()` returns `true` when the stored manifest can be read and matches the files, as before;
+when it cannot read the manifest, or it does not match, it reads the ledger and a failure throws.
+
+`migrate --status` takes `--check` (exit 2 when files are pending and nothing exits 1) and no longer prints
+`[OK] Migration pass complete.`. As before, it exits 1 for checksum drift and when a module's configuration cannot be
+read. `--check` requires `--status`: without it the command exits 1 before anything is loaded, so nothing is written
+(no table, no DDL, no row) and no migration file runs.
 
 This release does **not** change how migration files are applied or rolled back and makes no atomicity claim.
 
 ## Compatibility
 
+- **PostgreSQL upgrade: run the first `migrate` after this release as a role that owns the ledger table.** That run
+  adds the `atomic` column (`ALTER TABLE razy_migrations ADD COLUMN IF NOT EXISTS atomic ...`), and PostgreSQL allows
+  `ALTER TABLE` only to the table's owner. A role with schema `CREATE` and ledger DML but not ownership fails with
+  `must be owner of table razy_migrations` under the runner lock, before any migration file runs, so nothing is
+  half-applied. Do it once: run that first `migrate` as the owner. Ownership is needed for that run only: once the
+  column exists, `migrate` reads the catalog and sends no `ALTER TABLE`, so the same non-owner role then migrates as
+  before. SQLite has no owners. On MySQL and MariaDB the same run needs the `ALTER` privilege on the table (by
+  reading the documentation; not run).
 - Plain `--status` with pending files still exits 0.
 - Exit 1 for checksum drift and for a module whose database config cannot be read or connected is **existing
   behaviour**, unchanged. Exit 1 for a status read that fails after connecting is **new and explicit**. Before, that
   path was an uncaught throw whose exit code was never determined.
-- `--check` is only valid together with `--status`. Without it, the command exits 1 with an error and applies nothing.
+- `--check` without `--status` exits 1 with an error and writes nothing (see above).
 - Code that relied on a status call creating or upgrading the tracking tables (including `isUpToDate()` on a fresh
   database) must run `migrate` first. `isUpToDate()` returns the same answers as before.
 - Code that reads status rows by key is unaffected: the existing keys are unchanged and the two new keys are additive.
@@ -29,11 +43,17 @@ This release does **not** change how migration files are applied or rolled back 
 
 ## Details
 
-- New `Razy\Database\MigrationLedgerReader`: catalog-first, SELECT-only reads. PostgreSQL uses `to_regclass()` and
-  `pg_catalog.pg_attribute`, which resolve the same relation as the ledger query and are not filtered by privileges,
-  so a role without privilege on the ledger fails on the ledger query, never as "missing". MySQL and MariaDB use
-  `information_schema` limited to `DATABASE()`. SQLite and custom driver types use `sqlite_master` and
-  `pragma_table_info`.
-- **Not verified:** nothing ran on MySQL or MariaDB. Known residual there: `information_schema` hides a table the role
-  has no privilege on at all, so such a role reads the ledger as absent (every file pending) instead of failing.
+- New `Razy\Database\MigrationLedgerReader`: catalog-first, SELECT-only reads.
+  - PostgreSQL uses `to_regclass()` and `pg_catalog.pg_attribute`. They resolve the same relation as the ledger query
+    and are not filtered by table privileges, so a role without privilege on the ledger fails on the ledger query,
+    never as "missing". `to_regclass()` does answer NULL when the role has no `USAGE` on the table's schema. The
+    reader therefore also looks in `pg_class` for the table in a `search_path` schema the role may not use, and
+    reports that as a read failure, never as an absent ledger.
+  - MySQL and MariaDB use `information_schema` limited to `DATABASE()`.
+  - SQLite and custom driver types use `sqlite_master` and `pragma_table_info`.
+- **Not verified:** nothing ran on MySQL or MariaDB. Two known residuals, found by reading the code:
+  - `information_schema` hides a table the role has no privilege on at all. Such a role reads the ledger as absent
+    (every file pending) instead of failing.
+  - With no default database selected, `DATABASE()` is NULL. The ledger then also reads as absent, where the old
+    `SELECT` failed.
 - New `Razy\Database\MigrationStatusExit::code()` holds the exit-code rule (1 beats 2, 2 only with `--check`).

@@ -378,7 +378,10 @@ jobs:
       # RZ-02: parameter binding must hold on Postgres (booleans, quotes, JSON,
       # LIKE). RZ-07: the schema DSL and MigrationManager run real DDL here.
       # RZ-DB-SESSION: one server session per Database instance.
-      # RZ-G1: MigrationAtomicityTest and MigrationStatusPostgresTest run here too.
+      # RZ-G1: MigrationAtomicityTest and the MigrationStatus*/MigrateCli PostgreSQL
+      # tests run here too, with every class count pinned below.
+      # A deprecation, notice, warning, risky or incomplete test fails the run (the
+      # --fail-on-* flags; PHPUnit exits 0 for those otherwise).
       # Skips here are FAILURES — the service exists — with ONE exception: the
       # opt-in contract cases of the PHPUnit group rz-g1-contract, which skip in
       # the normal suite by design. tools/contract_group_check.py enforces both
@@ -389,13 +392,16 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          filter="ParameterBindingTest|SchemaPostgresLiveTest|DatabaseReconnectTest|MigrationLockTest|MigrationAtomicityTest|MigrationStatusPostgresTest"
+          filter="ParameterBindingTest|SchemaPostgresLiveTest|DatabaseReconnectTest|MigrationLockTest|MigrationAtomicityTest|MigrationStatusPostgresTest|MigrationStatusPrivilegePostgresTest|MigrateCliPostgresTest"
           vendor/bin/phpunit --list-tests-xml pg-all.xml --filter "$filter" >/dev/null
           vendor/bin/phpunit --list-tests-xml pg-group.xml --group rz-g1-contract --filter "$filter" >/dev/null
           status=0
-          vendor/bin/phpunit --no-coverage --filter "$filter" --log-junit pg-junit.xml 2>&1 | tee pg.log || status=$?
+          vendor/bin/phpunit --no-coverage --filter "$filter" --log-junit pg-junit.xml --fail-on-warning --fail-on-risky --fail-on-notice \
+            --fail-on-deprecation --fail-on-phpunit-deprecation --fail-on-phpunit-warning --fail-on-incomplete 2>&1 | tee pg.log || status=$?
           python3 -B tools/contract_group_check.py --mode normal --all pg-all.xml --group pg-group.xml --junit pg-junit.xml \
-            --expect 'Razy\Tests\MigrationAtomicityTest=56' --expect-group 36 || status=1
+            --expect 'Razy\Tests\MigrationAtomicityTest=56' --expect 'Razy\Tests\MigrationStatusPostgresTest=12' \
+            --expect 'Razy\Tests\MigrationStatusPrivilegePostgresTest=16' --expect 'Razy\Tests\MigrateCliPostgresTest=4' \
+            --expect-group 36 || status=1
           [ "$status" = 0 ] || echo "::error::postgres-backed suites not fully green (see the log and the check above)"
           exit "$status"
 
