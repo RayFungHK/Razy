@@ -112,6 +112,34 @@ class MigrateCliPostgresTest extends TestCase
         $this->assertContains('rz_cli_b', $this->userTables());
     }
 
+    /**
+     * Reviewer r3 F1: PGOPTIONS stores search_path verbatim, so an unquoted `$USER` reaches the role's own schema (the
+     * server lower-cases it first). The ledger there, which the role may not use, is a read failure (exit 1), not
+     * "every file pending" (exit 0, or 2 with --check).
+     */
+    public function testAnUnquotedUpperCaseUserEntryFromPgoptionsIsAReadFailure(): void
+    {
+        $role = $this->createRole();
+        $this->pdo()->exec("CREATE SCHEMA {$role}");
+        $this->site($this->connection());
+        $this->assertSame(0, $this->cliWith(['PGOPTIONS' => "-c search_path={$role}"], 'rz_demo/cli')[0]);
+        $this->pdo()->exec("GRANT SELECT ON ALL TABLES IN SCHEMA {$role} TO {$role}");
+        \file_put_contents($this->migrationPath(self::FILE), "\n// drift\n", \FILE_APPEND);
+        $this->site($this->connection($role), keepMigrations: true);
+        $env = ['PGOPTIONS' => '-c search_path=$USER,public'];
+
+        foreach ([['--status'], ['--status', '--check']] as $args) {
+            [$code, $out] = $this->cliWith($env, ...$args);
+            $this->assertSame(1, $code, $out);
+            $this->assertStringContainsString("[FAIL] status read failed: Migration status cannot read table 'razy_migrations': it exists in schema '{$role}'", $out);
+            $this->assertStringNotContainsString('pending=', $out);
+        }
+
+        $this->pdo()->exec("GRANT USAGE ON SCHEMA {$role} TO {$role}");
+        [$code, $out] = $this->cliWith($env, '--status', '--check');
+        $this->assertSame([1, true], [$code, \str_contains($out, '[DRIFT]')], 'with USAGE the server resolves $USER to that schema: ' . $out);
+    }
+
     /** Upgrade rule (CHANGELOG): adding `atomic` needs the ledger owner; a non-owner fails closed before any file. */
     public function testANonOwnerFirstMigrateOnAnOldLedgerFailsBeforeAnyFile(): void
     {
@@ -190,7 +218,17 @@ class MigrateCliPostgresTest extends TestCase
      */
     private function cli(string ...$args): array
     {
-        [$code, $out] = self::execute([\PHP_BINARY, $this->root . '/Razy.phar', 'migrate', 'rz_demo', ...$args], $this->root);
+        return $this->cliWith([], ...$args);
+    }
+
+    /**
+     * @param array<string, string> $env
+     *
+     * @return array{int, string}
+     */
+    private function cliWith(array $env, string ...$args): array
+    {
+        [$code, $out] = self::execute([\PHP_BINARY, $this->root . '/Razy.phar', 'migrate', 'rz_demo', ...$args], $this->root, $env);
 
         return [$code, (string) \preg_replace('/\e\[[0-9;]*m/', '', $out)];
     }

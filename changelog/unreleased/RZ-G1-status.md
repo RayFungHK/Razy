@@ -38,8 +38,17 @@ This release does **not** change how migration files are applied or rolled back 
   for `--status --check` to return 2 before it runs `migrate` stops there. The way out: run `migrate` (it creates the
   role's own ledger, which then resolves and is read normally), or take the other schema off that role's
   `search_path`.
-- PostgreSQL `search_path` is split by the server's rules (quoted names, a comma or `""` inside a quoted name, `$user`).
-  A value that cannot be split reliably (for example a name over 63 bytes) is a read failure, never a missing ledger.
+- PostgreSQL `search_path` is split by the server's rules, as measured on PostgreSQL 16:
+  - quoted names, including a comma or `""` inside one;
+  - unquoted names lower-cased in A-Z only, then compared with `$user`, so an unquoted `$USER` is the current role too;
+  - `$user` is `current_user`;
+  - whitespace is space, tab, newline, carriage return and form feed, not vertical tab;
+  - an empty quoted name `""` names no schema. `SET search_path TO ''` stores it, and status then reads the ledger as
+    absent, as the server resolves it.
+
+  A value that cannot be split reliably is a read failure, never a missing ledger. That covers a name over 63 bytes,
+  and an unquoted non-ASCII name either in a single-byte server encoding (the server lower-cases by its locale) or
+  with a client encoding such as SJIS, BIG5 or GBK.
 - Plain `--status` with pending files still exits 0.
 - Exit 1 for checksum drift and for a module whose database config cannot be read or connected is **existing
   behaviour**, unchanged. Exit 1 for a status read that fails after connecting is **new and explicit**. Before, that

@@ -197,13 +197,19 @@ final class MigrationLedgerReader
         // `resolved` is an integer, so the answer does not depend on how the PDO driver returns a boolean.
         // No "::" casts: the statement compiler reads ":name" as a placeholder.
         $sql = 'SELECT CASE WHEN to_regclass(' . $this->literal($this->quote($table)) . ') IS NULL THEN 0 ELSE 1 END AS resolved, '
-            . "current_setting('search_path') AS search_path, CAST(current_user AS text) AS user_name";
+            . "current_setting('search_path') AS search_path, CAST(current_user AS text) AS user_name, "
+            . "pg_catalog.pg_encoding_max_length(pg_catalog.pg_char_to_encoding(current_setting('server_encoding'))) AS server_max, "
+            . "upper(current_setting('client_encoding')) AS client_encoding";
         $row = $this->database->execute($this->database->prepare($sql))->fetchAll()[0] ?? [];
         if ((int) ($row['resolved'] ?? 0) === 1) {
             return true;
         }
 
-        $schemas = PostgresSearchPath::schemas((string) ($row['search_path'] ?? ''), (string) ($row['user_name'] ?? ''));
+        // Unquoted non-ASCII is undecidable where the server lower-cases by locale (single-byte server encoding) or
+        // where a client encoding has ASCII-range trail bytes that A-Z lower-casing could change.
+        $highBit = (int) ($row['server_max'] ?? 0) === 1
+            || \in_array($row['client_encoding'] ?? '', ['SJIS', 'SHIFT_JIS_2004', 'BIG5', 'GBK', 'UHC', 'GB18030', 'JOHAB'], true);
+        $schemas = PostgresSearchPath::schemas((string) ($row['search_path'] ?? ''), (string) ($row['user_name'] ?? ''), $highBit);
         if ($schemas === []) {
             return false;
         }

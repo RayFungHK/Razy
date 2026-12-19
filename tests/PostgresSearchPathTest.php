@@ -39,6 +39,15 @@ class PostgresSearchPathTest extends TestCase
             'not $user' => ['"$User"', ['$User']],
             'tabs and newlines around entries' => ["\tten_a ,\n ten_b ", ['ten_a', 'ten_b']],
             '63 bytes' => [\str_repeat('a', 63), [\str_repeat('a', 63)]],
+            // Measured on PostgreSQL 16 (set_config() + current_schemas(false)):
+            'unquoted $USER is the user (lower-cased first)' => ['$USER, public', ['rz_demo_role', 'public']],
+            'unquoted $User is the user' => ['$User', ['rz_demo_role']],
+            'quoted "$USER" stays literal' => ['"$USER"', ['$USER']],
+            'vertical tab is part of a name' => ["\vten, ten\v", ["\vten", "ten\v"]],
+            'form feed and carriage return are whitespace' => ["\ften\r,\rpublic\f", ['ten', 'public']],
+            'non-ASCII is not lower-cased' => ['ÉCOLE', ['École']],
+            'empty quoted name names no schema' => ['"", public', ['public']],
+            'only an empty quoted name' => ['""', []],
         ];
     }
 
@@ -49,7 +58,6 @@ class PostgresSearchPathTest extends TestCase
     {
         return [
             'unclosed quote' => ['"rz,app'],
-            'empty quoted name' => ['"", public'],
             'empty entry' => ['ten_a,,ten_b'],
             'leading comma' => [',ten_a'],
             'trailing comma' => ['ten_a,'],
@@ -76,5 +84,17 @@ class PostgresSearchPathTest extends TestCase
         $this->expectExceptionMessage('read failure, not a missing ledger');
 
         PostgresSearchPath::schemas($setting, 'rz_demo_role');
+    }
+
+    /** Where the encoding makes non-ASCII lower-casing uncertain, an unquoted non-ASCII name is a read failure. */
+    public function testAnUnquotedNonAsciiNameIsUndecidableWhereTheEncodingSaysSo(): void
+    {
+        $this->assertSame(['École'], PostgresSearchPath::schemas('ÉCOLE', 'u'));
+        $this->assertSame(['ÉCOLE', 'public'], PostgresSearchPath::schemas('"ÉCOLE", public', 'u', true), 'quoted: never lower-cased');
+        $this->assertSame(['ten', 'u'], PostgresSearchPath::schemas('TEN, $USER', 'u', true), 'ASCII: decidable');
+
+        $this->expectException(DatabaseException::class);
+        $this->expectExceptionMessage('may lower-case by locale');
+        PostgresSearchPath::schemas('ÉCOLE', 'u', true);
     }
 }

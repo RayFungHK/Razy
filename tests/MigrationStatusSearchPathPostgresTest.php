@@ -43,6 +43,40 @@ class MigrationStatusSearchPathPostgresTest extends TestCase
         return ['ordinary' => ['rz_app'], 'upper case' => ['RzApp'], 'comma' => ['rz,app'], 'double quote' => ['rz"app']];
     }
 
+    /**
+     * Values stored verbatim (set_config(), PGOPTIONS, postgresql.conf): the server lower-cases an unquoted entry
+     * before it compares it with $user, so `$USER` is the role's own schema; a quoted `"$USER"` is a literal name.
+     *
+     * @return array<string, array{string, bool}>
+     */
+    public static function userEntries(): array
+    {
+        return ['quoted $user' => ['"$user", public', true], 'unquoted $user' => ['$user,public', true],
+            'unquoted $USER' => ['$USER,public', true], 'unquoted $User' => ['$User, public', true], 'quoted "$USER" is literal' => ['"$USER", public', false]];
+    }
+
+    /**
+     * Characters the server reads differently from PHP's defaults: a vertical tab is part of a name (not whitespace on
+     * PostgreSQL 16), and only A-Z is lower-cased (`ÉCOLE` is the schema `École`). A ledger there without USAGE fails.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function serverSpellings(): array
+    {
+        return ['vertical tab' => ["\vten", "\vten"], 'non-ASCII upper case' => ['ÉCOLE', 'École']];
+    }
+
+    /**
+     * An empty path (`''`, or `""` as `SET search_path TO ''` stores it) searches no schema on the server, so even a
+     * readable ledger in public is absent there; status reads absent, as the server resolves it.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function emptyPaths(): array
+    {
+        return ['empty string' => [''], 'empty quoted name' => ['""'], 'two empty quoted names' => ['"", ""']];
+    }
+
     private static function ident(string $name): string
     {
         return '"' . \str_replace('"', '""', $name) . '"';
@@ -170,6 +204,74 @@ class MigrationStatusSearchPathPostgresTest extends TestCase
         $this->assertSame(['applied'], \array_column($this->manager($db)->getStatus(), 'state'), 'its own ledger wins');
         $this->assertTrue($this->manager($db)->isUpToDate());
         $this->assertSame($before, $this->schemaFingerprint('ten_a'));
+    }
+
+    #[DataProvider('userEntries')]
+    public function testAUserEntryReachesTheRolesOwnSchemaLikeTheServer(string $searchPath, bool $reaches): void
+    {
+        $role = $this->createRole();
+        $this->ledgerIn($role);
+        $this->pdo()->exec("GRANT SELECT ON ALL TABLES IN SCHEMA {$role} TO {$role}");
+        $db = $this->asRole($role);
+        $this->rawPath($db, $searchPath);
+
+        if ($reaches) {
+            $this->assertReadFailure(fn () => $this->manager($db)->getStatus(), "schema '{$role}'", 'getStatus');
+            $this->pdo()->exec("GRANT USAGE ON SCHEMA {$role} TO {$role}");
+            $this->assertSame(['applied'], \array_column($this->manager($db)->getStatus(), 'state'), 'the server resolves the entry to that schema');
+        } else {
+            $this->assertSame(['pending'], \array_column($this->manager($db)->getStatus(), 'state'), 'a literal "$USER" schema does not exist: absent');
+        }
+    }
+
+    /** `$user` is current_user, not session_user: after SET ROLE it is the role set. */
+    public function testTheUserEntryIsTheCurrentRoleAfterSetRole(): void
+    {
+        $session = $this->createRole();
+        $role = $this->createRole();
+        $this->pdo()->exec("GRANT {$role} TO {$session}");
+        $this->ledgerIn($role);
+        $this->pdo()->exec("GRANT SELECT ON ALL TABLES IN SCHEMA {$role} TO {$role}");
+        $db = $this->asRole($session);
+        $db->getDBAdapter()->exec("SET ROLE {$role}");
+        $this->rawPath($db, '"$user"');
+
+        $this->assertReadFailure(fn () => $this->manager($db)->getStatus(), "schema '{$role}'", 'getStatus');
+    }
+
+    #[DataProvider('serverSpellings')]
+    public function testAHiddenLedgerSpelledTheServersWayIsAReadFailure(string $entry, string $schema): void
+    {
+        $this->ledgerIn($schema);
+        $role = $this->createRole();
+        $this->pdo()->exec('GRANT SELECT ON ALL TABLES IN SCHEMA ' . self::ident($schema) . " TO {$role}");
+        $db = $this->asRole($role);
+        $this->rawPath($db, $entry);
+
+        $this->assertReadFailure(fn () => $this->manager($db)->getStatus(), 'no USAGE', 'getStatus');
+        $this->pdo()->exec('GRANT USAGE ON SCHEMA ' . self::ident($schema) . " TO {$role}");
+        $this->assertSame(['applied'], \array_column($this->manager($db)->getStatus(), 'state'), 'the server resolves the entry to that schema');
+    }
+
+    #[DataProvider('emptyPaths')]
+    public function testAnEmptySearchPathReadsAbsentLikeTheServer(string $searchPath): void
+    {
+        $this->createOldLedger();
+        $role = $this->createRole();
+        $this->pdo()->exec("GRANT SELECT ON razy_migrations, razy_migration_meta TO {$role}");
+        $db = $this->asRole($role);
+        $this->rawPath($db, $searchPath);
+
+        $this->assertFalse($db->getDBAdapter()->query("SELECT to_regclass('razy_migrations') IS NOT NULL")->fetchColumn());
+        $this->readOnly($db, function () use ($db): void {
+            $this->assertSame(['pending'], \array_column($this->manager($db)->getStatus(), 'state'));
+        });
+    }
+
+    /** Stores $value verbatim, as PGOPTIONS or postgresql.conf would (SET quotes it). */
+    private function rawPath(Database $db, string $value): void
+    {
+        $db->getDBAdapter()->prepare("SELECT set_config('search_path', ?, false)")->execute([$value]);
     }
 
     // ── Helpers ──────────────────────────────────────────────────────
