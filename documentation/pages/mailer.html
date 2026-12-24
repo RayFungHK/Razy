@@ -31,6 +31,10 @@
         <tr><td><code>SECURE_SSLv3</code></td><td><code>'sslv3'</code></td><td>465</td></tr>
       </tbody>
     </table>
+    <p>The default is <code>SECURE_TLSv12</code>. <code>SECURE_TLS</code> also allows TLS 1.3.</p>
+    <p>Nothing is sent without the encryption you asked for. When the server refuses STARTTLS, its certificate does not pass the check or the protocol is unknown, <code>send()</code> throws a <code>Razy\Exception\MailerException</code> before the sign-in. For a trusted local server without encryption, say so, with its port if it is not 25:</p>
+    <pre><code><span class="hl-var">$mailer</span>-><span class="hl-fn">setProtocol</span>(<span class="hl-cls">Mailer</span>::<span class="hl-var">SECURE_NONE</span>, <span class="hl-num">1025</span>);</code></pre>
+    <p>The SSL protocols also ask for STARTTLS on a plain connection. A server that expects encryption from the first byte, as is usual on port 465, does not work.</p>
 
     <h2 id="constructor">Constructor</h2>
     <pre><code><span class="hl-kw">new</span> <span class="hl-cls">Mailer</span>(<span class="hl-kw">string</span> <span class="hl-var">$hostname</span>, <span class="hl-kw">int</span> <span class="hl-var">$port</span> = <span class="hl-num">25</span>, <span class="hl-kw">int</span> <span class="hl-var">$connectionTimeout</span> = <span class="hl-num">30</span>, <span class="hl-kw">int</span> <span class="hl-var">$responseTimeout</span> = <span class="hl-num">5</span>, <span class="hl-kw">string</span> <span class="hl-var">$origin</span> = <span class="hl-str">''</span>)</code></pre>
@@ -52,14 +56,14 @@
         <tr><td><code>from(string $address, string $name = '')</code></td><td><code>Mailer</code></td><td>Set the sender address and display name</td></tr>
         <tr><td><code>to(array|string $email, ?string $name = null)</code></td><td><code>Mailer</code></td><td>Add one or more recipients</td></tr>
         <tr><td><code>cc(array|string $email, ?string $name = null)</code></td><td><code>Mailer</code></td><td>Add CC recipients</td></tr>
-        <tr><td><code>bcc(array|string $email, ?string $name = null)</code></td><td><code>Mailer</code></td><td>Add BCC recipients</td></tr>
+        <tr><td><code>bcc(array|string $email, ?string $name = null)</code></td><td><code>Mailer</code></td><td>Add BCC recipients. Only the server gets them, no header names them</td></tr>
         <tr><td><code>replyTo(array|string $email, ?string $name = null)</code></td><td><code>Mailer</code></td><td>Set reply-to addresses</td></tr>
         <tr><td><code>setSubject(string $subject)</code></td><td><code>Mailer</code></td><td>Set the email subject line</td></tr>
         <tr><td><code>setText(string $message)</code></td><td><code>Mailer</code></td><td>Set the plain-text body</td></tr>
         <tr><td><code>setHTML(string $message)</code></td><td><code>Mailer</code></td><td>Set the HTML body</td></tr>
         <tr><td><code>setCharset(string $charset)</code></td><td><code>Mailer</code></td><td>Set character encoding (default: <code>utf-8</code>)</td></tr>
         <tr><td><code>setHeader(string $key, string $value)</code></td><td><code>Mailer</code></td><td>Set a custom MIME header</td></tr>
-        <tr><td><code>setProtocol(string $protocol)</code></td><td><code>Mailer</code></td><td>Set the security protocol and auto-adjust port</td></tr>
+        <tr><td><code>setProtocol(string $protocol, ?int $port = null)</code></td><td><code>Mailer</code></td><td>Set the security protocol, and the port: without one, the recommended port of the protocol</td></tr>
         <tr><td><code>useLogin(string $username, string $password)</code></td><td><code>Mailer</code></td><td>Set SMTP authentication credentials</td></tr>
         <tr><td><code>addAttachment(array|string $attachment, string $name = '')</code></td><td><code>Mailer</code></td><td>Attach a file (or array of files)</td></tr>
       </tbody>
@@ -74,7 +78,7 @@
 
     <h2 id="sending">Sending</h2>
     <h3>send()</h3>
-    <p>Sends the email synchronously (blocking). Opens a TCP socket to the SMTP server, performs the EHLO/STARTTLS handshake, authenticates, and transmits the message. Returns <code>true</code> on success.</p>
+    <p>Sends the email synchronously (blocking). Opens a TCP socket to the SMTP server, performs the EHLO/STARTTLS handshake, authenticates, and transmits the message. Returns <code>true</code> on success, and throws a <code>Razy\Exception\MailerException</code> when it cannot connect or the connection is not encrypted as you asked.</p>
     <pre><code><span class="hl-var">$success</span> = <span class="hl-var">$mailer</span>-><span class="hl-fn">send</span>();
 <span class="hl-kw">if</span> (<span class="hl-var">$success</span>) {
     <span class="hl-fn">echo</span> <span class="hl-str">'Email sent successfully'</span>;

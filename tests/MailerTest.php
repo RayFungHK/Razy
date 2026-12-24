@@ -104,6 +104,20 @@ final class MailerTest extends TestCase
         $this->assertDoesNotMatchRegularExpression('/AUTH|MAIL|' . \base64_encode(self::PASSWORD) . '/', \implode("\n", $this->got()));
     }
 
+    public function testAnUnknownProtocolDoesNotMeanNoEncryption(): void
+    {
+        $mailer = $this->mailer('no-tls');
+        $port = (new ReflectionProperty(Mailer::class, 'port'))->getValue($mailer);
+
+        try {
+            $mailer->setProtocol('tls1.3', $port)->send();
+            $this->fail('The mail went out without encryption.');
+        } catch (MailerException $error) {
+            $this->assertStringContainsString('tls1.3', $error->getMessage());
+        }
+        $this->assertFileDoesNotExist($this->folder . '/got.log', 'The server got nothing.');
+    }
+
     public function testNoEncryptionOnRequest(): void
     {
         $mailer = $this->mailer('no-tls');

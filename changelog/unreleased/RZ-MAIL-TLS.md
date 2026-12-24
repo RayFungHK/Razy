@@ -4,14 +4,16 @@
 **`Mailer` encrypts by default (`SECURE_TLSv12`), and now it means it.** Until now it went on when the server refused
 STARTTLS, or agreed and did not encrypt, or had a certificate that did not pass the check. The account name, the
 password and the mail then left in cleartext, and `send()` returned `true`. Anybody between both servers could bring
-this about.
+this about. A protocol that `Mailer` does not know, such as `setProtocol('tls1.3')`, also meant no encryption.
 
 Now `send()` closes the connection before the sign-in and throws a `MailerException` with the reason:
 `No encrypted connection (STARTTLS), so nothing was sent: <answer of the server or error of the handshake>`.
+With an unknown protocol it does not even connect: `Unknown protocol "tls1.3", so nothing was sent. …`
 
 What to do when that hits you:
 
 - **The certificate does not pass:** repair it, or name the server as its certificate does.
+- **The protocol is unknown:** use one of the `SECURE_` constants. `Mailer::SECURE_TLS` covers TLS 1.3.
 - **A trusted local server has no encryption:** say so, with its port if it is not 25:
 
   ```php

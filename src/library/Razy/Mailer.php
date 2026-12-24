@@ -306,8 +306,8 @@ class Mailer
      */
     public function send(): bool
     {
-        $this->openSmtpConnection();
         $cryptoMethod = $this->resolveCryptoMethod();
+        $this->openSmtpConnection();
         $this->performSmtpHandshake($cryptoMethod);
 
         // Generate a unique MIME boundary for multipart message separation
@@ -349,7 +349,7 @@ class Mailer
     /**
      * Set the secure protocol.
      *
-     * @param string $protocol
+     * @param string $protocol One of the SECURE_ constants
      * @param int|null $port Null for the standard one: 465 for SSL, the submission port 587 for TLS, 25 without encryption
      *
      * @return $this
@@ -483,12 +483,15 @@ class Mailer
      * Resolve the PHP stream crypto method constant for the configured protocol.
      *
      * @return int The STREAM_CRYPTO_METHOD_* constant, or 0 for no encryption
+     *
+     * @throws MailerException
      */
     private function resolveCryptoMethod(): int
     {
         // Map the configured protocol to the PHP stream crypto constant
         // SSLv2/v3 constants may be unavailable in PHP 8.1+; use TLS instead
         $map = [
+            self::SECURE_NONE => 0,
             self::SECURE_TLS => STREAM_CRYPTO_METHOD_TLS_CLIENT,
             self::SECURE_TLSv10 => STREAM_CRYPTO_METHOD_TLSv1_0_CLIENT,
             self::SECURE_TLSv11 => STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT,
@@ -506,7 +509,7 @@ class Mailer
             $map[self::SECURE_SSLv3] = STREAM_CRYPTO_METHOD_SSLv3_CLIENT;
         }
 
-        return $map[$this->protocol] ?? 0;
+        return $map[$this->protocol] ?? throw new MailerException('Unknown protocol "' . $this->protocol . '", so nothing was sent. Use one of the SECURE_ constants of Mailer.');
     }
 
     /**
