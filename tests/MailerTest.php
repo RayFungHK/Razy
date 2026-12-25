@@ -8,6 +8,7 @@ use ErrorException;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Razy\Exception\MailerException;
 use Razy\Mailer;
@@ -26,18 +27,15 @@ final class MailerTest extends TestCase
 
     private string $folder = '';
 
-    private string|false $trusted = false;
-
     /** @var resource|null */
     private $server = null;
 
     protected function setUp(): void
     {
-        $this->trusted = \getenv('SSL_CERT_FILE');
         $this->folder = \sys_get_temp_dir() . '/rzmail-' . \bin2hex(\random_bytes(6));
         \mkdir($this->folder);
         $key = \openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
-        $request = \openssl_csr_new(['commonName' => 'localhost'], $key);
+        $request = \openssl_csr_new(['commonName' => '127.0.0.1'], $key);
         \openssl_x509_export(\openssl_csr_sign($request, null, $key, 1), $certificate);
         \openssl_pkey_export($key, $private);
         \file_put_contents($this->folder . '/certificate.pem', $certificate . $private);
@@ -45,7 +43,6 @@ final class MailerTest extends TestCase
 
     protected function tearDown(): void
     {
-        \putenv('SSL_CERT_FILE' . ($this->trusted === false ? '' : '=' . $this->trusted));
         if ($this->server) {
             \proc_terminate($this->server);
             \proc_close($this->server);
@@ -72,6 +69,7 @@ final class MailerTest extends TestCase
         yield 'not encrypted' => ['no-tls', false];
     }
 
+    #[RunInSeparateProcess]
     public function testMailGoesOutEncryptedAndWithoutWaiting(): void
     {
         $mailer = $this->mailer('good', true)->cc('copy@example.test')->bcc('hidden@example.test', 'Hidden');
@@ -149,26 +147,30 @@ final class MailerTest extends TestCase
     }
 
     #[DataProvider('backgroundMails')]
+    #[RunInSeparateProcess]
     public function testBackgroundMailLeavesNoPasswordBehind(string $mode, bool $accepted): void
     {
         $threads = new ThreadManager();
         $thread = $this->mailer($mode, $accepted)->sendAsync($threads);
-        \preg_match_all('#[^\'" ]*razy-mailer-[^\'" ]+#', $thread->getCommand(), $files);
+        \preg_match_all('#([\'"])(.+?)\1#', $thread->getCommand(), $files);
         $threads->await($thread->getId(), 10000);
 
         $this->assertSame($accepted ? Thread::STATUS_COMPLETED : Thread::STATUS_FAILED, $thread->getStatus());
-        $this->assertCount(2, $files[0], 'The script and what it has to send, with the password.');
-        foreach ($files[0] as $file) {
+        $this->assertCount(2, $files[2], 'The script and what it has to send, with the password.');
+        foreach ($files[2] as $file) {
             $this->assertFileDoesNotExist($file);
         }
     }
 
-    /** A mail for a server that behaves in this way. */
+    /** A mail for a server that behaves in this way. A test that trusts its certificate needs a process of its own. */
     private function mailer(string $mode, bool $trusted = false): Mailer
     {
         $certificate = $this->folder . '/certificate.pem';
         if ($trusted) {
-            \putenv('SSL_CERT_FILE=' . $certificate);
+            // For this process, and for the one of a background mail. Windows does not look at SSL_CERT_FILE.
+            \stream_context_set_default(['ssl' => ['cafile' => $certificate]]);
+            \file_put_contents($this->folder . '/trust.ini', 'openssl.cafile="' . \strtr($certificate, '\\', '/') . '"');
+            \putenv('PHP_INI_SCAN_DIR=' . \getenv('PHP_INI_SCAN_DIR') . PATH_SEPARATOR . $this->folder);
         }
         $command = [\PHP_BINARY, __DIR__ . '/fixtures/smtp/server.php', $mode, $this->folder . '/got.log', $certificate];
         $server = \proc_open($command, [1 => ['pipe', 'w'], 2 => ['file', $this->folder . '/errors.log', 'a']], $pipes);
@@ -176,7 +178,7 @@ final class MailerTest extends TestCase
         $this->server = $server;
         $port = (int) \fgets($pipes[1]);
 
-        return (new Mailer('localhost', $port, 5, 1, 'here'))->useLogin('made-up name', self::PASSWORD)
+        return (new Mailer('127.0.0.1', $port, 5, 1, 'here'))->useLogin('made-up name', self::PASSWORD)
             ->from('from@example.test')->to('to@example.test', 'To')->setSubject('Subject')->setText('Text');
     }
 
