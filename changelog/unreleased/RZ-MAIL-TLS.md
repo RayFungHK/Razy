@@ -29,8 +29,7 @@ gets them now.
 ## Security: no password left behind by `sendAsync()`
 When the background mail ended with an exception, its payload file, which holds the password, stayed in the temporary
 folder. The process now removes it after an error too, and the message of the exception reaches the error output. When
-the process could not start or was stopped, `ThreadManager` removes the file as soon as you wait for the thread or ask
-for its status.
+the process could not start or was stopped, `ThreadManager` removes the file as soon as you wait for the thread.
 
 ## Added
 - `Mailer::setProtocol(string $protocol, ?int $port = null)`: without a port the standard one of the protocol, as before.
@@ -42,8 +41,8 @@ for its status.
 - `to()`, `cc()`, `bcc()` and `replyTo()` without a name no longer raise a deprecation.
 
 ## Not covered
-- When the process of `sendAsync()` could not start and nobody waits for the thread or asks for its status, the file with
-  the password (mode 600) stays in the temporary folder.
+- When the process of `sendAsync()` could not start and nobody waits for the thread, the file with the password (mode 600)
+  stays in the temporary folder.
 - `SECURE_SSL…` still opens a plain connection first and asks for STARTTLS. Servers that expect encryption from the
   first byte (port 465) do not work.
 - `send()` still goes on after a refused sign-in or recipient. It returns `false` when the server does not take the mail.

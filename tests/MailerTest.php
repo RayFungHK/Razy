@@ -70,6 +70,13 @@ final class MailerTest extends TestCase
         yield 'not encrypted' => ['no-tls', false];
     }
 
+    /** @return iterable<string, array{bool}> */
+    public static function refusals(): iterable
+    {
+        yield 'at once, as without proc_open' => [false];
+        yield 'after a time in the queue' => [true];
+    }
+
     #[RunInSeparateProcess]
     public function testMailGoesOutEncryptedAndWithoutWaiting(): void
     {
@@ -177,14 +184,17 @@ final class MailerTest extends TestCase
         $this->assertFileDoesNotExist($payload);
     }
 
-    public function testBackgroundMailWithoutProcOpenLeavesNoPasswordBehind(): void
+    #[DataProvider('refusals')]
+    public function testBackgroundMailWithoutProcessLeavesNoPasswordBehind(bool $queued): void
     {
         $files = [];
+        $thread = new Thread('refused');
         $threads = $this->createStub(ThreadManager::class);
-        $threads->method('spawnProcessCommand')->willReturnCallback(static function (string $php, array $args) use (&$files): Thread {
+        $threads->method('spawnProcessCommand')->willReturnCallback(static function (string $php, array $args) use (&$files, $thread, $queued): Thread {
             $files = $args;
-            $thread = new Thread('refused');
-            $thread->fail(new Error('Process backend is not available.'));
+            if (!$queued) {
+                $thread->fail(new Error('Process backend is not available.'));
+            }
 
             return $thread;
         });
@@ -192,6 +202,8 @@ final class MailerTest extends TestCase
         (new Mailer('127.0.0.1'))->useLogin('made-up name', self::PASSWORD)->sendAsync($threads);
         [$script, $payload] = $files;
         \unlink($script);
+        $this->assertSame($queued, \is_file($payload));
+        $thread->fail(new Error('Failed to start thread process.'));
         $this->assertFileDoesNotExist($payload);
     }
 
