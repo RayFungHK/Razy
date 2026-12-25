@@ -269,7 +269,7 @@ class Thread
     }
 
     /**
-     * Mark the thread as failed with the given error.
+     * Mark the thread as failed with the given error, and delete its temporary file.
      *
      * @param Throwable $error The error that caused the failure
      */
@@ -278,6 +278,7 @@ class Thread
         $this->status = self::STATUS_FAILED;
         $this->error = $error;
         $this->endedAt = \microtime(true);
+        $this->cleanupTempFile();
     }
 
     /**

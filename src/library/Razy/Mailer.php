@@ -227,14 +227,14 @@ class Mailer
      *
      * @return $this
      */
-    public function bcc(array|string $email, string $name = null): self
+    public function bcc(array|string $email, ?string $name = null): self
     {
         if (\is_array($email)) {
             foreach ($email as $address => $recipientName) {
                 $this->bcc($address, $recipientName);
             }
         } elseif (\filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            $this->blindCarbonCopy[$email] = $this->formatAddress($email, \trim($name));
+            $this->blindCarbonCopy[$email] = $this->formatAddress($email, \trim((string) $name));
         }
 
         return $this;
@@ -248,14 +248,14 @@ class Mailer
      *
      * @return $this
      */
-    public function cc(array|string $email, string $name = null): self
+    public function cc(array|string $email, ?string $name = null): self
     {
         if (\is_array($email)) {
             foreach ($email as $address => $recipientName) {
                 $this->cc($address, $recipientName);
             }
         } elseif (\filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            $this->carbonCopy[$email] = $this->formatAddress($email, \trim($name));
+            $this->carbonCopy[$email] = $this->formatAddress($email, \trim((string) $name));
         }
 
         return $this;
@@ -284,14 +284,14 @@ class Mailer
      *
      * @return $this
      */
-    public function replyTo(array|string $email, string $name = null): self
+    public function replyTo(array|string $email, ?string $name = null): self
     {
         if (\is_array($email)) {
             foreach ($email as $address => $recipientName) {
                 $this->replyTo($address, $recipientName);
             }
         } elseif (\filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            $this->replyTo[$email] = $this->formatAddress($email, \trim($name));
+            $this->replyTo[$email] = $this->formatAddress($email, \trim((string) $name));
         }
 
         return $this;
@@ -306,8 +306,8 @@ class Mailer
      */
     public function send(): bool
     {
-        $this->openSmtpConnection();
         $cryptoMethod = $this->resolveCryptoMethod();
+        $this->openSmtpConnection();
         $this->performSmtpHandshake($cryptoMethod);
 
         // Generate a unique MIME boundary for multipart message separation
@@ -349,23 +349,20 @@ class Mailer
     /**
      * Set the secure protocol.
      *
-     * @param string $protocol
+     * @param string $protocol One of the SECURE_ constants
+     * @param int|null $port Null for the standard one: 465 for SSL, the submission port 587 for TLS, 25 without encryption
      *
      * @return $this
      */
-    public function setProtocol(string $protocol): self
+    public function setProtocol(string $protocol, ?int $port = null): self
     {
-        // Determine the standard SMTP port based on the protocol prefix
-        $proto = \substr(\strtolower(\trim($protocol)), 0, 3);
-        if ($proto == 'ssl') {
-            $this->port = 465; // SSL uses port 465
-        } elseif ($proto == 'tls') {
-            $this->port = 587; // TLS uses submission port 587
-        } else {
-            $this->port = 25;  // Plain SMTP uses port 25
-        }
-
         $this->protocol = \strtolower(\trim($protocol));
+        $this->port = $port ?? match (\substr($this->protocol, 0, 3)) {
+            'ssl' => 465,
+            'tls' => 587,
+            default => 25,
+        };
+
         return $this;
     }
 
@@ -405,14 +402,14 @@ class Mailer
      *
      * @return $this
      */
-    public function to(array|string $email, string $name = null): self
+    public function to(array|string $email, ?string $name = null): self
     {
         if (\is_array($email)) {
             foreach ($email as $address => $recipientName) {
                 $this->to($address, $recipientName);
             }
         } elseif (\filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            $this->recipient[$email] = $this->formatAddress($email, \trim($name));
+            $this->recipient[$email] = $this->formatAddress($email, \trim((string) $name));
         }
 
         return $this;
@@ -446,13 +443,16 @@ class Mailer
      */
     public function sendAsync(ThreadManager $threadManager, ?string $phpBinary = null): Thread
     {
-        $payload = $this->buildPayload();
-        $payloadPath = $this->writePayloadFile($payload);
         $runnerPath = $this->writeRunnerFile();
+        $payloadPath = $this->writePayloadFile($this->buildPayload());
+        $thread = $threadManager->spawnProcessCommand($phpBinary ?? PHP_BINARY, [$runnerPath, $payloadPath]);
+        // The process removes the payload, which holds the password. This is for one that cannot start or is stopped
+        $thread->setTempFile($payloadPath);
+        if ($thread->isFinished()) {
+            $thread->cleanupTempFile();
+        }
 
-        $phpBinary ??= PHP_BINARY;
-
-        return $threadManager->spawnProcessCommand($phpBinary, [$runnerPath, $payloadPath]);
+        return $thread;
     }
 
     /**
@@ -486,12 +486,15 @@ class Mailer
      * Resolve the PHP stream crypto method constant for the configured protocol.
      *
      * @return int The STREAM_CRYPTO_METHOD_* constant, or 0 for no encryption
+     *
+     * @throws MailerException
      */
     private function resolveCryptoMethod(): int
     {
         // Map the configured protocol to the PHP stream crypto constant
         // SSLv2/v3 constants may be unavailable in PHP 8.1+; use TLS instead
         $map = [
+            self::SECURE_NONE => 0,
             self::SECURE_TLS => STREAM_CRYPTO_METHOD_TLS_CLIENT,
             self::SECURE_TLSv10 => STREAM_CRYPTO_METHOD_TLSv1_0_CLIENT,
             self::SECURE_TLSv11 => STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT,
@@ -509,7 +512,7 @@ class Mailer
             $map[self::SECURE_SSLv3] = STREAM_CRYPTO_METHOD_SSLv3_CLIENT;
         }
 
-        return $map[$this->protocol] ?? 0;
+        return $map[$this->protocol] ?? throw new MailerException('Unknown protocol "' . $this->protocol . '", so nothing was sent. Use one of the SECURE_ constants of Mailer.');
     }
 
     /**
@@ -524,9 +527,15 @@ class Mailer
         $this->logs[] = $this->push('EHLO ' . $this->origin);
 
         if ($cryptoMethod) {
-            // Upgrade connection to encrypted channel via STARTTLS
-            $this->logs[] = $this->push('STARTTLS');
-            \stream_socket_enable_crypto($this->socket, true, $cryptoMethod);
+            // Upgrade connection to encrypted channel via STARTTLS. Never go on without it, the password follows:
+            // also not when more came behind the answer, as that was not encrypted
+            $this->logs[] = $answer = $this->push('STARTTLS');
+            \error_clear_last();
+            if (!\str_starts_with($answer, '220') || \stream_get_meta_data($this->socket)['unread_bytes']
+                || @\stream_socket_enable_crypto($this->socket, true, $cryptoMethod) !== true) {
+                \fclose($this->socket);
+                throw new MailerException('No encrypted connection (STARTTLS), so nothing was sent: ' . (\error_get_last()['message'] ?? $answer));
+            }
             // Re-send EHLO after TLS handshake as required by RFC 3207
             $this->logs[] = $this->push('EHLO ' . $this->origin);
         }
@@ -547,8 +556,8 @@ class Mailer
     /**
      * Build the MIME headers string for the email.
      *
-     * Sets Date, Subject, From, Return-Path, To, Reply-To, CC, BCC, and
-     * Content-Type headers, then formats them into a single CRLF-delimited string.
+     * Sets Date, Subject, From, Return-Path, To, Reply-To, CC, and Content-Type headers, then formats
+     * them into a single CRLF-delimited string. The BCC recipients stay hidden: only the server gets them.
      *
      * @param string $boundary The MIME boundary identifier
      *
@@ -568,10 +577,6 @@ class Mailer
 
         if (!empty($this->carbonCopy)) {
             $this->setHeader('Cc', \implode(', ', $this->carbonCopy));
-        }
-
-        if (!empty($this->blindCarbonCopy)) {
-            $this->setHeader('Bcc', \implode(', ', $this->blindCarbonCopy));
         }
 
         if (!empty($this->attachments)) {
@@ -684,10 +689,10 @@ class Mailer
     {
         $response = '';
         \stream_set_timeout($this->socket, $this->responseTimeout);
-        while (($line = \fread($this->socket, 515)) !== false) {
+        while (($line = \fgets($this->socket)) !== false) {
             $response .= \trim($line) . "\n";
-            // SMTP multi-line responses use "-" as the 4th char; a space means final line
-            if (\substr($line, 3, 1) == ' ') {
+            // SMTP multi-line responses use "-" as the 4th char, but not in the final line
+            if (\substr($line, 3, 1) !== '-') {
                 break;
             }
         }
@@ -779,17 +784,12 @@ class Mailer
             throw new MailerException('Unable to create runner file for Mailer.');
         }
 
-        $mailerPath = \str_replace('\\', '/', __FILE__);
-        $runner = "<?php\n" .
-            "require '" . $mailerPath . "';\n" .
-            "use Razy\\Mailer;\n" .
-            "\$payloadPath = \$argv[1] ?? '';\n" .
-            "\$ok = Mailer::sendPayloadFile(\$payloadPath);\n" .
-            "if (is_file(\$payloadPath)) { @unlink(\$payloadPath); }\n" .
-            "@unlink(__FILE__);\n" .
-            "exit(\$ok ? 0 : 1);\n";
-
-        \file_put_contents($runnerPath, $runner);
+        $library = \str_replace('\\', '/', \dirname(__DIR__));
+        \file_put_contents($runnerPath, "<?php\n" .
+            // Also after an error: the payload holds the password
+            "register_shutdown_function(static fn () => [@unlink(\$argv[1]), @unlink(__FILE__)]);\n" .
+            "spl_autoload_register(static fn (\$class) => require '" . $library . "/' . strtr(\$class, '\\\\', '/') . '.php');\n" .
+            "exit(Razy\\Mailer::sendPayloadFile(\$argv[1]) ? 0 : 1);\n");
         return $runnerPath;
     }
 }

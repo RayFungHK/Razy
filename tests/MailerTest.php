@@ -1,0 +1,235 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Razy\Tests;
+
+use Error;
+use ErrorException;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\RequiresPhpExtension;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
+use PHPUnit\Framework\TestCase;
+use Razy\Exception\MailerException;
+use Razy\Mailer;
+use Razy\Thread;
+use Razy\ThreadManager;
+use ReflectionProperty;
+
+/**
+ * Mailer against a mail server on this machine (fixtures/smtp/server.php) with a certificate of its own.
+ */
+#[CoversClass(Mailer::class)]
+#[RequiresPhpExtension('openssl')]
+final class MailerTest extends TestCase
+{
+    private const PASSWORD = 'made-up password';
+
+    private string $folder = '';
+
+    /** @var resource|null */
+    private $server = null;
+
+    protected function setUp(): void
+    {
+        $this->folder = \sys_get_temp_dir() . '/rzmail-' . \bin2hex(\random_bytes(6));
+        \mkdir($this->folder);
+        $key = \openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+        $request = \openssl_csr_new(['commonName' => '127.0.0.1'], $key);
+        \openssl_x509_export(\openssl_csr_sign($request, null, $key, 1), $certificate);
+        \openssl_pkey_export($key, $private);
+        \file_put_contents($this->folder . '/certificate.pem', $certificate . $private);
+    }
+
+    protected function tearDown(): void
+    {
+        if ($this->server) {
+            \proc_terminate($this->server);
+            \proc_close($this->server);
+            $this->server = null;
+        }
+        \array_map('unlink', \glob($this->folder . '/*') ?: []);
+        \rmdir($this->folder);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function serversWithoutEncryption(): iterable
+    {
+        yield 'refuses STARTTLS' => ['no-tls'];
+        yield 'agrees and does not encrypt' => ['only-says-so'];
+        yield 'sends more behind its answer, not encrypted' => ['more-behind'];
+        yield 'has a certificate that nobody knows' => ['good'];
+        yield 'hangs up' => ['busy'];
+    }
+
+    /** @return iterable<string, array{string, bool}> */
+    public static function backgroundMails(): iterable
+    {
+        yield 'accepted' => ['good', true];
+        yield 'not encrypted' => ['no-tls', false];
+    }
+
+    /** @return iterable<string, array{bool}> */
+    public static function refusals(): iterable
+    {
+        yield 'at once, as without proc_open' => [false];
+        yield 'after a time in the queue' => [true];
+    }
+
+    #[RunInSeparateProcess]
+    public function testMailGoesOutEncryptedAndWithoutWaiting(): void
+    {
+        $mailer = $this->mailer('good', true)->cc('copy@example.test')->bcc('hidden@example.test', 'Hidden');
+
+        $start = \microtime(true);
+        $this->assertTrue($mailer->send());
+        $this->assertLessThan(2, \microtime(true) - $start, 'An answer ends with its last line, not with the timeout.');
+
+        $got = $this->got();
+        $this->assertSame(['EHLO here', 'STARTTLS', 'TLS EHLO here', 'TLS AUTH LOGIN'], \array_slice($got, 0, 4));
+        $this->assertContains('TLS ' . \base64_encode(self::PASSWORD), $got);
+        $this->assertContains('TLS RCPT TO: <to@example.test>', $got);
+        $this->assertContains('TLS RCPT TO: <copy@example.test>', $got);
+        $this->assertContains('TLS Cc: copy@example.test', $got);
+        $this->assertSame(['TLS RCPT TO: <hidden@example.test>'], \array_values(\preg_grep('/hidden/i', $got) ?: []), 'Only the server learns the hidden recipient.');
+    }
+
+    #[DataProvider('serversWithoutEncryption')]
+    public function testNothingIsSentWithoutEncryption(string $mode): void
+    {
+        $mailer = $this->mailer($mode);
+
+        try {
+            $mailer->send();
+            $this->fail('The mail went out without encryption.');
+        } catch (MailerException $error) {
+            $this->assertStringContainsString('STARTTLS', $error->getMessage());
+        }
+        $this->assertSame('EHLO here', $this->got()[0]);
+        $this->assertDoesNotMatchRegularExpression('/AUTH|MAIL|' . \base64_encode(self::PASSWORD) . '/', \implode("\n", $this->got()));
+    }
+
+    public function testAnUnknownProtocolDoesNotMeanNoEncryption(): void
+    {
+        $mailer = $this->mailer('no-tls');
+        $port = (new ReflectionProperty(Mailer::class, 'port'))->getValue($mailer);
+
+        try {
+            $mailer->setProtocol('tls1.3', $port)->send();
+            $this->fail('The mail went out without encryption.');
+        } catch (MailerException $error) {
+            $this->assertStringContainsString('tls1.3', $error->getMessage());
+        }
+        $this->assertFileDoesNotExist($this->folder . '/got.log', 'The server got nothing.');
+    }
+
+    public function testNoEncryptionOnRequest(): void
+    {
+        $mailer = $this->mailer('no-tls');
+        $port = (new ReflectionProperty(Mailer::class, 'port'))->getValue($mailer);
+
+        $this->assertTrue($mailer->setProtocol(Mailer::SECURE_NONE, $port)->send());
+        $this->assertSame(['EHLO here', 'AUTH LOGIN'], \array_slice($this->got(), 0, 2));
+    }
+
+    public function testEachProtocolHasItsStandardPort(): void
+    {
+        $port = new ReflectionProperty(Mailer::class, 'port');
+        foreach ([Mailer::SECURE_TLSv12 => 587, ' TLS ' => 587, Mailer::SECURE_SSLv3 => 465, Mailer::SECURE_NONE => 25] as $protocol => $standard) {
+            $this->assertSame($standard, $port->getValue((new Mailer('localhost', 2525))->setProtocol($protocol)));
+            $this->assertSame(2525, $port->getValue((new Mailer('localhost'))->setProtocol($protocol, 2525)));
+        }
+    }
+
+    public function testRecipientsNeedNoName(): void
+    {
+        \set_error_handler(static fn (int $level, string $message) => throw new ErrorException($message));
+
+        try {
+            $mailer = (new Mailer('localhost'))->to('a@example.test')->cc('b@example.test')->bcc('c@example.test')->replyTo('d@example.test');
+        } finally {
+            \restore_error_handler();
+        }
+        $this->assertSame(['a@example.test' => 'a@example.test'], (new ReflectionProperty(Mailer::class, 'recipient'))->getValue($mailer));
+    }
+
+    #[DataProvider('backgroundMails')]
+    #[RunInSeparateProcess]
+    public function testBackgroundMailLeavesNoPasswordBehind(string $mode, bool $accepted): void
+    {
+        $threads = new ThreadManager();
+        $thread = $this->mailer($mode, $accepted)->sendAsync($threads);
+        \preg_match_all('#([\'"])(.+?)\1#', $thread->getCommand(), $files);
+        $threads->await($thread->getId(), 10000);
+
+        $this->assertSame($accepted ? Thread::STATUS_COMPLETED : Thread::STATUS_FAILED, $thread->getStatus());
+        $this->assertCount(2, $files[2], 'The script and what it has to send, with the password.');
+        foreach ($files[2] as $file) {
+            $this->assertFileDoesNotExist($file);
+        }
+    }
+
+    public function testBackgroundMailThatCannotStartLeavesNoPasswordBehind(): void
+    {
+        $threads = new ThreadManager();
+        $thread = (new Mailer('127.0.0.1'))->useLogin('made-up name', self::PASSWORD)->sendAsync($threads, $this->folder . '/no-php');
+        \preg_match_all('#([\'"])(.+?)\1#', $thread->getCommand(), $files);
+        [$script, $payload] = $files[2];
+        $this->assertStringContainsString(self::PASSWORD, (string) \file_get_contents($payload));
+
+        $threads->await($thread->getId(), 10000);
+        \unlink($script);
+        $this->assertSame(Thread::STATUS_FAILED, $thread->getStatus());
+        $this->assertFileDoesNotExist($payload);
+    }
+
+    #[DataProvider('refusals')]
+    public function testBackgroundMailWithoutProcessLeavesNoPasswordBehind(bool $queued): void
+    {
+        $files = [];
+        $thread = new Thread('refused');
+        $threads = $this->createStub(ThreadManager::class);
+        $threads->method('spawnProcessCommand')->willReturnCallback(static function (string $php, array $args) use (&$files, $thread, $queued): Thread {
+            $files = $args;
+            if (!$queued) {
+                $thread->fail(new Error('Process backend is not available.'));
+            }
+
+            return $thread;
+        });
+
+        (new Mailer('127.0.0.1'))->useLogin('made-up name', self::PASSWORD)->sendAsync($threads);
+        [$script, $payload] = $files;
+        \unlink($script);
+        $this->assertSame($queued, \is_file($payload));
+        $thread->fail(new Error('Failed to start thread process.'));
+        $this->assertFileDoesNotExist($payload);
+    }
+
+    /** A mail for a server that behaves in this way. A test that trusts its certificate needs a process of its own. */
+    private function mailer(string $mode, bool $trusted = false): Mailer
+    {
+        $certificate = $this->folder . '/certificate.pem';
+        if ($trusted) {
+            // For this process, and for the one of a background mail. Windows does not look at SSL_CERT_FILE.
+            \stream_context_set_default(['ssl' => ['cafile' => $certificate]]);
+            \file_put_contents($this->folder . '/trust.ini', 'openssl.cafile="' . \strtr($certificate, '\\', '/') . '"');
+            \putenv('PHP_INI_SCAN_DIR=' . \getenv('PHP_INI_SCAN_DIR') . PATH_SEPARATOR . $this->folder);
+        }
+        $command = [\PHP_BINARY, __DIR__ . '/fixtures/smtp/server.php', $mode, $this->folder . '/got.log', $certificate];
+        $server = \proc_open($command, [1 => ['pipe', 'w'], 2 => ['file', $this->folder . '/errors.log', 'a']], $pipes);
+        $this->assertIsResource($server);
+        $this->server = $server;
+        $port = (int) \fgets($pipes[1]);
+
+        return (new Mailer('127.0.0.1', $port, 5, 1, 'here'))->useLogin('made-up name', self::PASSWORD)
+            ->from('from@example.test')->to('to@example.test', 'To')->setSubject('Subject')->setText('Text');
+    }
+
+    /** @return list<string> Each line that the server got */
+    private function got(): array
+    {
+        return \file($this->folder . '/got.log', FILE_IGNORE_NEW_LINES) ?: [];
+    }
+}
