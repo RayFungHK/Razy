@@ -86,6 +86,7 @@
 
     <h3>sendAsync(ThreadManager $threadManager, ?string $phpBinary = null)</h3>
     <p>Sends the email in a background process via <code>ThreadManager</code>, returning a <code>Thread</code> object immediately. The email payload is serialized to a temp file arranged and executed by a runner script &mdash; fully non-blocking.</p>
+    <p>The payload holds the password. The process removes it when it ends. Wait for the thread or ask for its status, so that the file also goes when the process could not start.</p>
     <pre><code><span class="hl-var">$thread</span> = <span class="hl-var">$mailer</span>-><span class="hl-fn">sendAsync</span>(<span class="hl-var">$threadManager</span>);
 <span class="hl-cmt">// Continue other work while email sends in background</span></code></pre>
 

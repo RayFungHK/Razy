@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Razy\Tests;
 
+use Error;
 use ErrorException;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -160,6 +161,38 @@ final class MailerTest extends TestCase
         foreach ($files[2] as $file) {
             $this->assertFileDoesNotExist($file);
         }
+    }
+
+    public function testBackgroundMailThatCannotStartLeavesNoPasswordBehind(): void
+    {
+        $threads = new ThreadManager();
+        $thread = (new Mailer('127.0.0.1'))->useLogin('made-up name', self::PASSWORD)->sendAsync($threads, $this->folder . '/no-php');
+        \preg_match_all('#([\'"])(.+?)\1#', $thread->getCommand(), $files);
+        [$script, $payload] = $files[2];
+        $this->assertStringContainsString(self::PASSWORD, (string) \file_get_contents($payload));
+
+        $threads->await($thread->getId(), 10000);
+        \unlink($script);
+        $this->assertSame(Thread::STATUS_FAILED, $thread->getStatus());
+        $this->assertFileDoesNotExist($payload);
+    }
+
+    public function testBackgroundMailWithoutProcOpenLeavesNoPasswordBehind(): void
+    {
+        $files = [];
+        $threads = $this->createStub(ThreadManager::class);
+        $threads->method('spawnProcessCommand')->willReturnCallback(static function (string $php, array $args) use (&$files): Thread {
+            $files = $args;
+            $thread = new Thread('refused');
+            $thread->fail(new Error('Process backend is not available.'));
+
+            return $thread;
+        });
+
+        (new Mailer('127.0.0.1'))->useLogin('made-up name', self::PASSWORD)->sendAsync($threads);
+        [$script, $payload] = $files;
+        \unlink($script);
+        $this->assertFileDoesNotExist($payload);
     }
 
     /** A mail for a server that behaves in this way. A test that trusts its certificate needs a process of its own. */

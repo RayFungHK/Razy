@@ -443,13 +443,16 @@ class Mailer
      */
     public function sendAsync(ThreadManager $threadManager, ?string $phpBinary = null): Thread
     {
-        $payload = $this->buildPayload();
-        $payloadPath = $this->writePayloadFile($payload);
         $runnerPath = $this->writeRunnerFile();
+        $payloadPath = $this->writePayloadFile($this->buildPayload());
+        $thread = $threadManager->spawnProcessCommand($phpBinary ?? PHP_BINARY, [$runnerPath, $payloadPath]);
+        // The process removes the payload, which holds the password. This is for one that cannot start or is stopped
+        $thread->setTempFile($payloadPath);
+        if ($thread->isFinished()) {
+            $thread->cleanupTempFile();
+        }
 
-        $phpBinary ??= PHP_BINARY;
-
-        return $threadManager->spawnProcessCommand($phpBinary, [$runnerPath, $payloadPath]);
+        return $thread;
     }
 
     /**
@@ -782,14 +785,11 @@ class Mailer
         }
 
         $library = \str_replace('\\', '/', \dirname(__DIR__));
-        $runner = "<?php\n" .
-            "\$payloadPath = \$argv[1] ?? '';\n" .
+        \file_put_contents($runnerPath, "<?php\n" .
             // Also after an error: the payload holds the password
-            "register_shutdown_function(static fn () => [@unlink(\$payloadPath), @unlink(__FILE__)]);\n" .
+            "register_shutdown_function(static fn () => [@unlink(\$argv[1]), @unlink(__FILE__)]);\n" .
             "spl_autoload_register(static fn (\$class) => require '" . $library . "/' . strtr(\$class, '\\\\', '/') . '.php');\n" .
-            "exit(Razy\\Mailer::sendPayloadFile(\$payloadPath) ? 0 : 1);\n";
-
-        \file_put_contents($runnerPath, $runner);
+            "exit(Razy\\Mailer::sendPayloadFile(\$argv[1]) ? 0 : 1);\n");
         return $runnerPath;
     }
 }
