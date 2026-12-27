@@ -110,7 +110,9 @@ final class MailerTest extends TestCase
     public function testATokenTakesThePlaceOfThePassword(): void
     {
         $token = \str_repeat('made-up.token_', 300);
-        $this->assertTrue($this->mailer('good', true)->useToken('from@example.test', $token)->send());
+        $mailer = $this->mailer('good', true)->useToken('from@example.test', $token);
+        $this->assertStringNotContainsString(self::PASSWORD, \print_r($mailer, true), 'A background mail would write it into its file.');
+        $this->assertTrue($mailer->send());
 
         $got = \array_slice($this->got(), 3, 3);
         $this->assertSame(['TLS AUTH XOAUTH2', 'TLS ' . \base64_encode("user=from@example.test\x01auth=Bearer $token\x01\x01"), 'TLS MAIL FROM: <from@example.test>'], $got);
