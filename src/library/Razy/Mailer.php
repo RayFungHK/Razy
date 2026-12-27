@@ -510,7 +510,7 @@ class Mailer
     private function performSmtpHandshake(int $cryptoMethod): void
     {
         // Begin SMTP handshake: read server greeting and send EHLO
-        $this->logs[] = 'CONNECTION: ' . $this->getResponse();
+        $this->logs = [$this->getResponse()];
         $this->logs[] = $this->push('EHLO ' . $this->origin);
 
         if ($cryptoMethod) {
@@ -680,10 +680,10 @@ class Mailer
      */
     private function transmitAndClose(string $headers, string $body): bool
     {
-        // Send the DATA command, then transmit headers + body, ending with "."
+        // Each line without an answer may still get it, late, in front of the one to DATA
+        $late = \count(\array_keys($this->logs, '', true));
         $this->logs[] = $ready = $this->push('DATA');
-        while (\str_starts_with($ready, '2')) {
-            // This one came late and belongs to a line before
+        while ($late-- && !\str_starts_with($ready, '354')) {
             $this->logs[] = $ready = $this->getResponse();
         }
         $this->logs[] = $body;

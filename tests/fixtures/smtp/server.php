@@ -51,12 +51,16 @@ while (($line = \fgets($client)) !== false) {
         $say('334 ');
     } elseif ($line === 'DATA' && $mode === 'slow-refuses') {
         $say('503 no recipient');
+    } elseif ($line === 'DATA' && $mode === 'talks-on') {
+        $say(...\array_fill(0, 20, '250 not yet'), ...['354 go ahead']);
+    } elseif ($line === 'RCPT TO: <nobody@example.test>') {
+        $say('550 no such user');
     } elseif (\str_starts_with($line, 'MAIL FROM') && \str_starts_with($mode, 'slow')) {
         \usleep(2500000);
         $say('250 fine');
     } elseif ($line === 'DATA') {
         $message = true;
-        $next = ['250 queued'];
+        $next = [$mode === 'refuses-text' ? '554 not this one' : '250 queued'];
         $say('354 go ahead');
     } else {
         $say(\preg_match('/^(MAIL FROM|RCPT TO|QUIT)/', $line) ? '250 fine' : '502 unknown');

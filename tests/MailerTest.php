@@ -147,11 +147,12 @@ final class MailerTest extends TestCase
     #[RunInSeparateProcess]
     public function testAMailCountsAsSentOnlyWhenTheServerTookIt(): void
     {
-        foreach (['slow' => true, 'slow-refuses' => false] as $mode => $takes) {
-            $this->assertSame($takes, $this->mailer($mode, true)->send(), $mode);
+        // What send() says, and whether the text went out. One of the two recipients is refused each time
+        foreach (['slow' => [true, true], 'slow-refuses' => [false, false], 'refuses-text' => [false, true], 'talks-on' => [false, false]] as $mode => [$sent, $text]) {
+            $this->assertSame($sent, $this->mailer($mode, true)->to('nobody@example.test')->send(), $mode);
             $got = \array_slice($this->got(), (int) \array_search('TLS DATA', $this->got(), true) + 1);
-            $this->assertSame($takes, \in_array('TLS Subject: Subject', $got, true), $mode);
-            $this->assertSame('TLS QUIT', $got[$takes ? \count($got) - 1 : 0], 'A server that refuses would take the mail for commands.');
+            $this->assertSame($text, \in_array('TLS Subject: Subject', $got, true), $mode);
+            $this->assertSame('TLS QUIT', $got[$text ? \count($got) - 1 : 0], 'A server that refuses would take the mail for commands.');
             $this->tearDown();
             $this->setUp();
         }
@@ -369,9 +370,13 @@ final class MailerTest extends TestCase
             ->from('from@example.test')->to('to@example.test', 'To')->setSubject('Subject')->setText('Text');
     }
 
-    /** @return list<string> Each line that the server got */
+    /** @return list<string> Each line that the server got until its end */
     private function got(): array
     {
+        for ($end = \microtime(true) + 10; \proc_get_status($this->server)['running'] && \microtime(true) < $end;) {
+            \usleep(5000);
+        }
+
         return \file($this->folder . '/got.log', FILE_IGNORE_NEW_LINES) ?: [];
     }
 }
