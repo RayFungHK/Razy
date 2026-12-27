@@ -57,7 +57,7 @@
 ]);</code></pre>
 
     <h3 id="tm-await">await(string $id, ?int $timeoutMs = null)</h3>
-    <p>Block until the thread finishes (or times out). Returns the thread result, or <code>null</code> if the thread failed. The timeout is in milliseconds.</p>
+    <p>Block until the thread finishes (or times out). Returns the thread result, or <code>null</code> if the thread failed. The timeout is in milliseconds. A process that still runs then is stopped, and its thread fails.</p>
     <pre><code><span class="hl-var">$result</span> = <span class="hl-var">$tm</span>-><span class="hl-fn">await</span>(<span class="hl-var">$thread</span>-><span class="hl-fn">getId</span>(), <span class="hl-num">5000</span>); <span class="hl-cmt">// 5 second timeout</span></code></pre>
 
     <h3 id="tm-join-all">joinAll(array $threads, ?int $timeoutMs = null)</h3>
@@ -65,7 +65,7 @@
     <pre><code><span class="hl-var">$results</span> = <span class="hl-var">$tm</span>-><span class="hl-fn">joinAll</span>([<span class="hl-var">$thread1</span>, <span class="hl-var">$thread2</span>, <span class="hl-var">$thread3</span>], <span class="hl-num">10000</span>);</code></pre>
 
     <h3 id="tm-status">status(string $id) / getThread(string $id)</h3>
-    <p><code>status()</code> returns the current status string of a thread (polls process state first). <code>getThread()</code> returns the <code>Thread</code> object or <code>null</code>.</p>
+    <p><code>status()</code> returns the current status string of a thread. It looks at a process once and neither waits for it nor stops it, so you can ask again and again while you do something else. On Windows PHP waits for the output of a process, so there a call can last until the process ends. <code>getThread()</code> returns the <code>Thread</code> object or <code>null</code>.</p>
     <pre><code><span class="hl-var">$status</span> = <span class="hl-var">$tm</span>-><span class="hl-fn">status</span>(<span class="hl-var">$id</span>);      <span class="hl-cmt">// 'pending' | 'running' | 'completed' | 'failed'</span>
 <span class="hl-var">$thread</span> = <span class="hl-var">$tm</span>-><span class="hl-fn">getThread</span>(<span class="hl-var">$id</span>);  <span class="hl-cmt">// Thread | null</span></code></pre>
 
@@ -175,7 +175,7 @@
 }</code></pre>
 
     <h2 id="concurrency-control">Concurrency Control</h2>
-    <p>The <code>ThreadManager</code> uses a queue system to limit the number of simultaneously running processes. When a new thread is spawned and the running count has reached <code>maxConcurrency</code>, the thread is placed in a pending queue with <code>STATUS_PENDING</code>. As running threads complete and are polled (via <code>await()</code> or <code>joinAll()</code>), the manager drains the queue and starts pending threads automatically.</p>
+    <p>The <code>ThreadManager</code> uses a queue system to limit the number of simultaneously running processes. When a new thread is spawned and the running count has reached <code>maxConcurrency</code>, the thread is placed in a pending queue with <code>STATUS_PENDING</code>. As running threads complete and are polled (via <code>status()</code>, <code>await()</code> or <code>joinAll()</code>), the manager drains the queue and starts pending threads automatically.</p>
     <pre><code><span class="hl-var">$tm</span> = <span class="hl-kw">new</span> <span class="hl-cls">ThreadManager</span>();
 <span class="hl-var">$tm</span>-><span class="hl-fn">setMaxConcurrency</span>(<span class="hl-num">2</span>); <span class="hl-cmt">// Only 2 processes at a time</span>
 
