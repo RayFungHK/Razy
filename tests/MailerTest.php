@@ -13,6 +13,7 @@ use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Razy\Exception\MailerException;
 use Razy\Mailer;
+use Razy\Mailer\HeaderText;
 use Razy\Thread;
 use Razy\ThreadManager;
 use ReflectionProperty;
@@ -21,6 +22,7 @@ use ReflectionProperty;
  * Mailer against a mail server on this machine (fixtures/smtp/server.php) with a certificate of its own.
  */
 #[CoversClass(Mailer::class)]
+#[CoversClass(HeaderText::class)]
 #[RequiresPhpExtension('openssl')]
 final class MailerTest extends TestCase
 {
@@ -208,6 +210,50 @@ final class MailerTest extends TestCase
     }
 
     /** A mail for a server that behaves in this way. A test that trusts its certificate needs a process of its own. */
+    #[RunInSeparateProcess]
+    public function testTextOfEveryLanguageArrivesReadable(): void
+    {
+        $subject = '2026 年度通知：示範貿易有限公司的合約已經呈交，請於三個工作天內核對 😀 – Größe';
+        $file = $this->folder . '/list.csv';
+        \file_put_contents($file, 'a,b');
+        $sent = $this->mailer('fine', true)->from('from@example.test', '示範公司的寄件部門 "HK" \\')->to('one@example.test', '陳大文')->to('two@example.test', 'Chan, "Tai" Man')
+            ->to('three@example.test')->cc('four@example.test', 'Zoë')->replyTo('five@example.test', 'Plain')
+            ->setHeader('X-Report', '每月')->setHeader('X-Plain', 'monthly')->setSubject($subject)->addAttachment($file, '名單 (1).csv')->send();
+
+        $this->assertTrue($sent);
+        $lines = \str_replace('TLS ', '', $this->got());
+        $this->assertSame([], \preg_grep('/[\x80-\xff]/', $lines), 'A mail server takes ASCII only.');
+        $headers = \array_slice($lines, (int) \array_search('DATA', $lines, true) + 1);
+        $headers = \array_slice($headers, 0, (int) \array_search('', $headers, true));
+        $this->assertLessThanOrEqual(76, \max(\array_map('strlen', \preg_grep('/=\?/', $headers) ?: [''])));
+        $read = \iconv_mime_decode_headers(\implode("\n", $headers), 0, 'UTF-8');
+        $this->assertIsArray($read);
+        $this->assertSame($subject, $read['Subject']);
+        $this->assertSame('示範公司的寄件部門 "HK" \ <from@example.test>', $read['From']);
+        $this->assertSame('"To" <to@example.test>, 陳大文 <one@example.test>, "Chan, \"Tai\" Man" <two@example.test>, three@example.test', $read['To']);
+        $this->assertSame('Zoë <four@example.test>', $read['Cc']);
+        $this->assertSame('每月', $read['X-Report']);
+        $this->assertContains('X-Plain: monthly', $headers);
+        $this->assertContains('Reply-To: "Plain" <five@example.test>', $headers);
+        $this->assertContains("Content-Disposition: attachment; filename*=utf-8''" . \rawurlencode('名單 (1).csv'), $lines);
+    }
+
+    public function testHeadersInAsciiStayAsTheyAre(): void
+    {
+        foreach (['Subject' => '=?UTF-8?B?56S6?= done by the caller', 'To' => '"A, B" <a@example.test>, "C" <c@example.test>', 'X-Tab' => "a\tb"] as $header => $value) {
+            $this->assertSame($header . ': ' . $value, HeaderText::line($header, $value, 'utf-8'));
+        }
+        $this->assertSame('name="report (1).pdf"', HeaderText::parameter('name', 'report (1).pdf', 'utf-8'));
+    }
+
+    public function testTextInAnotherCharsetIsNotCut(): void
+    {
+        // The bytes of the second one would also be text in UTF-8, with other characters
+        foreach (['big5' => (string) \iconv('UTF-8', 'BIG5', '示範貿易有限公司的合約已經呈交'), 'gbk' => \str_repeat('你好', 10)] as $charset => $text) {
+            $this->assertSame('Subject: =?' . $charset . '?B?' . \base64_encode($text) . '?=', HeaderText::line('Subject', $text, $charset));
+        }
+    }
+
     private function mailer(string $mode, bool $trusted = false): Mailer
     {
         $certificate = $this->folder . '/certificate.pem';

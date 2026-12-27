@@ -588,7 +588,7 @@ class Mailer
         // Build the final header string from all accumulated headers
         $headers = '';
         foreach ($this->headers as $header => $value) {
-            $headers .= $header . ': ' . $value . self::CRLF;
+            $headers .= Mailer\HeaderText::line($header, $value, $this->charset) . self::CRLF;
         }
 
         return $headers;
@@ -643,8 +643,8 @@ class Mailer
                 $message .= '--' . $boundary . self::CRLF;
                 // Sanitize filename for MIME headers to prevent header injection
                 $safeFilename = \str_replace(['"', "\r", "\n", '\\'], '', $filename);
-                $message .= 'Content-Type: ' . $type . '; name="' . $safeFilename . '"' . self::CRLF;
-                $message .= 'Content-Disposition: attachment; filename="' . $safeFilename . '"' . self::CRLF;
+                $message .= 'Content-Type: ' . $type . '; ' . Mailer\HeaderText::parameter('name', $safeFilename, $this->charset) . self::CRLF;
+                $message .= 'Content-Disposition: attachment; ' . Mailer\HeaderText::parameter('filename', $safeFilename, $this->charset) . self::CRLF;
                 $message .= 'Content-Transfer-Encoding: base64' . self::CRLF . self::CRLF;
                 $message .= \chunk_split(\base64_encode($contents)) . self::CRLF;
             }

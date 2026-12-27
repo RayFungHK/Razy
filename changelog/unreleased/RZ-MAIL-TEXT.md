@@ -1,0 +1,16 @@
+# RZ-MAIL-TEXT: subjects and names in every language arrive readable
+
+## Fixed
+- `Mailer` wrote the subject, the names of senders and recipients and the names of attached files into the headers of the
+  mail as they were. Those headers hold ASCII only, unless both mail servers agree on more. So a mail server could change
+  Chinese or accented text to question marks or other characters, or refuse the mail. Now the mail encodes such text
+  (RFC 2047, and RFC 2231 for the names of files), and every mail program shows it as it was written.
+- With a name that is not ASCII, each address of the header gets a line of its own.
+
+## Unchanged
+- Headers that are ASCII already go out as before, also a subject that a program has encoded itself.
+- The text of the mail itself: it was encoded before.
+
+## Good to know
+- The encoded text names the charset of `setCharset()`, `utf-8` by default. Text in another charset goes as one long word,
+  because it cannot be cut safely.
