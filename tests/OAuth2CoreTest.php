@@ -541,7 +541,7 @@ class OAuth2CoreTest extends TestCase
         $client = new RecordingOAuthClient();
         $flow = new OAuth2($client, $this->signer());
         $provider = new StubOAuthProvider();
-        $config = new OAuthConfig('cid', 'p@ss w0rd', self::REDIRECT, '', true);
+        $config = new OAuthConfig('https://app.example:8443', 'p@ss w0rd+%~', self::REDIRECT, '', true);
 
         ['state' => $state] = $flow->begin($provider, $config);
         $client->queue(new HttpResponse(200, \json_encode(['access_token' => 'tok']), ['content-type' => 'application/json']));
@@ -549,7 +549,8 @@ class OAuth2CoreTest extends TestCase
         $flow->exchange($provider, $config, ['code' => 'x', 'state' => $state]);
 
         $request = $client->requests[0];
-        self::assertSame('Basic ' . \base64_encode('cid:p@ss w0rd'), $request['options']['headers']['Authorization']);
+        // URL-encoded, so nobody takes a colon in the ID for the one between both parts
+        self::assertSame('Basic ' . \base64_encode('https%3A%2F%2Fapp.example%3A8443:p%40ss%20w0rd%2B%25~'), $request['options']['headers']['Authorization']);
         self::assertStringNotContainsString('client_secret', (string) $request['options']['raw_body']);
         self::assertStringNotContainsString('client_id', (string) $request['options']['raw_body']);
     }
@@ -617,6 +618,24 @@ class OAuth2CoreTest extends TestCase
                 self::assertSame('Token endpoint error "' . $reason . (\str_contains($reason, '"') ? '' : '"'), $e->getMessage());
                 self::assertSame($answer->status(), $e->getCode());
             }
+        }
+    }
+
+    public function testALifetimeMayBeAnyNumber(): void
+    {
+        $token = static function (string $seconds): TokenResponse {
+            $client = new RecordingOAuthClient();
+            $client->queue(new HttpResponse(200, '{"access_token": "tok", "expires_in": ' . $seconds . '}', ['content-type' => 'application/json']));
+
+            return (new TokenEndpoint($client))->clientCredentials('https://id.example/token', new OAuthConfig('cid'));
+        };
+        foreach ([(string) PHP_INT_MAX, (string) (PHP_INT_MAX - 100), '99999999999999999999', '1e30', '"1e30"', '1e999'] as $seconds) {
+            self::assertSame(PHP_INT_MAX, $token($seconds)->expiresAt, $seconds);
+            self::assertFalse($token($seconds)->hasExpired(), $seconds);
+        }
+        foreach (['0', '-1', '-2000000000', '-1e19', '"-1e30"', '-1e999'] as $seconds) {
+            self::assertSame(0, $token($seconds)->expiresIn, $seconds);
+            self::assertTrue($token($seconds)->hasExpired(), $seconds);
         }
     }
 

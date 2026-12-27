@@ -112,7 +112,7 @@
 <span class="hl-cmt">// Continue other work while email sends in background</span></code></pre>
 
     <h3>Mailer::sendPayloadFile(string $payloadPath)</h3>
-    <p>Static method used internally by the async runner. Reconstructs a <code>Mailer</code> instance from a JSON payload file and sends the email. Returns <code>bool</code>.</p>
+    <p>Static method used internally by the async runner. Reconstructs a <code>Mailer</code> instance from the payload file of <code>sendAsync()</code> and sends the email. Returns <code>bool</code>.</p>
 
     <h2 id="complete-example">Complete Example</h2>
     <pre><code><span class="hl-kw">use</span> <span class="hl-cls">Razy\Mailer</span>;

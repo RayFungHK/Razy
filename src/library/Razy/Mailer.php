@@ -148,13 +148,11 @@ class Mailer
             return false;
         }
 
-        $payload = \json_decode(\file_get_contents($payloadPath), true);
-        if (!\is_array($payload)) {
-            return false;
-        }
+        $content = (string) \file_get_contents($payloadPath);
+        // The version before wrote JSON, and its mail may still wait
+        $payload = \str_starts_with($content, '{') ? \json_decode($content, true) : @\unserialize($content, ['allowed_classes' => false]);
 
-        $mailer = self::fromPayload($payload);
-        return $mailer->send();
+        return \is_array($payload) && self::fromPayload($payload)->send();
     }
 
     /** Rebuild a mail from what buildPayload() has written. */
@@ -762,7 +760,8 @@ class Mailer
             throw new MailerException('Unable to create payload file for Mailer.');
         }
 
-        \file_put_contents($payloadPath, \json_encode($payload));
+        // Not as JSON: that takes UTF-8 only, and a mail can have another charset
+        \file_put_contents($payloadPath, \serialize($payload));
         // Restrict permissions: only owner can read/write (contains credentials)
         \chmod($payloadPath, 0o600);
         return $payloadPath;

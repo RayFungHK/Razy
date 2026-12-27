@@ -258,7 +258,7 @@ final class MailerTest extends TestCase
     {
         $threads = new ThreadManager();
         $mailer = $this->mailer('good', true)->useToken('from@example.test', self::TOKEN)->cc('copy@example.test')->bcc('hidden@example.test')
-            ->replyTo('answers@example.test')->setHTML('<b>Text</b>')->setCharset('iso-8859-1')->setHeader('X-Made-Up', 'yes');
+            ->replyTo('answers@example.test')->setText("Gr\xF6\xDFe")->setHTML("<b>Gr\xF6\xDFe</b>")->setCharset('iso-8859-1')->setHeader('X-Made-Up', 'yes');
         $thread = $mailer->sendAsync($threads);
         $threads->await($thread->getId(), 10000);
 
@@ -267,7 +267,7 @@ final class MailerTest extends TestCase
         foreach ([
             'AUTH XOAUTH2', \base64_encode("user=from@example.test\x01auth=Bearer " . self::TOKEN . "\x01\x01"), 'MAIL FROM: <from@example.test>',
             'RCPT TO: <to@example.test>', 'RCPT TO: <copy@example.test>', 'RCPT TO: <hidden@example.test>', 'Subject: Subject',
-            'Reply-To: answers@example.test', 'X-Made-Up: yes', \base64_encode('Text'), \base64_encode('<b>Text</b>'),
+            'Reply-To: answers@example.test', 'X-Made-Up: yes', \base64_encode("Gr\xF6\xDFe"), \base64_encode("<b>Gr\xF6\xDFe</b>"),
         ] as $line) {
             $this->assertContains('TLS ' . $line, $got);
         }
@@ -294,6 +294,25 @@ final class MailerTest extends TestCase
             'X-Made-Up: yes', \base64_encode('Text'), \base64_encode('<b>Text</b>'),
         ] as $line) {
             $this->assertContains('TLS ' . $line, $got);
+        }
+    }
+
+    public function testTheFileOfABackgroundMailMakesNoObjects(): void
+    {
+        $asked = [];
+        $loader = static function (string $class) use (&$asked): void {
+            $asked[] = $class;
+        };
+        \spl_autoload_register($loader);
+
+        try {
+            foreach (['O:7:"Made\Up":0:{}', 'null', ''] as $content) {
+                \file_put_contents($this->folder . '/payload', $content);
+                $this->assertFalse(Mailer::sendPayloadFile($this->folder . '/payload'), $content);
+            }
+            $this->assertSame([], $asked);
+        } finally {
+            \spl_autoload_unregister($loader);
         }
     }
 

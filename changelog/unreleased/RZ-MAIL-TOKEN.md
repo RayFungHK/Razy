@@ -22,6 +22,13 @@
 - The arguments in a stack trace no longer show the password, the token or the client secret (`#[SensitiveParameter]`).
 - A token endpoint that refuses with status 200, or answers with a redirect that was not followed, is reported with its
   reason or its status. Before, the message only said that there was no `access_token`.
+- **Behaviour change:** with `OAuthConfig(basicAuth: true)` the client ID and the secret go URL-encoded into the Basic header
+  (RFC 6749 §2.3.1). Until now an ID with a colon could not work, and a secret with `%` or `+` arrived as another one.
+  Letters, digits and `-._~` stay as they are. A provider that does not decode them now refuses other characters: use
+  `basicAuth: false` there, if it takes both in the body.
+- An `expires_in` beyond the range of an integer ended in a `TypeError`. The lifetime is now at most `PHP_INT_MAX`. A large
+  negative one counted as a token without an end, and now as one that has ended.
+- `sendAsync()` lost a mail in a charset other than UTF-8, or with a broken character. It arrives now.
 
 ## Good to know
 - When the server does not take the token, `send()` throws a `MailerException` with the answer of the server, and sends

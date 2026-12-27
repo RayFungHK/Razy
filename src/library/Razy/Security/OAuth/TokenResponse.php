@@ -44,7 +44,8 @@ final class TokenResponse
     public static function fromArray(array $data): self
     {
         $expiresIn = (isset($data['expires_in']) && \is_numeric($data['expires_in']))
-            ? (int) $data['expires_in']
+            // Any number may come, also one that no integer can hold. Below zero the token has ended
+            ? (int) \max(0, \min(PHP_INT_MAX, $data['expires_in']))
             : null;
 
         $stringOrNull = static fn (mixed $v): ?string => \is_string($v) && $v !== '' ? $v : null;
@@ -53,7 +54,8 @@ final class TokenResponse
             (string) $data['access_token'],
             $stringOrNull($data['token_type'] ?? null),
             $expiresIn,
-            $expiresIn !== null ? \time() + $expiresIn : 0,
+            // A sum beyond PHP_INT_MAX would be a float
+            $expiresIn !== null ? (int) \min(PHP_INT_MAX, \time() + $expiresIn) : 0,
             $stringOrNull($data['refresh_token'] ?? null),
             $stringOrNull($data['scope'] ?? null),
             $stringOrNull($data['id_token'] ?? null),

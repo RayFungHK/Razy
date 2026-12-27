@@ -56,8 +56,9 @@ final class TokenEndpoint
         ];
 
         if ($config->basicAuth) {
-            // RFC 6749 §2.3.1 — secret in the Basic header, never in the body
-            $headers['Authorization'] = 'Basic ' . \base64_encode($config->clientId . ':' . $config->clientSecret);
+            // RFC 6749 §2.3.1 — secret in the Basic header, never in the body, and both parts URL-encoded.
+            // Not with urlencode(): every decoder reads %20 and a plain ~ too, and a secret with ~ then stays as it is
+            $headers['Authorization'] = 'Basic ' . \base64_encode(\rawurlencode($config->clientId) . ':' . \rawurlencode($config->clientSecret));
         } else {
             $params['client_id'] = $config->clientId;
 
