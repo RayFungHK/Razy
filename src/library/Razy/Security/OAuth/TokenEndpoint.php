@@ -40,7 +40,9 @@ final class TokenEndpoint
      */
     public function clientCredentials(#[SensitiveParameter] string $url, OAuthConfig $config): TokenResponse
     {
-        return $this->request($url, \array_filter(['grant_type' => 'client_credentials', 'scope' => $config->scopes]), $config);
+        $scope = $config->scopes === '' ? [] : ['scope' => $config->scopes];
+
+        return $this->request($url, ['grant_type' => 'client_credentials'] + $scope, $config);
     }
 
     /**

@@ -179,6 +179,20 @@ final class MailerTest extends TestCase
         $this->assertSame(['EHLO here', 'AUTH LOGIN'], \array_slice($this->got(), 0, 2));
     }
 
+    public function testATokenNeedsEncryption(): void
+    {
+        $mailer = $this->mailer('no-tls');
+        $port = (new ReflectionProperty(Mailer::class, 'port'))->getValue($mailer);
+
+        try {
+            $mailer->useToken('from@example.test', self::TOKEN)->setProtocol(Mailer::SECURE_NONE, $port)->send();
+            $this->fail('The token went out without encryption.');
+        } catch (MailerException $error) {
+            $this->assertStringContainsString('encrypted', $error->getMessage());
+        }
+        $this->assertFileDoesNotExist($this->folder . '/got.log', 'The server got nothing.');
+    }
+
     public function testEachProtocolHasItsStandardPort(): void
     {
         $port = new ReflectionProperty(Mailer::class, 'port');
@@ -233,6 +247,29 @@ final class MailerTest extends TestCase
             $this->assertContains('TLS ' . $line, $got);
         }
         $this->assertNotEmpty(\preg_grep('/charset="?iso-8859-1/', $got));
+    }
+
+    #[RunInSeparateProcess]
+    public function testAMailThatWaitedDuringAnUpdateArrivesComplete(): void
+    {
+        $port = (new ReflectionProperty(Mailer::class, 'port'))->getValue($this->mailer('good', true));
+        // As the version before wrote it, without a token
+        \file_put_contents($this->folder . '/payload', \json_encode([
+            'hostname' => '127.0.0.1', 'port' => $port, 'connection_timeout' => 5, 'response_timeout' => 1, 'origin' => 'here', 'protocol' => 'tls1.2',
+            'username' => 'made-up name', 'password' => self::PASSWORD, 'from' => ['from@example.test', ''], 'recipient' => ['to@example.test' => 'to@example.test'],
+            'carbon_copy' => ['copy@example.test' => 'copy@example.test'], 'blind_carbon_copy' => ['hidden@example.test' => 'hidden@example.test'],
+            'reply_to' => ['answers@example.test' => 'answers@example.test'], 'subject' => 'Subject', 'text_message' => 'Text', 'html_message' => '<b>Text</b>',
+            'charset' => 'utf-8', 'attachments' => [], 'headers' => ['X-Made-Up' => 'yes'],
+        ]));
+
+        $this->assertTrue(Mailer::sendPayloadFile($this->folder . '/payload'));
+        $got = $this->got();
+        foreach ([
+            'AUTH LOGIN', \base64_encode(self::PASSWORD), 'RCPT TO: <copy@example.test>', 'RCPT TO: <hidden@example.test>', 'Reply-To: answers@example.test',
+            'X-Made-Up: yes', \base64_encode('Text'), \base64_encode('<b>Text</b>'),
+        ] as $line) {
+            $this->assertContains('TLS ' . $line, $got);
+        }
     }
 
     #[DataProvider('backgroundMails')]

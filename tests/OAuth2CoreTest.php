@@ -568,6 +568,17 @@ class OAuth2CoreTest extends TestCase
         self::assertSame(['client_id' => 'cid', 'client_secret' => 'p@ss w0rd', 'grant_type' => 'client_credentials', 'scope' => 'https://mail.example/.default'], $sent);
     }
 
+    public function testAScopeIsLeftOutOnlyWhenItIsEmpty(): void
+    {
+        foreach (['0' => 'grant_type=client_credentials&scope=0&client_id=cid', '' => 'grant_type=client_credentials&client_id=cid'] as $scope => $sent) {
+            $client = new RecordingOAuthClient();
+            $client->queue(new HttpResponse(200, \json_encode(['access_token' => 'tok']), ['content-type' => 'application/json']));
+            (new TokenEndpoint($client))->clientCredentials('https://id.example/token', new OAuthConfig('cid', scopes: (string) $scope));
+
+            self::assertSame($sent, $client->requests[0]['options']['raw_body']);
+        }
+    }
+
     public function testARefusedProgramLearnsWhyWithoutItsSecret(): void
     {
         $client = new RecordingOAuthClient();
@@ -579,7 +590,6 @@ class OAuth2CoreTest extends TestCase
         } catch (OAuthException $e) {
             self::assertSame('Token endpoint error "invalid_client": the secret has ended', $e->getMessage());
         }
-        self::assertStringNotContainsString('scope', $client->requests[0]['options']['raw_body'], 'No scope was asked for.');
     }
 
     public function testTokenResponseWithoutAccessTokenFailsLoud(): void

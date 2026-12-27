@@ -60,10 +60,12 @@ class Mailer
     /** @var string TLS v1.2 encryption protocol (default) */
     public const SECURE_TLSv12 = 'tls1.2';
 
-    /** @var list<string> What a background mail needs besides the arguments of the constructor */
+    /** @var array<string, string> What a background mail needs besides the arguments of the constructor: key => property */
     private const PAYLOAD = [
-        'protocol', 'username', 'password', 'token', 'from', 'recipient', 'carbonCopy', 'blindCarbonCopy', 'replyTo',
-        'subject', 'textMessage', 'htmlMessage', 'charset', 'attachments', 'headers',
+        'protocol' => 'protocol', 'username' => 'username', 'password' => 'password', 'token' => 'token', 'from' => 'from',
+        'recipient' => 'recipient', 'carbon_copy' => 'carbonCopy', 'blind_carbon_copy' => 'blindCarbonCopy', 'reply_to' => 'replyTo',
+        'subject' => 'subject', 'text_message' => 'textMessage', 'html_message' => 'htmlMessage', 'charset' => 'charset',
+        'attachments' => 'attachments', 'headers' => 'headers',
     ];
 
     /** @var array<string, string> File path => filename map of attachments */
@@ -166,8 +168,8 @@ class Mailer
             (string) ($payload['origin'] ?? ''),
         );
 
-        foreach (self::PAYLOAD as $property) {
-            $mailer->{$property} = $payload[$property] ?? $mailer->{$property};
+        foreach (self::PAYLOAD as $key => $property) {
+            $mailer->{$property} = $payload[$key] ?? $mailer->{$property};
         }
 
         return $mailer;
@@ -379,7 +381,7 @@ class Mailer
     }
 
     /**
-     * Sign in with an OAuth 2.0 access token (AUTH XOAUTH2) instead of a password.
+     * Sign in with an OAuth 2.0 access token (AUTH XOAUTH2) instead of a password. It needs an encrypted connection.
      *
      * @param string $username The mailbox that sends
      * @param string $token Such a token ends after about an hour, so get it right before the mail leaves
@@ -473,6 +475,9 @@ class Mailer
      */
     private function resolveCryptoMethod(): int
     {
+        if ($this->token !== null && $this->protocol === self::SECURE_NONE) {
+            throw new MailerException('An access token only goes over an encrypted connection, so nothing was sent.');
+        }
         // Map the configured protocol to the PHP stream crypto constant
         // SSLv2/v3 constants may be unavailable in PHP 8.1+; use TLS instead
         $map = [
@@ -735,8 +740,8 @@ class Mailer
             'response_timeout' => $this->responseTimeout,
             'origin' => $this->origin,
         ];
-        foreach (self::PAYLOAD as $property) {
-            $payload[$property] = $this->{$property};
+        foreach (self::PAYLOAD as $key => $property) {
+            $payload[$key] = $this->{$property};
         }
 
         return $payload;

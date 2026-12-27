@@ -19,6 +19,7 @@
 - When the server does not take the token, `send()` throws a `MailerException` with the answer of the server, and sends
   nothing. With a password it still goes on and returns `false`.
 - A server that does not know `AUTH XOAUTH2` never sees the token.
+- A token only goes over an encrypted connection. With `SECURE_NONE`, `send()` throws a `MailerException` before it connects.
 - A token of Microsoft or Google ends after about an hour. Get it right before the mail leaves. One token is enough for many
   mails.
 
