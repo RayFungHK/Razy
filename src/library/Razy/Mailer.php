@@ -271,7 +271,7 @@ class Mailer
      */
     public function from(string $address, string $name = ''): self
     {
-        $this->from = [$address, $name];
+        $this->from = [\str_replace(["\r", "\n"], '', $address), $name];
 
         return $this;
     }
@@ -327,7 +327,7 @@ class Mailer
      */
     public function setCharset(string $charset): self
     {
-        $this->charset = $charset;
+        $this->charset = (string) \preg_replace('/[^A-Za-z0-9_-]/', '', $charset);
 
         return $this;
     }

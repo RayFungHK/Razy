@@ -24,13 +24,13 @@ namespace Razy\Mailer;
  */
 final class HeaderText
 {
-    /** In these headers only the quoted names may change. The addresses stay. */
+    /** In these headers only the names may change. The addresses stay. */
     private const ADDRESSES = ['from', 'sender', 'reply-to', 'return-path', 'to', 'cc', 'bcc'];
 
     /**
      * One header, without the line break at its end.
      *
-     * @param string $value Addresses are written as `"name" <address>, "name" <address>`
+     * @param string $value Addresses are written as `"name" <address>, name <address>, address`
      */
     public static function line(string $header, string $value, string $charset): string
     {
@@ -40,14 +40,22 @@ final class HeaderText
         if (!\in_array(\strtolower($header), self::ADDRESSES, true)) {
             return $header . ': ' . self::encodedWords($value, $charset);
         }
+        // A name in quotes, or one without them in front of its address
         $value = (string) \preg_replace_callback(
-            '/"((?:[^"\\\]|\\\.)*)"/s',
-            static fn (array $name): string => self::isAscii($name[1]) ? $name[0] : self::encodedWords(\stripslashes($name[1]), $charset),
+            '/(?|"((?:[^"\\\]|\\\.)*)"|([^ ",<>](?:[^",<>]*[^ ",<>])?)(?= *<))( (?=<))?/s',
+            static function (array $name) use ($charset): string {
+                if (self::isAscii($name[0])) {
+                    return $name[0];
+                }
+
+                // The address behind it gets a line of its own
+                return self::encodedWords($name[0][0] === '"' ? \stripslashes($name[1]) : $name[1], $charset) . (isset($name[2]) ? "\r\n " : '');
+            },
             $value,
         );
 
-        // A line for each address: a line of more than 998 characters is not allowed
-        return $header . ': ' . \str_replace('>, ', ">,\r\n ", $value);
+        // Each address starts a line: one of more than 998 characters is not allowed. A comma in quotes is part of a name
+        return $header . ': ' . \preg_replace('/"(?:[^"\\\]|\\\.)*"(*SKIP)(*FAIL)|, /s', ",\r\n ", $value);
     }
 
     /**
@@ -59,14 +67,18 @@ final class HeaderText
     }
 
     /**
-     * Nine characters in each word, so that no line gets longer than 76 characters, also behind the name of the header.
+     * Nine characters in each word: at most 60 bytes, so that the first line keeps to 76 with a header name of up to 14.
      */
     private static function encodedWords(string $text, string $charset): string
     {
-        // No character may be cut in two, so text in another charset goes in one piece
-        $parts = \strcasecmp($charset, 'utf-8') === 0 && \preg_match_all('/.{1,9}/us', $text, $found) ? $found[0] : [$text];
+        if (\strcasecmp($charset, 'utf-8') === 0) {
+            // Half a character, as at the end of a text that a program has cut, becomes the sign for that (U+FFFD)
+            $text = (string) \json_decode((string) \json_encode($text, JSON_INVALID_UTF8_SUBSTITUTE));
+            \preg_match_all('/.{1,9}/us', $text, $found);
+        }
 
-        return \implode("\r\n ", \array_map(static fn (string $part): string => '=?' . $charset . '?B?' . \base64_encode($part) . '?=', $parts));
+        // No character may be cut in two, so text in another charset goes in one piece
+        return \implode("\r\n ", \array_map(static fn (string $part): string => '=?' . $charset . '?B?' . \base64_encode($part) . '?=', $found[0] ?? [$text]));
     }
 
     private static function isAscii(string $text): bool

@@ -216,7 +216,7 @@ final class MailerTest extends TestCase
         $subject = '2026 年度通知：示範貿易有限公司的合約已經呈交，請於三個工作天內核對 😀 – Größe';
         $file = $this->folder . '/list.csv';
         \file_put_contents($file, 'a,b');
-        $sent = $this->mailer('fine', true)->from('from@example.test', '示範公司的寄件部門 "HK" \\')->to('one@example.test', '陳大文')->to('two@example.test', 'Chan, "Tai" Man')
+        $sent = $this->mailer('fine', true)->setCharset("utf-8\r\n")->from("from@example.test\r\n", '示範公司的寄件部門 "HK" \\')->to('one@example.test', '陳大文')->to('two@example.test', 'Chan, "Tai" Man')
             ->to('three@example.test')->cc('four@example.test', 'Zoë')->replyTo('five@example.test', 'Plain')
             ->setHeader('X-Report', '每月')->setHeader('X-Plain', 'monthly')->setSubject($subject)->addAttachment($file, '名單 (1).csv')->send();
 
@@ -229,13 +229,33 @@ final class MailerTest extends TestCase
         $read = \iconv_mime_decode_headers(\implode("\n", $headers), 0, 'UTF-8');
         $this->assertIsArray($read);
         $this->assertSame($subject, $read['Subject']);
-        $this->assertSame('示範公司的寄件部門 "HK" \ <from@example.test>', $read['From']);
-        $this->assertSame('"To" <to@example.test>, 陳大文 <one@example.test>, "Chan, \"Tai\" Man" <two@example.test>, three@example.test', $read['To']);
-        $this->assertSame('Zoë <four@example.test>', $read['Cc']);
+        // The address stands on the next line. PHP leaves out the space there, mail programs read the address by itself
+        $this->assertSame('示範公司的寄件部門 "HK" \<from@example.test>', $read['From']);
+        $this->assertSame('"To" <to@example.test>, 陳大文<one@example.test>, "Chan, \"Tai\" Man" <two@example.test>, three@example.test', $read['To']);
+        $this->assertSame('Zoë<four@example.test>', $read['Cc']);
+        $this->assertContains('MAIL FROM: <from@example.test>', $lines);
         $this->assertSame('每月', $read['X-Report']);
         $this->assertContains('X-Plain: monthly', $headers);
         $this->assertContains('Reply-To: "Plain" <five@example.test>', $headers);
         $this->assertContains("Content-Disposition: attachment; filename*=utf-8''" . \rawurlencode('名單 (1).csv'), $lines);
+    }
+
+    public function testEachAddressGetsALine(): void
+    {
+        $line = HeaderText::line('To', '"陳大文" <a@example.test>, "B, b?= <" <b@example.test>, c@example.test, 李 四 <d@example.test>, Plain E <e@example.test>, <f@example.test>', 'utf-8');
+
+        $this->assertSame([
+            'To: =?utf-8?B?' . \base64_encode('陳大文') . '?=', ' <a@example.test>,', ' "B, b?= <" <b@example.test>,', ' c@example.test,',
+            ' =?utf-8?B?' . \base64_encode('李 四') . '?=', ' <d@example.test>,', ' Plain E <e@example.test>,', ' <f@example.test>',
+        ], \explode("\r\n", $line));
+    }
+
+    public function testHalfACharacterDoesNotSpoilTheOthers(): void
+    {
+        $line = HeaderText::line('Subject', \substr('示範通知：合約已經呈交，請於三個工作天內核對', 0, -1), 'utf-8');
+
+        $this->assertSame('示範通知：合約已經呈交，請於三個工作天內核' . "\u{FFFD}", \iconv_mime_decode(\substr($line, 9), 0, 'UTF-8'));
+        $this->assertLessThanOrEqual(76, \max(\array_map('strlen', \explode("\r\n", $line))));
     }
 
     public function testHeadersInAsciiStayAsTheyAre(): void
