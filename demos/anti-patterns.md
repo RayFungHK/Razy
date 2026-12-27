@@ -206,7 +206,7 @@ events carry data with a *name and a version*; side channels carry neither.
 ## RZ-011 — No eval / shell primitives; never feed derived code to threads
 
 `ThreadManager::spawnPHPCode()` runs `eval(base64_decode(…))` in the child
-process (verified `src/library/Razy/ThreadManager.php:141-156` — a documented,
+process (verified `src/library/Razy/ThreadManager.php:167-182` — a documented,
 dangerous convenience). Code must never be built from input anywhere near it.
 
 **❌**
@@ -224,7 +224,7 @@ $result = $tm->await($thread->getId());
 
 // 2. When a child process is genuinely required, ship FIXED code as a FILE
 //    (0600 perms, random name, atomic rename — see ThreadManager::spawnPHPFile,
-//    verified src/library/Razy/ThreadManager.php:174-199) and pass data as ARGUMENTS:
+//    verified src/library/Razy/ThreadManager.php:200-240) and pass data as ARGUMENTS:
 $thread = $tm->spawnPHPFile($fixedTaskCode);   // code is constant; input is data
 ```
 

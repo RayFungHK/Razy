@@ -322,7 +322,7 @@ a versioned contract (see RZ-012). Duplicates throw at boot
 `proc_open`, backticks — forbidden in module code without exception. In framework/tool
 code: CLI process management only with `escapeshellarg`/array-form `proc_open`;
 `ThreadManager::spawnPHPCode()` must never receive input-derived code (child runs
-`eval(base64_decode())` — audited `ThreadManager.php:152-153`); prefer `spawnPHPFile()`
+`eval(base64_decode())` — audited `ThreadManager.php:179-181`); prefer `spawnPHPFile()`
 — it is **deprecated** as of v1.0.3-beta. For repeated or boot-heavy background work,
 use `Razy\WorkerPool` (`submit`/`submitCode` ship *file-based* jobs to persistent
 workers, `@see` the class doc; jobs are deadline-bounded in-worker via `set_time_limit`,

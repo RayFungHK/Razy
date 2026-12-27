@@ -26,7 +26,7 @@ $data = [
 echo json_encode($data);
 PHP;
     
-    // Spawn using spawnPHPFile — writes a private 0600 temp file (ThreadManager.php:174-201),
+    // Spawn using spawnPHPFile — writes a private 0600 temp file (ThreadManager.php:200-240),
     // the sanctioned replacement for spawnPHPCode (RZ-011). Code below is static, never input-derived.
     $thread = $tm->spawnPHPFile($phpCode);
     

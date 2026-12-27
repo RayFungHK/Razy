@@ -21,7 +21,7 @@ the 2026 audit (`RAZY-ANALYSIS-REPORT.md`) and the rule pack
 | API-name collision | Duplicate `api_name` across vendors → `ModuleLoadException` naming both modules | `Distributor/ModuleRegistry.php:166-173` |
 | Command grammar | `/^#?[a-z]\w*$/i` names; duplicate registration throws | `Agent.php:65-67`, `Module/CommandRegistry.php:61-63` |
 | Template file contract | A closure file that doesn't return a `Closure` → `ModuleLoadException` | `Module/ClosureLoader.php:136-138` |
-| Process hygiene | Child processes scrub dangerous env vars (see §7) | `ThreadManager.php:59-67, 667` |
+| Process hygiene | Child processes scrub dangerous env vars (see §7) | `ThreadManager.php:60-68, 657` |
 | Route abilities (fail-closed) | A route declaring `->can('ability')` is refused (403 + `authz.failed` event) unless a registered predicate says `true` — an UNDEFINED ability denies, never passes; inert on dists that never declare | `Authz/Middleware.php`, `Authz/Gate.php`; `manual/11` §10 |
 
 Everything else in this page is **your responsibility by design** — and each section marks
@@ -323,13 +323,13 @@ no session ⇒ `Gate` denies guests ⇒ CLI authorization needs an explicit
 
 | API | Line | Safety |
 |---|---|---|
-| `spawn(callable $fn, array $args = [])` | `:93` | **preferred** — code never leaves PHP as text |
-| `spawnPHPFile(string $phpCode, ?string $phpPath = null, ...)` | `:168` | OK — despite the name the **first arg is code** (verified param `$phpCode`); it writes a randomized `0600` temp file and runs `php <file>` (no eval chain, audit-verified) |
-| `spawnPHPCode(string $code, ...)` | `:141` | ⚠️ child runs `eval(base64_decode(...))` (`:152-153` verified) — **never with input-derived code** (RZ-011) |
-| `spawnProcessCommand(...)` | `:228` | raw process launch — `escapeshellarg` everything |
-| `await($id, ?int $timeoutMs)` / `joinAll` / `status` / `setMaxConcurrency` / `getThread` | `:262/:294/:314/:333/:345` | coordination |
+| `spawn(callable $fn, array $args = [])` | `:109` | **preferred** — code never leaves PHP as text |
+| `spawnPHPFile(string $phpCode, ?string $phpPath = null, ...)` | `:200` | OK — despite the name the **first arg is code** (verified param `$phpCode`); it writes a randomized `0600` temp file and runs `php <file>` (no eval chain, audit-verified) |
+| `spawnPHPCode(string $code, ...)` | `:167` | ⚠️ child runs `eval(base64_decode(...))` (`:179-181` verified) — **never with input-derived code** (RZ-011) |
+| `spawnProcessCommand(...)` | `:254` | raw process launch — `escapeshellarg` everything |
+| `await($id, ?int $timeoutMs)` / `joinAll` / `status` / `setMaxConcurrency` / `getThread` | `:284/:314/:334/:351/:364` | coordination |
 
-Hygiene (verified `ThreadManager.php:59-67`, filter `:667`): child env is scrubbed of a
+Hygiene (verified `ThreadManager.php:60-68`, filter `:657`): child env is scrubbed of a
 **block-list** — `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `PHPRC`, `PHP_INI_SCAN_DIR`, …
 A block-list is not an allow-list: don't pass attacker-influenced env, and don't rely on
 the scrub alone for hostile input (audit §process review). Threads are **processes**, not
