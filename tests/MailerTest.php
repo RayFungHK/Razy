@@ -179,9 +179,22 @@ final class MailerTest extends TestCase
         $this->assertStringContainsString(self::PASSWORD, (string) \file_get_contents($payload));
 
         $threads->await($thread->getId(), 10000);
-        \unlink($script);
         $this->assertSame(Thread::STATUS_FAILED, $thread->getStatus());
         $this->assertFileDoesNotExist($payload);
+        $this->assertFileDoesNotExist($script);
+    }
+
+    public function testBackgroundMailThatIsStoppedLeavesNoPasswordBehind(): void
+    {
+        $threads = new ThreadManager();
+        $thread = (new Mailer('127.0.0.1'))->useLogin('made-up name', self::PASSWORD)->sendAsync($threads);
+        \preg_match_all('#([\'"])(.+?)\1#', $thread->getCommand(), $files);
+        [$script, $payload] = $files[2];
+
+        // At once, so the process has no time to remove anything
+        $this->assertNull($threads->await($thread->getId(), 0));
+        $this->assertFileDoesNotExist($payload);
+        $this->assertFileDoesNotExist($script);
     }
 
     #[DataProvider('refusals')]
@@ -201,10 +214,10 @@ final class MailerTest extends TestCase
 
         (new Mailer('127.0.0.1'))->useLogin('made-up name', self::PASSWORD)->sendAsync($threads);
         [$script, $payload] = $files;
-        \unlink($script);
-        $this->assertSame($queued, \is_file($payload));
+        $this->assertSame([$queued, $queued], [\is_file($payload), \is_file($script)]);
         $thread->fail(new Error('Failed to start thread process.'));
         $this->assertFileDoesNotExist($payload);
+        $this->assertFileDoesNotExist($script);
     }
 
     /** A mail for a server that behaves in this way. A test that trusts its certificate needs a process of its own. */

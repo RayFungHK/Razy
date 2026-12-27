@@ -68,11 +68,13 @@ class ThreadManager
     ];
 
     /**
-     * One program: its name, or its path that may be quoted, then arguments and redirections such as "2>&1".
-     * What separates commands (; & | parentheses, a line break) may only stand in quotes.
+     * One program: its name or path, which may be quoted, then arguments and redirections such as "2>&1".
+     * What separates commands (; & | parentheses, a line break) may only stand in quotes. A line with a comment, or with
+     * another expansion than $NAME and ${NAME}, is left to the shell, because a quote may have no meaning in there.
      */
     private const ONE_PROGRAM = <<<'REGEX'
-        %^(?|([\w./+~][\w./+~-]*)|'(\.{0,2}/[^']*)'|"(\.{0,2}/[^"$`\\]*)")(?!\S)(?:[<>]&|[^;&|()\n'"\\]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)*+$%Ds
+        %^[ \t]*(?|((?:~[\w.-]*/)?[\w./+][\w./+~@:,-]*)|'([\w./+~][^']*)'|"([\w./+~][^"$`\\]*)")(?!\S)
+        (?:[<>]&|[^;&|()\n'"\\`$#]|(?<![\s<>&])\#|(?<name>\$(?:\w|\{\w+}))|'[^']*'|"(?:[^"\\`$]|(?&name)|\\.)*+"|\\.)*+$%Dsx
         REGEX;
 
     /** What a shell does itself. Some of these exist as programs too, but behave differently there */
@@ -289,14 +291,10 @@ class ThreadManager
         }
 
         $end = $timeoutMs === null ? INF : \microtime(true) + $timeoutMs / 1000;
-        $this->advance($thread);
+        $this->advance($thread, $end);
         while (isset($this->running[$id]) || isset($this->queue[$id])) {
-            if (\microtime(true) >= $end) {
-                $this->terminateProcess($thread);
-            } else {
-                \usleep(10000);
-            }
-            $this->advance($thread);
+            \usleep(10000);
+            $this->advance($thread, $end);
         }
         unset($this->threads[$id]);
 
@@ -395,15 +393,21 @@ class ThreadManager
      * in the free places, the oldest first.
      *
      * @param Thread|null $thread The thread somebody asks for
+     * @param float $end The time from which on this thread is stopped if it still runs or waits after the look
      */
-    private function advance(?Thread $thread = null): void
+    private function advance(?Thread $thread = null, float $end = INF): void
     {
-        $waits = $thread?->getStatus() === Thread::STATUS_PENDING;
+        $waits = $thread?->getStatus() === Thread::STATUS_PENDING && \microtime(true) < $end;
         foreach ($this->running as $running) {
             // On Windows PHP waits for the output of a process, so there look no further than needed: at the thread itself, or for one free place
             if (PHP_OS_FAMILY !== 'Windows' || $running === $thread || ($waits && \count($this->running) >= $this->maxConcurrency)) {
                 $this->checkProcess($running);
             }
+        }
+
+        // Before the free places are given away, because a thread must not start any more when its time is over
+        if ($thread && \microtime(true) >= $end && (isset($this->running[$thread->getId()]) || isset($this->queue[$thread->getId()]))) {
+            $this->terminateProcess($thread);
         }
 
         while ($this->queue && \count($this->running) < $this->maxConcurrency) {
@@ -555,8 +559,10 @@ class ThreadManager
         $process = $thread->getProcess();
         if ($process && \is_resource($process)) {
             \proc_terminate($process);
-            // The job may ignore this signal, and closing the process waits for its end. After a second it gets the signal that ends it in any case
+            // The job may ignore this signal, and closing the process waits for its end. After a second it gets the signal that ends it in any case.
+            // Until then somebody has to read, or a job with much to tell would never get to its cleaning up
             for ($wait = 100; $wait > 0 && \proc_get_status($process)['running']; --$wait) {
+                $this->collectProcessOutput($thread);
                 \usleep(10000);
             }
             if ($wait === 0) {
