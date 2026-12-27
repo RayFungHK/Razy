@@ -11,8 +11,7 @@
   stays readable.
 - A mail with an attached file stopped with an error where PHP has no `fileinfo` extension, as is usual on Windows. Now
   the file goes as `application/octet-stream` there.
-- `from()` takes line breaks out of the address, and `setCharset()` keeps only letters, digits, `-` and `_`. A line break
-  there wrote further headers into the mail.
+- `from()` and `setCharset()` take line breaks out of their values. A line break there wrote further headers into the mail.
 
 ## Unchanged
 - Headers that are ASCII already go out as before, also a subject that a program has encoded itself.

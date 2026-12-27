@@ -242,12 +242,26 @@ final class MailerTest extends TestCase
 
     public function testEachAddressGetsALine(): void
     {
-        $line = HeaderText::line('To', '"陳大文" <a@example.test>, "B, b?= <" <b@example.test>, c@example.test, 李 四 <d@example.test>, Plain E <e@example.test>, <f@example.test>', 'utf-8');
+        $line = HeaderText::line('To', \implode(', ', [
+            '"陳大文" <a@example.test>', '"B, b?= <" <b@example.test>', 'c@example.test', "\t李 四 \t<d@example.test>", 'Plain E  <e@example.test>', '"é"  <f@example.test>', '<g@example.test>',
+        ]), 'utf-8');
 
         $this->assertSame([
             'To: =?utf-8?B?' . \base64_encode('陳大文') . '?=', ' <a@example.test>,', ' "B, b?= <" <b@example.test>,', ' c@example.test,',
-            ' =?utf-8?B?' . \base64_encode('李 四') . '?=', ' <d@example.test>,', ' Plain E <e@example.test>,', ' <f@example.test>',
+            " \t=?utf-8?B?" . \base64_encode('李 四') . '?=', ' <d@example.test>,', ' Plain E  <e@example.test>,', ' =?utf-8?B?w6k=?=', ' <f@example.test>,', ' <g@example.test>',
         ], \explode("\r\n", $line));
+    }
+
+    public function testALongNameArrivesWhole(): void
+    {
+        $name = \str_repeat('示範, "公司" ', 2000);
+        $plain = '"' . \str_repeat('C, ', 20000) . '" <c@example.test>';
+        $line = HeaderText::line('To', '"' . \addslashes($name) . '" <a@example.test>, 陳 "B" <b@example.test>, ' . $plain . ', d@example.test', 'utf-8');
+
+        $this->assertStringEndsWith("\r\n <a@example.test>,\r\n =?utf-8?B?" . \base64_encode('陳') . "?=\r\n \"B\" <b@example.test>,\r\n {$plain},\r\n d@example.test", $line);
+        $this->assertStringStartsWith('To: ' . $name . '<a@example.test>, 陳"B" <b@example.test>, "C, C, ', \iconv_mime_decode($line, 0, 'UTF-8'));
+        // Text without an address stays as it is
+        $this->assertSame('To: ' . \str_repeat('陳 ', 50000), HeaderText::line('To', \str_repeat('陳 ', 50000), 'utf-8'));
     }
 
     public function testHalfACharacterDoesNotSpoilTheOthers(): void

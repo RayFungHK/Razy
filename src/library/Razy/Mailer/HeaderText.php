@@ -40,22 +40,24 @@ final class HeaderText
         if (!\in_array(\strtolower($header), self::ADDRESSES, true)) {
             return $header . ': ' . self::encodedWords($value, $charset);
         }
-        // A name in quotes, or one without them in front of its address
-        $value = (string) \preg_replace_callback(
-            '/(?|"((?:[^"\\\]|\\\.)*)"|([^ ",<>](?:[^",<>]*[^ ",<>])?)(?= *<))( (?=<))?/s',
+        // The parts of a name, in quotes or without them. What stands in front of a comma or at the end is an address
+        $value = \preg_replace_callback(
+            '/"((?:[^"\\\]++|\\\.)*+)"(?:[ \t]++(?=<))?|[^ \t",<>][^",<>]*+(*SKIP)(?=["<])/s',
             static function (array $name) use ($charset): string {
                 if (self::isAscii($name[0])) {
                     return $name[0];
                 }
 
+                $text = \rtrim($name[0], " \t");
+
                 // The address behind it gets a line of its own
-                return self::encodedWords($name[0][0] === '"' ? \stripslashes($name[1]) : $name[1], $charset) . (isset($name[2]) ? "\r\n " : '');
+                return self::encodedWords(isset($name[1]) ? \stripslashes($name[1]) : $text, $charset) . ($text === $name[0] ? '' : "\r\n ");
             },
             $value,
-        );
+        ) ?? $value;
 
         // Each address starts a line: one of more than 998 characters is not allowed. A comma in quotes is part of a name
-        return $header . ': ' . \preg_replace('/"(?:[^"\\\]|\\\.)*"(*SKIP)(*FAIL)|, /s', ",\r\n ", $value);
+        return $header . ': ' . (\preg_replace('/"(?:[^"\\\]++|\\\.)*+"(*SKIP)(*FAIL)|, /s', ",\r\n ", $value) ?? $value);
     }
 
     /**

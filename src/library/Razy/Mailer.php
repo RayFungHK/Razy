@@ -327,7 +327,7 @@ class Mailer
      */
     public function setCharset(string $charset): self
     {
-        $this->charset = (string) \preg_replace('/[^A-Za-z0-9_-]/', '', $charset);
+        $this->charset = \str_replace(["\r", "\n"], '', $charset);
 
         return $this;
     }
