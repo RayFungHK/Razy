@@ -19,6 +19,7 @@
 namespace Razy;
 
 use Razy\Exception\MailerException;
+use SensitiveParameter;
 
 /**
  * SMTP mailer for composing and sending emails.
@@ -58,6 +59,12 @@ class Mailer
 
     /** @var string TLS v1.2 encryption protocol (default) */
     public const SECURE_TLSv12 = 'tls1.2';
+
+    /** @var list<string> What a background mail needs besides the arguments of the constructor */
+    private const PAYLOAD = [
+        'protocol', 'username', 'password', 'token', 'from', 'recipient', 'carbonCopy', 'blindCarbonCopy', 'replyTo',
+        'subject', 'textMessage', 'htmlMessage', 'charset', 'attachments', 'headers',
+    ];
 
     /** @var array<string, string> File path => filename map of attachments */
     private array $attachments = [];
@@ -104,6 +111,9 @@ class Mailer
     /** @var string Plain-text message body content */
     private string $textMessage = '';
 
+    /** @var string|null Access token for the sign-in, null for one with a password */
+    private ?string $token = null;
+
     /** @var string SMTP authentication username */
     private string $username = '';
 
@@ -145,13 +155,7 @@ class Mailer
         return $mailer->send();
     }
 
-    /**
-     * Rebuild a Mailer instance from payload.
-     *
-     * @param array $payload
-     *
-     * @return Mailer
-     */
+    /** Rebuild a mail from what buildPayload() has written. */
     private static function fromPayload(array $payload): self
     {
         $mailer = new self(
@@ -162,20 +166,9 @@ class Mailer
             (string) ($payload['origin'] ?? ''),
         );
 
-        $mailer->protocol = (string) ($payload['protocol'] ?? self::SECURE_TLSv12);
-        $mailer->username = (string) ($payload['username'] ?? '');
-        $mailer->password = (string) ($payload['password'] ?? '');
-        $mailer->from = (array) ($payload['from'] ?? []);
-        $mailer->recipient = (array) ($payload['recipient'] ?? []);
-        $mailer->carbonCopy = (array) ($payload['carbon_copy'] ?? []);
-        $mailer->blindCarbonCopy = (array) ($payload['blind_carbon_copy'] ?? []);
-        $mailer->replyTo = (array) ($payload['reply_to'] ?? []);
-        $mailer->subject = (string) ($payload['subject'] ?? '');
-        $mailer->textMessage = (string) ($payload['text_message'] ?? '');
-        $mailer->htmlMessage = (string) ($payload['html_message'] ?? '');
-        $mailer->charset = (string) ($payload['charset'] ?? 'utf-8');
-        $mailer->attachments = (array) ($payload['attachments'] ?? []);
-        $mailer->headers = (array) ($payload['headers'] ?? []);
+        foreach (self::PAYLOAD as $property) {
+            $mailer->{$property} = $payload[$property] ?? $mailer->{$property};
+        }
 
         return $mailer;
     }
@@ -220,45 +213,23 @@ class Mailer
     }
 
     /**
-     * Add bcc recipient.
-     *
-     * @param array|string $email
-     * @param string|null $name
+     * Add a hidden recipient, or several from an array "address => name".
      *
      * @return $this
      */
     public function bcc(array|string $email, ?string $name = null): self
     {
-        if (\is_array($email)) {
-            foreach ($email as $address => $recipientName) {
-                $this->bcc($address, $recipientName);
-            }
-        } elseif (\filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            $this->blindCarbonCopy[$email] = $this->formatAddress($email, \trim((string) $name));
-        }
-
-        return $this;
+        return $this->addAddress($this->blindCarbonCopy, $email, $name);
     }
 
     /**
-     * Add cc recipient.
-     *
-     * @param array|string $email
-     * @param string|null $name
+     * Add a recipient of a copy, or several from an array "address => name".
      *
      * @return $this
      */
     public function cc(array|string $email, ?string $name = null): self
     {
-        if (\is_array($email)) {
-            foreach ($email as $address => $recipientName) {
-                $this->cc($address, $recipientName);
-            }
-        } elseif (\filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            $this->carbonCopy[$email] = $this->formatAddress($email, \trim((string) $name));
-        }
-
-        return $this;
+        return $this->addAddress($this->carbonCopy, $email, $name);
     }
 
     /**
@@ -277,24 +248,13 @@ class Mailer
     }
 
     /**
-     * Add reply-to recipient.
-     *
-     * @param array|string $email
-     * @param string|null $name
+     * Add an address for the answers, or several from an array "address => name".
      *
      * @return $this
      */
     public function replyTo(array|string $email, ?string $name = null): self
     {
-        if (\is_array($email)) {
-            foreach ($email as $address => $recipientName) {
-                $this->replyTo($address, $recipientName);
-            }
-        } elseif (\filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            $this->replyTo[$email] = $this->formatAddress($email, \trim((string) $name));
-        }
-
-        return $this;
+        return $this->addAddress($this->replyTo, $email, $name);
     }
 
     /**
@@ -395,31 +355,17 @@ class Mailer
     }
 
     /**
-     * Add recipient.
-     *
-     * @param array|string $email
-     * @param string|null $name
+     * Add a recipient, or several from an array "address => name".
      *
      * @return $this
      */
     public function to(array|string $email, ?string $name = null): self
     {
-        if (\is_array($email)) {
-            foreach ($email as $address => $recipientName) {
-                $this->to($address, $recipientName);
-            }
-        } elseif (\filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            $this->recipient[$email] = $this->formatAddress($email, \trim((string) $name));
-        }
-
-        return $this;
+        return $this->addAddress($this->recipient, $email, $name);
     }
 
     /**
      * Set the username and password for SMTP authentication.
-     *
-     * @param string $username
-     * @param string $password
      *
      * @return $this
      */
@@ -427,6 +373,24 @@ class Mailer
     {
         $this->username = $username;
         $this->password = $password;
+        $this->token = null;
+
+        return $this;
+    }
+
+    /**
+     * Sign in with an OAuth 2.0 access token (AUTH XOAUTH2) instead of a password.
+     *
+     * @param string $username The mailbox that sends
+     * @param string $token Such a token ends after about an hour, so get it right before the mail leaves
+     *
+     * @return $this
+     */
+    public function useToken(string $username, #[SensitiveParameter] string $token): self
+    {
+        $this->username = $username;
+        $this->password = '';
+        $this->token = $token;
 
         return $this;
     }
@@ -453,6 +417,24 @@ class Mailer
         }
 
         return $thread;
+    }
+
+    /**
+     * Add an address with its name, or several from an array "address => name", to one of the lists.
+     *
+     * @param array<string, string> $list
+     *
+     * @return $this
+     */
+    private function addAddress(array &$list, array|string $email, ?string $name): self
+    {
+        foreach (\is_array($email) ? $email : [$email => $name] as $address => $addressName) {
+            if (\filter_var($address, FILTER_VALIDATE_EMAIL)) {
+                $list[$address] = $this->formatAddress($address, \trim((string) $addressName));
+            }
+        }
+
+        return $this;
     }
 
     /**
@@ -516,7 +498,7 @@ class Mailer
     }
 
     /**
-     * Perform the SMTP handshake: EHLO, STARTTLS, AUTH LOGIN, MAIL FROM, and RCPT TO.
+     * Perform the SMTP handshake: EHLO, STARTTLS, AUTH, MAIL FROM, and RCPT TO.
      *
      * @param int $cryptoMethod The stream crypto method constant (0 for no encryption)
      */
@@ -540,16 +522,41 @@ class Mailer
             $this->logs[] = $this->push('EHLO ' . $this->origin);
         }
 
-        // Authenticate with base64-encoded credentials (AUTH LOGIN)
-        $this->logs[] = $this->push('AUTH LOGIN');
-        $this->logs[] = $this->push(\base64_encode($this->username));
-        $this->logs[] = $this->push(\base64_encode($this->password));
+        if ($this->token !== null) {
+            $this->signInWithToken($this->token);
+        } else {
+            // Authenticate with base64-encoded credentials (AUTH LOGIN)
+            $this->logs[] = $this->push('AUTH LOGIN');
+            $this->logs[] = $this->push(\base64_encode($this->username));
+            $this->logs[] = $this->push(\base64_encode($this->password));
+        }
         $this->logs[] = $this->push('MAIL FROM: <' . $this->from[0] . '>');
 
         // Notify the server of all recipients (To, CC, and BCC combined)
         $recipients = \array_merge($this->recipient, $this->carbonCopy, $this->blindCarbonCopy);
         foreach ($recipients as $address => $fullAddress) {
             $this->logs[] = $this->push('RCPT TO: <' . $address . '>');
+        }
+    }
+
+    /**
+     * Sign in with AUTH XOAUTH2, or say what the server answered.
+     *
+     * @throws MailerException
+     */
+    private function signInWithToken(#[SensitiveParameter] string $token): void
+    {
+        // The token gets a line of its own, as it is too long for the one of the command (RFC 4954). A server that does not know
+        // the command never sees it, and one that refuses it may send the reason first and wait for an empty line
+        foreach (['AUTH XOAUTH2', \base64_encode("user=$this->username\x01auth=Bearer $token\x01\x01"), ''] as $line) {
+            $this->logs[] = $answer = $this->push($line);
+            if (!\str_starts_with($answer, '334')) {
+                break;
+            }
+        }
+        if (!\str_starts_with($answer, '235')) {
+            \fclose($this->socket);
+            throw new MailerException('The mail server did not accept the access token, so nothing was sent: ' . ($answer ?: 'no answer'));
         }
     }
 
@@ -718,34 +725,21 @@ class Mailer
         return '';
     }
 
-    /**
-     * Build payload for background sending.
-     *
-     * @return array
-     */
+    /** Collect what the background process needs to send the mail. */
     private function buildPayload(): array
     {
-        return [
+        $payload = [
             'hostname' => $this->hostname,
             'port' => $this->port,
             'connection_timeout' => $this->connectionTimeout,
             'response_timeout' => $this->responseTimeout,
             'origin' => $this->origin,
-            'protocol' => $this->protocol,
-            'username' => $this->username,
-            'password' => $this->password,
-            'from' => $this->from,
-            'recipient' => $this->recipient,
-            'carbon_copy' => $this->carbonCopy,
-            'blind_carbon_copy' => $this->blindCarbonCopy,
-            'reply_to' => $this->replyTo,
-            'subject' => $this->subject,
-            'text_message' => $this->textMessage,
-            'html_message' => $this->htmlMessage,
-            'charset' => $this->charset,
-            'attachments' => $this->attachments,
-            'headers' => $this->headers,
         ];
+        foreach (self::PAYLOAD as $property) {
+            $payload[$property] = $this->{$property};
+        }
+
+        return $payload;
     }
 
     /**

@@ -26,6 +26,8 @@ final class MailerTest extends TestCase
 {
     private const PASSWORD = 'made-up password';
 
+    private const TOKEN = 'made-up.token';
+
     private string $folder = '';
 
     /** @var resource|null */
@@ -70,6 +72,15 @@ final class MailerTest extends TestCase
         yield 'not encrypted' => ['no-tls', false];
     }
 
+    /** @return iterable<string, array{string, string, list<string>}> The answer, and what the server got after the command */
+    public static function serversWithoutToken(): iterable
+    {
+        $signIn = \base64_encode("user=from@example.test\x01auth=Bearer " . self::TOKEN . "\x01\x01");
+        yield 'does not know the command' => ['no-token', '502 unknown', []];
+        yield 'refuses the token' => ['refuses-token', '535 5.7.3 not you', [$signIn]];
+        yield 'says why, and waits for an empty line' => ['says-why-first', '535 5.7.8 not you', [$signIn, '']];
+    }
+
     /** @return iterable<string, array{bool}> */
     public static function refusals(): iterable
     {
@@ -93,6 +104,39 @@ final class MailerTest extends TestCase
         $this->assertContains('TLS RCPT TO: <copy@example.test>', $got);
         $this->assertContains('TLS Cc: copy@example.test', $got);
         $this->assertSame(['TLS RCPT TO: <hidden@example.test>'], \array_values(\preg_grep('/hidden/i', $got) ?: []), 'Only the server learns the hidden recipient.');
+    }
+
+    #[RunInSeparateProcess]
+    public function testATokenTakesThePlaceOfThePassword(): void
+    {
+        $token = \str_repeat('made-up.token_', 300);
+        $this->assertTrue($this->mailer('good', true)->useToken('from@example.test', $token)->send());
+
+        $got = \array_slice($this->got(), 3, 3);
+        $this->assertSame(['TLS AUTH XOAUTH2', 'TLS ' . \base64_encode("user=from@example.test\x01auth=Bearer $token\x01\x01"), 'TLS MAIL FROM: <from@example.test>'], $got);
+    }
+
+    #[RunInSeparateProcess]
+    public function testTheLastSignInCounts(): void
+    {
+        $this->assertTrue($this->mailer('good', true)->useToken('from@example.test', self::TOKEN)->useLogin('made-up name', self::PASSWORD)->send());
+
+        $this->assertContains('TLS AUTH LOGIN', $this->got());
+        $this->assertNotContains('TLS AUTH XOAUTH2', $this->got());
+    }
+
+    /** @param list<string> $sent */
+    #[DataProvider('serversWithoutToken')]
+    #[RunInSeparateProcess]
+    public function testNothingIsSentWhenTheServerDoesNotTakeTheToken(string $mode, string $answer, array $sent): void
+    {
+        try {
+            $this->mailer($mode, true)->useToken('from@example.test', self::TOKEN)->send();
+            $this->fail('The mail went out without a sign-in.');
+        } catch (MailerException $error) {
+            $this->assertStringContainsString($answer, $error->getMessage());
+        }
+        $this->assertSame(['TLS AUTH XOAUTH2', ...\preg_filter('/^/', 'TLS ', $sent)], \array_slice($this->got(), 3));
     }
 
     #[DataProvider('serversWithoutEncryption')]
@@ -152,6 +196,41 @@ final class MailerTest extends TestCase
             \restore_error_handler();
         }
         $this->assertSame(['a@example.test' => 'a@example.test'], (new ReflectionProperty(Mailer::class, 'recipient'))->getValue($mailer));
+    }
+
+    public function testOneCallTakesSeveralAddresses(): void
+    {
+        $mailer = new Mailer('localhost');
+        foreach (['recipient' => 'to', 'carbonCopy' => 'cc', 'blindCarbonCopy' => 'bcc', 'replyTo' => 'replyTo'] as $list => $method) {
+            $mailer->{$method}(['a@example.test' => 'A "quoted" name', 'b@example.test' => null, 'no address' => 'C', 'd@example.test'])->{$method}('e@example.test', ' E ');
+
+            $this->assertSame([
+                'a@example.test' => '"A \"quoted\" name" <a@example.test>',
+                'b@example.test' => 'b@example.test',
+                'e@example.test' => '"E" <e@example.test>',
+            ], (new ReflectionProperty(Mailer::class, $list))->getValue($mailer), $method);
+        }
+    }
+
+    #[RunInSeparateProcess]
+    public function testBackgroundMailGoesOutAsItWasWritten(): void
+    {
+        $threads = new ThreadManager();
+        $mailer = $this->mailer('good', true)->useToken('from@example.test', self::TOKEN)->cc('copy@example.test')->bcc('hidden@example.test')
+            ->replyTo('answers@example.test')->setHTML('<b>Text</b>')->setCharset('iso-8859-1')->setHeader('X-Made-Up', 'yes');
+        $thread = $mailer->sendAsync($threads);
+        $threads->await($thread->getId(), 10000);
+
+        $this->assertSame(Thread::STATUS_COMPLETED, $thread->getStatus());
+        $got = $this->got();
+        foreach ([
+            'AUTH XOAUTH2', \base64_encode("user=from@example.test\x01auth=Bearer " . self::TOKEN . "\x01\x01"), 'MAIL FROM: <from@example.test>',
+            'RCPT TO: <to@example.test>', 'RCPT TO: <copy@example.test>', 'RCPT TO: <hidden@example.test>', 'Subject: Subject',
+            'Reply-To: answers@example.test', 'X-Made-Up: yes', \base64_encode('Text'), \base64_encode('<b>Text</b>'),
+        ] as $line) {
+            $this->assertContains('TLS ' . $line, $got);
+        }
+        $this->assertNotEmpty(\preg_grep('/charset="?iso-8859-1/', $got));
     }
 
     #[DataProvider('backgroundMails')]

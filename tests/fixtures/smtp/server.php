@@ -18,30 +18,40 @@ $say = static fn (string ...$lines) => \fwrite($client, \implode("\r\n", $lines)
 $say('220-mail.example.test', '220 ready');
 
 $encrypted = '';
-$next = [];
+$message = false;
+$next = []; // The answers to the lines that follow
 while (($line = \fgets($client)) !== false) {
     $line = \rtrim($line, "\r\n");
     \file_put_contents($log, $encrypted . $line . "\n", FILE_APPEND);
-    if ($next === ['message'] && $line !== '.') {
+    if ($message && $line !== '.') {
         continue;
     }
     if ($next) {
-        $say(\array_shift($next) === 'message' ? '250 queued' : ($next ? '334 UGFzc3dvcmQ6' : '235 welcome'));
+        $say(\array_shift($next));
+        $message = false;
     } elseif (\str_starts_with($line, 'EHLO') && $mode === 'busy') {
         $say('421 too busy');
         break;
     } elseif (\str_starts_with($line, 'EHLO')) {
-        $say('250-mail.example.test', '250-SIZE 1000000', '250-STARTTLS', '250 AUTH LOGIN');
+        $say('250-mail.example.test', '250-SIZE 1000000', '250-STARTTLS', '250 AUTH LOGIN XOAUTH2');
     } elseif ($line === 'STARTTLS' && $mode !== 'no-tls') {
         $say('220 go ahead', ...($mode === 'more-behind' ? ['250 not encrypted'] : []));
         if ($mode !== 'only-says-so') {
             $encrypted = @\stream_socket_enable_crypto($client, true, STREAM_CRYPTO_METHOD_TLS_SERVER) ? 'TLS ' : '';
         }
     } elseif ($line === 'AUTH LOGIN') {
-        $next = ['name', 'password'];
+        $next = ['334 UGFzc3dvcmQ6', '235 welcome'];
         $say('334 VXNlcm5hbWU6');
+    } elseif ($line === 'AUTH XOAUTH2' && $mode !== 'no-token') {
+        $next = match ($mode) {
+            'refuses-token' => ['535 5.7.3 not you'],
+            'says-why-first' => ['334 eyJzdGF0dXMiOiI0MDEifQ==', '535 5.7.8 not you'],
+            default => ['235 welcome'],
+        };
+        $say('334 ');
     } elseif ($line === 'DATA') {
-        $next = ['message'];
+        $message = true;
+        $next = ['250 queued'];
         $say('354 go ahead');
     } else {
         $say(\preg_match('/^(MAIL FROM|RCPT TO|QUIT)/', $line) ? '250 fine' : '502 unknown');
