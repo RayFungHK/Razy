@@ -38,7 +38,7 @@ final class TokenEndpoint
      *
      * There is no refresh token: ask again when it ends.
      */
-    public function clientCredentials(#[SensitiveParameter] string $url, OAuthConfig $config): TokenResponse
+    public function clientCredentials(#[SensitiveParameter] string $url, #[SensitiveParameter] OAuthConfig $config): TokenResponse
     {
         $scope = $config->scopes === '' ? [] : ['scope' => $config->scopes];
 
@@ -48,7 +48,7 @@ final class TokenEndpoint
     /**
      * @param array<string,string> $params form fields (secrets stay out of logs — this method never logs)
      */
-    public function request(#[SensitiveParameter] string $url, array $params, OAuthConfig $config): TokenResponse
+    public function request(#[SensitiveParameter] string $url, #[SensitiveParameter] array $params, #[SensitiveParameter] OAuthConfig $config): TokenResponse
     {
         $headers = [
             'Content-Type' => 'application/x-www-form-urlencoded',
@@ -76,19 +76,17 @@ final class TokenEndpoint
         }
 
         $data = $response->data(); // Content-Type aware: json OR urlencoded (GitHub's default) — §5 G8
+        $text = static fn (string $key): string => \is_array($data) && \is_string($data[$key] ?? null) ? $data[$key] : '';
 
-        if ($response->status() >= 400) {
-            $error = \is_array($data) && isset($data['error']) && \is_string($data['error'])
-                ? $data['error']
-                : 'http_' . $response->status();
-            $description = \is_array($data) && isset($data['error_description']) && \is_string($data['error_description'])
-                ? ': ' . $data['error_description']
-                : '';
+        // A redirect that was not followed is no answer either, and some providers refuse with status 200
+        if (\intdiv($response->status(), 100) !== 2 || $text('error') !== '') {
+            $error = $text('error') ?: 'http_' . $response->status();
+            $description = $text('error_description') === '' ? '' : ': ' . $text('error_description');
 
             throw new OAuthException('Token endpoint error "' . $error . '"' . $description, $response->status());
         }
 
-        if (!\is_array($data) || !isset($data['access_token']) || !\is_string($data['access_token']) || $data['access_token'] === '') {
+        if (!\is_array($data) || $text('access_token') === '') {
             throw new OAuthException('Token response carries no access_token.');
         }
 

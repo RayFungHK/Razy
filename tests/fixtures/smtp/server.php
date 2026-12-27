@@ -49,6 +49,11 @@ while (($line = \fgets($client)) !== false) {
             default => ['235 welcome'],
         };
         $say('334 ');
+    } elseif ($line === 'DATA' && $mode === 'slow-refuses') {
+        $say('503 no recipient');
+    } elseif (\str_starts_with($line, 'MAIL FROM') && \str_starts_with($mode, 'slow')) {
+        \usleep(2500000);
+        $say('250 fine');
     } elseif ($line === 'DATA') {
         $message = true;
         $next = ['250 queued'];

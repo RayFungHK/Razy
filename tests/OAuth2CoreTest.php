@@ -584,11 +584,39 @@ class OAuth2CoreTest extends TestCase
         $client = new RecordingOAuthClient();
         $client->queue(new HttpResponse(401, \json_encode(['error' => 'invalid_client', 'error_description' => 'the secret has ended']), ['content-type' => 'application/json']));
 
+        $ignored = \ini_set('zend.exception_ignore_args', '0');
+
         try {
             (new TokenEndpoint($client))->clientCredentials('https://id.example/token', new OAuthConfig('cid', 'made-up secret'));
             self::fail('A refusal must throw.');
         } catch (OAuthException $e) {
             self::assertSame('Token endpoint error "invalid_client": the secret has ended', $e->getMessage());
+            $calls = \array_filter($e->getTrace(), static fn (array $call): bool => ($call['class'] ?? '') === TokenEndpoint::class);
+            self::assertSame(['request', 'clientCredentials'], \array_column($calls, 'function'));
+            self::assertStringNotContainsString('made-up secret', \print_r(\array_column($calls, 'args'), true));
+        } finally {
+            \ini_set('zend.exception_ignore_args', (string) $ignored);
+        }
+    }
+
+    public function testAnythingButATokenIsARefusal(): void
+    {
+        $json = ['content-type' => 'application/json'];
+        foreach ([
+            'http_302' => new HttpResponse(302, (string) \json_encode(['access_token' => 'from elsewhere']), $json + ['location' => 'https://elsewhere.example/']),
+            'bad_code": the code has ended' => new HttpResponse(200, 'error=bad_code&error_description=the+code+has+ended', ['content-type' => 'application/x-www-form-urlencoded']),
+            'http_400' => new HttpResponse(400, (string) \json_encode(['error' => '', 'error_description' => '']), $json),
+        ] as $reason => $answer) {
+            $client = new RecordingOAuthClient();
+            $client->queue($answer);
+
+            try {
+                (new TokenEndpoint($client))->clientCredentials('https://id.example/token', new OAuthConfig('cid', 'made-up secret'));
+                self::fail('A refusal must throw.');
+            } catch (OAuthException $e) {
+                self::assertSame('Token endpoint error "' . $reason . (\str_contains($reason, '"') ? '' : '"'), $e->getMessage());
+                self::assertSame($answer->status(), $e->getCode());
+            }
         }
     }
 

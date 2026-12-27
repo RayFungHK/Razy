@@ -15,6 +15,14 @@
   $mailer->useToken('sender@example.com', $token->accessToken);
   ```
 
+## Fixed
+- `send()` took a late answer of the mail server for the one to the next line. So it could report a mail as sent that the
+  server had refused, or as not sent although it was. It now waits for the answer to `DATA`, and without `354` the mail
+  stays here. Until now a server that refused got the lines of the mail as commands.
+- The arguments in a stack trace no longer show the password, the token or the client secret (`#[SensitiveParameter]`).
+- A token endpoint that refuses with status 200, or answers with a redirect that was not followed, is reported with its
+  reason or its status. Before, the message only said that there was no `access_token`.
+
 ## Good to know
 - When the server does not take the token, `send()` throws a `MailerException` with the answer of the server, and sends
   nothing. With a password it still goes on and returns `false`.
@@ -24,4 +32,4 @@
   mails.
 
 ## Unchanged
-- `Security\OAuth\OAuth2` asks for its tokens as before. Its request moved to `TokenEndpoint`.
+- `Security\OAuth\OAuth2` asks for its tokens as before. Its request moved to `TokenEndpoint`, with the repairs above.

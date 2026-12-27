@@ -15,7 +15,9 @@ use Razy\Exception\MailerException;
 use Razy\Mailer;
 use Razy\Thread;
 use Razy\ThreadManager;
+use ReflectionParameter;
 use ReflectionProperty;
+use SensitiveParameter;
 
 /**
  * Mailer against a mail server on this machine (fixtures/smtp/server.php) with a certificate of its own.
@@ -139,6 +141,28 @@ final class MailerTest extends TestCase
             $this->assertStringContainsString($answer, $error->getMessage());
         }
         $this->assertSame(['TLS AUTH XOAUTH2', ...\preg_filter('/^/', 'TLS ', $sent)], \array_slice($this->got(), 3));
+    }
+
+    /** Two answers are late here: the ones to the sender and to the recipient. */
+    #[RunInSeparateProcess]
+    public function testAMailCountsAsSentOnlyWhenTheServerTookIt(): void
+    {
+        foreach (['slow' => true, 'slow-refuses' => false] as $mode => $takes) {
+            $this->assertSame($takes, $this->mailer($mode, true)->send(), $mode);
+            $got = \array_slice($this->got(), (int) \array_search('TLS DATA', $this->got(), true) + 1);
+            $this->assertSame($takes, \in_array('TLS Subject: Subject', $got, true), $mode);
+            $this->assertSame('TLS QUIT', $got[$takes ? \count($got) - 1 : 0], 'A server that refuses would take the mail for commands.');
+            $this->tearDown();
+            $this->setUp();
+        }
+    }
+
+    /** An error may end up in a log with the arguments of each call. */
+    public function testSecretsStayOutOfStackTraces(): void
+    {
+        foreach (['useLogin' => 'password', 'useToken' => 'token', 'signInWithToken' => 'token', 'push' => 'command', 'fromPayload' => 'payload', 'writePayloadFile' => 'payload'] as $method => $name) {
+            $this->assertCount(1, (new ReflectionParameter([Mailer::class, $method], $name))->getAttributes(SensitiveParameter::class), $method);
+        }
     }
 
     #[DataProvider('serversWithoutEncryption')]

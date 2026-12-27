@@ -158,7 +158,7 @@ class Mailer
     }
 
     /** Rebuild a mail from what buildPayload() has written. */
-    private static function fromPayload(array $payload): self
+    private static function fromPayload(#[SensitiveParameter] array $payload): self
     {
         $mailer = new self(
             (string) ($payload['hostname'] ?? ''),
@@ -371,7 +371,7 @@ class Mailer
      *
      * @return $this
      */
-    public function useLogin(string $username, string $password): self
+    public function useLogin(string $username, #[SensitiveParameter] string $password): self
     {
         $this->username = $username;
         $this->password = $password;
@@ -681,10 +681,15 @@ class Mailer
     private function transmitAndClose(string $headers, string $body): bool
     {
         // Send the DATA command, then transmit headers + body, ending with "."
-        $this->logs[] = $this->push('DATA');
+        $this->logs[] = $ready = $this->push('DATA');
+        while (\str_starts_with($ready, '2')) {
+            // This one came late and belongs to a line before
+            $this->logs[] = $ready = $this->getResponse();
+        }
         $this->logs[] = $body;
         $this->logs[] = $headers;
-        $this->logs[] = $response = $this->push($headers . self::CRLF . $body . self::CRLF . '.');
+        // Without its 354 the server would take the lines of the mail for commands
+        $this->logs[] = $response = \str_starts_with($ready, '354') ? $this->push($headers . self::CRLF . $body . self::CRLF . '.') : '';
         $this->logs[] = $this->push('QUIT');
         \fclose($this->socket);
 
@@ -712,14 +717,8 @@ class Mailer
         return \trim($response);
     }
 
-    /**
-     * Push the command to SMTP server.
-     *
-     * @param $command
-     *
-     * @return string
-     */
-    private function push($command): string
+    /** Send a line to the mail server and return its answer. */
+    private function push(#[SensitiveParameter] string $command): string
     {
         if ($this->socket) {
             \fwrite($this->socket, $command . self::CRLF);
@@ -756,7 +755,7 @@ class Mailer
      *
      * @throws MailerException
      */
-    private function writePayloadFile(array $payload): string
+    private function writePayloadFile(#[SensitiveParameter] array $payload): string
     {
         $payloadPath = \tempnam(\sys_get_temp_dir(), 'razy-mailer-');
         if (!$payloadPath) {
