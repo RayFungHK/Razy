@@ -73,7 +73,7 @@ class ThreadManager
      * another expansion than $NAME and ${NAME}, is left to the shell, because a quote may have no meaning in there.
      */
     private const ONE_PROGRAM = <<<'REGEX'
-        %^[ \t]*(?|((?:~[\w.-]*/)?[\w./+][\w./+~@:,-]*)|'([\w./+~][^']*)'|"([\w./+~][^"$`\\]*)")(?!\S)
+        %^[ \t]*(?|((?:~[\w.-]*/)?[\w./][\w./+~@:,-]*)|'([\w./+~][^']*)'|"([\w./+~][^"$`\\]*)")(?!\S)
         (?:[<>]&|[^;&|()\n'"\\`$#]|(?<![\s<>&])\#|(?<name>\$(?:\w|\{\w+}))|'[^']*'|"(?:[^"\\`$]|(?&name)|\\.)*+"|\\.)*+$%Dsx
         REGEX;
 
@@ -414,7 +414,12 @@ class ThreadManager
             $id = \array_key_first($this->queue);
             $spec = $this->queue[$id];
             unset($this->queue[$id]);
-            $this->startProcess($this->threads[$id], $spec);
+            if ($thread?->getId() === $id && \microtime(true) >= $end) {
+                // The start of older ones has used up its time
+                $this->terminateProcess($thread);
+            } else {
+                $this->startProcess($this->threads[$id], $spec);
+            }
         }
     }
 

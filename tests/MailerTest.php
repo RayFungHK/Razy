@@ -186,13 +186,19 @@ final class MailerTest extends TestCase
 
     public function testBackgroundMailThatIsStoppedLeavesNoPasswordBehind(): void
     {
+        if (PHP_OS_FAMILY === 'Windows') {
+            $this->markTestSkipped('PHP waits for the output of a process on Windows, so the process ends before it is stopped.');
+        }
+        // A server that never answers, so the process still waits when it is stopped
+        $server = \stream_socket_server('tcp://127.0.0.1:0');
+        $port = (int) \substr((string) \strrchr((string) \stream_socket_get_name($server, false), ':'), 1);
         $threads = new ThreadManager();
-        $thread = (new Mailer('127.0.0.1'))->useLogin('made-up name', self::PASSWORD)->sendAsync($threads);
+        $thread = (new Mailer('127.0.0.1', $port, 30, 30))->useLogin('made-up name', self::PASSWORD)->sendAsync($threads);
         \preg_match_all('#([\'"])(.+?)\1#', $thread->getCommand(), $files);
         [$script, $payload] = $files[2];
 
-        // At once, so the process has no time to remove anything
         $this->assertNull($threads->await($thread->getId(), 0));
+        $this->assertSame('Thread timeout.', $thread->getError()?->getMessage());
         $this->assertFileDoesNotExist($payload);
         $this->assertFileDoesNotExist($script);
     }

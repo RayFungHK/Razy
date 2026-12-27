@@ -21,7 +21,7 @@ the 2026 audit (`RAZY-ANALYSIS-REPORT.md`) and the rule pack
 | API-name collision | Duplicate `api_name` across vendors → `ModuleLoadException` naming both modules | `Distributor/ModuleRegistry.php:166-173` |
 | Command grammar | `/^#?[a-z]\w*$/i` names; duplicate registration throws | `Agent.php:65-67`, `Module/CommandRegistry.php:61-63` |
 | Template file contract | A closure file that doesn't return a `Closure` → `ModuleLoadException` | `Module/ClosureLoader.php:136-138` |
-| Process hygiene | Child processes scrub dangerous env vars (see §7) | `ThreadManager.php:60-68, 663` |
+| Process hygiene | Child processes scrub dangerous env vars (see §7) | `ThreadManager.php:60-68, 668` |
 | Route abilities (fail-closed) | A route declaring `->can('ability')` is refused (403 + `authz.failed` event) unless a registered predicate says `true` — an UNDEFINED ability denies, never passes; inert on dists that never declare | `Authz/Middleware.php`, `Authz/Gate.php`; `manual/11` §10 |
 
 Everything else in this page is **your responsibility by design** — and each section marks
@@ -329,7 +329,7 @@ no session ⇒ `Gate` denies guests ⇒ CLI authorization needs an explicit
 | `spawnProcessCommand(...)` | `:254` | raw process launch — `escapeshellarg` everything |
 | `await($id, ?int $timeoutMs)` / `joinAll` / `status` / `setMaxConcurrency` / `getThread` | `:284/:314/:334/:351/:364` | coordination |
 
-Hygiene (verified `ThreadManager.php:60-68`, filter `:663`): child env is scrubbed of a
+Hygiene (verified `ThreadManager.php:60-68`, filter `:668`): child env is scrubbed of a
 **block-list** — `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `PHPRC`, `PHP_INI_SCAN_DIR`, …
 A block-list is not an allow-list: don't pass attacker-influenced env, and don't rely on
 the scrub alone for hostile input (audit §process review). Threads are **processes**, not

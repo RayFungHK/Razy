@@ -75,6 +75,7 @@ final class ThreadManagerTest extends TestCase
         yield 'a command of the shell' => ['exit 3'];
         yield 'a command of the shell that is a program too' => ['echo \'one\ntwo\''];
         yield 'the same in quotes' => ['"echo" \'one\ntwo\''];
+        yield 'a name that the shell takes for an option' => ['+o'];
         yield 'a variable for one program' => ['WORD=one sh -c \'echo $WORD\''];
         yield 'two programs' => ['cd / && pwd'];
         yield 'two programs without spaces' => ['sh -c "echo one";echo two'];
@@ -253,16 +254,37 @@ final class ThreadManagerTest extends TestCase
         $threads->setMaxConcurrency(1);
         $first = $threads->spawnPHPFile($this->waitForTheFile());
         $second = $threads->spawnPHPFile('echo "second";');
-        // The first job ends, and the manager has not noticed it yet
-        \touch($this->file);
-        for ($end = \microtime(true) + 20; \proc_get_status($first->getProcess())['running'] && \microtime(true) < $end;) {
-            \usleep(10000);
-        }
+        $this->endBehindTheBackOfTheManager($first);
 
         $this->assertNull($threads->await($second->getId(), 0));
 
         $this->assertSame([Thread::STATUS_FAILED, 'Thread timeout.'], [$second->getStatus(), $second->getError()?->getMessage()]);
         $this->assertSame(0.0, $second->getStartedAt(), 'It started, although its time was over.');
+    }
+
+    public function testAThreadWhoseTimeRunsOutWhileOthersStartDoesNotGetAFreePlace(): void
+    {
+        $threads = new ThreadManager();
+        $threads->setMaxConcurrency(2);
+        $running = [$threads->spawnPHPFile($this->waitForTheFile()), $threads->spawnPHPFile($this->waitForTheFile())];
+        // PHP complains about the list when it starts this job, and the application takes its time over that
+        $threads->spawnPHPFile('echo "slow";', null, ['env' => ['NAME' => ['a list is no value']]]);
+        $last = $threads->spawnPHPFile('echo "last";');
+        $this->endBehindTheBackOfTheManager(...$running);
+        \set_error_handler(static function (): bool {
+            \usleep(100000);
+
+            return true;
+        });
+
+        try {
+            $this->assertNull($threads->await($last->getId(), 50));
+        } finally {
+            \restore_error_handler();
+        }
+
+        $this->assertSame([Thread::STATUS_FAILED, 'Thread timeout.'], [$last->getStatus(), $last->getError()?->getMessage()]);
+        $this->assertSame(0.0, $last->getStartedAt(), 'It started, although its time was over.');
     }
 
     public function testAProblemWithOneJobDoesNoHarmToTheOthers(): void
@@ -380,6 +402,15 @@ final class ThreadManagerTest extends TestCase
     private function waitForTheFile(): string
     {
         return 'for ($i = 0; $i < 3000 && !is_file(' . \var_export($this->file, true) . '); ++$i) { usleep(10000); } echo $i < 3000 ? "in time" : "too late";';
+    }
+
+    /** Lets jobs that wait for the file end. The manager has not noticed it yet. */
+    private function endBehindTheBackOfTheManager(Thread ...$jobs): void
+    {
+        \touch($this->file);
+        for ($end = \microtime(true) + 20; $jobs && \microtime(true) < $end; \usleep(10000)) {
+            $jobs = \array_filter($jobs, static fn (Thread $job): bool => \proc_get_status($job->getProcess())['running']);
+        }
     }
 
     /** Asks for the status of all of them again and again. */

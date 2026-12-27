@@ -31,8 +31,8 @@
 ## Not covered
 - For a command line that needs the shell, only the shell gets the signal. Write `exec` in front of its last program:
   `cd /data && exec php job.php`. Programs that the job itself has started get no signal either.
-- On Windows PHP waits for the output of a process, so a call only looks at the job it is about there, or at a running one
-  when its own waits for a place. `status()` can last until that job ends, a timeout is noticed late, and only the shell is
-  stopped.
+- On Windows PHP waits for the output of a process. So a new process looks at no other there, and a call only at the job it
+  is about, or at a running one when its own waits for a place. `status()` can last until that job ends, a timeout is
+  noticed late, and only the shell is stopped.
 - Nothing starts between the calls of the manager. A job that still waits when the program ends never runs. In worker mode
   it waits until a later request uses the same manager.
