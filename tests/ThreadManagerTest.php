@@ -19,8 +19,12 @@ final class ThreadManagerTest extends TestCase
     /** @var list<string> What PHP complained about */
     private array $complaints = [];
 
+    /** A file that a job writes, or waits for */
+    private string $file = '';
+
     protected function setUp(): void
     {
+        $this->file = \sys_get_temp_dir() . '/razy-thread-' . \bin2hex(\random_bytes(6));
         \set_error_handler(function (int $level, string $message): bool {
             $this->complaints[] = $message;
 
@@ -31,6 +35,9 @@ final class ThreadManagerTest extends TestCase
     protected function tearDown(): void
     {
         \restore_error_handler();
+        if (\is_file($this->file)) {
+            \unlink($this->file);
+        }
     }
 
     /** @return iterable<string, array{int}> */
@@ -43,14 +50,17 @@ final class ThreadManagerTest extends TestCase
     public function testAskingForTheStatusDoesNotStopAProcess(): void
     {
         $threads = new ThreadManager();
-        $thread = $threads->spawnPHPFile('echo "started, "; usleep(300000); echo "finished";');
+        // The job waits for the file, so it still runs at each look before that
+        $thread = $threads->spawnPHPFile('echo "started, "; for ($i = 0; $i < 1000 && !is_file(' . \var_export($this->file, true) . '); ++$i) { usleep(10000); } echo "finished";');
 
-        $looks = $this->askUntilFinished($threads, $thread);
+        // On Windows PHP waits for the output of a process, so a look only comes back when the job has ended
+        for ($looks = PHP_OS_FAMILY === 'Windows' ? 0 : 3; $looks > 0; --$looks) {
+            $this->assertSame(Thread::STATUS_RUNNING, $threads->status($thread->getId()));
+        }
+        \touch($this->file);
+        $this->askUntilFinished($threads, $thread);
 
         $this->assertSame([Thread::STATUS_COMPLETED, 0, 'started, finished'], [$thread->getStatus(), $thread->getExitCode(), $thread->getStdout()]);
-        if (PHP_OS_FAMILY !== 'Windows') {
-            $this->assertGreaterThan(1, $looks, 'It says "running" and does not wait.');
-        }
         $this->assertSame([], $this->complaints);
     }
 
@@ -94,28 +104,26 @@ final class ThreadManagerTest extends TestCase
         if (PHP_OS_FAMILY === 'Windows') {
             $this->markTestSkipped('PHP waits for the output of a process on Windows, so the job ends before the timeout is looked at.');
         }
-        $trace = \sys_get_temp_dir() . '/razy-thread-' . \bin2hex(\random_bytes(6));
         $threads = new ThreadManager();
-        $thread = $threads->spawnPHPFile('usleep(500000); touch(' . \var_export($trace, true) . ');');
+        $thread = $threads->spawnPHPFile('usleep(500000); touch(' . \var_export($this->file, true) . ');');
 
         $this->assertNull($threads->await($thread->getId(), $timeout));
 
         $this->assertSame([Thread::STATUS_FAILED, 'Thread timeout.'], [$thread->getStatus(), $thread->getError()?->getMessage()]);
-        // await() only comes back when the process is gone, so nothing can write it later
-        $this->assertFileDoesNotExist($trace);
+        // await() comes back when the process is gone: proc_close() waits for it. So nothing can write the file later
+        $this->assertFileDoesNotExist($this->file);
     }
 
-    /** Asks for the status of all of them again and again. Returns how often. */
-    private function askUntilFinished(ThreadManager $threads, Thread ...$jobs): int
+    /** Asks for the status of all of them again and again. */
+    private function askUntilFinished(ThreadManager $threads, Thread ...$jobs): void
     {
-        for ($looks = 1, $end = \microtime(true) + 20; \microtime(true) < $end; ++$looks) {
+        for ($end = \microtime(true) + 20; \microtime(true) < $end; \usleep(10000)) {
             foreach ($jobs as $job) {
                 $threads->status($job->getId());
             }
             if (!\array_filter($jobs, static fn (Thread $job): bool => !$job->isFinished())) {
-                return $looks;
+                return;
             }
-            \usleep(10000);
         }
         $this->fail('Not finished after 20 seconds.');
     }
