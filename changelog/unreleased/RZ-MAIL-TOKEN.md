@@ -8,7 +8,7 @@
   itself, without a person and without a browser (RFC 6749 §4.4):
 
   ```php
-  $token = (new TokenEndpoint(new HttpClient()))->clientCredentials(
+  $token = (new TokenEndpoint((new HttpClient())->withoutRedirects()))->clientCredentials(
       (new MicrosoftProvider($tenantId))->tokenUrl(),
       new OAuthConfig($clientId, $clientSecret, scopes: 'https://outlook.office365.com/.default'),
   );
