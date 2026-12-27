@@ -57,7 +57,7 @@
 ]);</code></pre>
 
     <h3 id="tm-await">await(string $id, ?int $timeoutMs = null)</h3>
-    <p>Block until the thread finishes (or times out). Returns the thread result, or <code>null</code> if the thread failed. The timeout is in milliseconds. A process that still runs then is stopped, and its thread fails.</p>
+    <p>Block until the thread finishes (or times out). Returns the thread result, or <code>null</code> if the thread failed. The timeout is in milliseconds. A process that still runs then is stopped, and its thread fails. On Debian and Ubuntu that process is the shell in between, and the job goes on without it. Write <code>exec</code> in front of the command of <code>spawnProcessCommand()</code> to stop the job itself.</p>
     <pre><code><span class="hl-var">$result</span> = <span class="hl-var">$tm</span>-><span class="hl-fn">await</span>(<span class="hl-var">$thread</span>-><span class="hl-fn">getId</span>(), <span class="hl-num">5000</span>); <span class="hl-cmt">// 5 second timeout</span></code></pre>
 
     <h3 id="tm-join-all">joinAll(array $threads, ?int $timeoutMs = null)</h3>
