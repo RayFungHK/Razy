@@ -6,6 +6,8 @@
   Chinese or accented text to question marks or other characters, or refuse the mail. Now the mail encodes such text
   (RFC 2047, and RFC 2231 for the names of files), and every mail program shows it as it was written.
 - With a name that is not ASCII, each address of the header gets a line of its own.
+- A mail with an attached file stopped with an error where PHP has no `fileinfo` extension, as is usual on Windows. Now
+  the file goes as `application/octet-stream` there.
 
 ## Unchanged
 - Headers that are ASCII already go out as before, also a subject that a program has encoded itself.
