@@ -261,7 +261,7 @@ class ThreadManager
     /**
      * Wait for a thread to complete and return its result.
      *
-     * Polls the process (if process mode) until it finishes or the timeout expires.
+     * Polls the process (if process mode) until it finishes. When the timeout expires, it stops the process.
      *
      * @param string $id Thread identifier
      * @param int|null $timeoutMs Timeout in milliseconds, or null for no timeout
@@ -314,7 +314,7 @@ class ThreadManager
     }
 
     /**
-     * Get the current status of a thread, polling if it is a process.
+     * Get the current status of a thread. This looks at a process once, and neither waits for it nor stops it.
      *
      * @param string $id Thread identifier
      *
@@ -330,7 +330,7 @@ class ThreadManager
         }
 
         if ($thread->getMode() === Thread::MODE_PROCESS) {
-            $this->pollProcess($thread, 0);
+            $this->checkProcess($thread);
         }
 
         return $thread->getStatus();
@@ -463,44 +463,44 @@ class ThreadManager
     }
 
     /**
-     * Poll a process thread until it finishes or the timeout expires.
-     *
-     * Reads stdout/stderr output and checks process status in a loop
-     * with 10ms sleep intervals to avoid busy-waiting.
+     * Check a process thread every 10ms until it finishes, or stop it when the timeout expires.
      *
      * @param Thread $thread The process-mode thread to poll
      * @param int|null $timeoutMs Timeout in milliseconds, or null for no timeout
      */
     private function pollProcess(Thread $thread, ?int $timeoutMs): void
     {
-        if ($thread->isFinished()) {
-            return;
-        }
-
         $start = \microtime(true);
-        $timeout = $timeoutMs !== null ? $timeoutMs / 1000 : null;
 
-        do {
+        while (!$this->checkProcess($thread)) {
+            if ($timeoutMs !== null && (\microtime(true) - $start) * 1000 >= $timeoutMs) {
+                $this->terminateProcess($thread);
+                return;
+            }
+
+            \usleep(10000);
+        }
+    }
+
+    /**
+     * Look at a process thread once: read its output, and finish the thread when the process has ended.
+     *
+     * @param Thread $thread The process-mode thread to check
+     *
+     * @return bool Whether the thread is finished
+     */
+    private function checkProcess(Thread $thread): bool
+    {
+        if (!$thread->isFinished()) {
             $this->collectProcessOutput($thread);
             $status = $this->getProcessStatus($thread);
             if ($status !== null && !$status['running']) {
                 $this->finalizeProcess($thread, $status);
                 $this->drainQueue();
-                return;
             }
+        }
 
-            if ($timeout !== null && (\microtime(true) - $start) >= $timeout) {
-                $this->terminateProcess($thread);
-                return;
-            }
-
-            if ($timeoutMs === 0) {
-                break;
-            }
-
-            // Sleep 10ms to avoid busy-waiting
-            \usleep(10000);
-        } while (true);
+        return $thread->isFinished();
     }
 
     /**
@@ -527,17 +527,17 @@ class ThreadManager
      */
     private function collectProcessOutput(Thread $thread): void
     {
-        // Read from stdout (pipe index 1) and stderr (pipe index 2)
+        // Read from stdout (pipe index 1) and stderr (pipe index 2). PHP complains when stdin (0) is read
         foreach ($thread->getPipes() as $index => $pipe) {
-            if (!\is_resource($pipe)) {
+            if ($index === 0 || !\is_resource($pipe)) {
                 continue;
             }
 
-            $chunk = \stream_get_contents($pipe);
+            $chunk = (string) \stream_get_contents($pipe);
             if ($index === 1) {
-                $thread->appendStdout($chunk ?: '');
+                $thread->appendStdout($chunk);
             } elseif ($index === 2) {
-                $thread->appendStderr($chunk ?: '');
+                $thread->appendStderr($chunk);
             }
         }
     }
