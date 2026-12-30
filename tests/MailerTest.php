@@ -450,6 +450,7 @@ final class MailerTest extends TestCase
         $name = '=?utf-8?B?' . \base64_encode('é') . '?=';
         $this->assertSame("Sender: {$name}\r\n <a@example.test>", HeaderText::line('Sender', '"é"<a@example.test>', 'utf-8'));
         $this->assertSame("Sender: {$name}", HeaderText::line('Sender', '"é"', 'utf-8'), 'Nothing follows');
+        $this->assertSame("To: {$name}\r\n \"x\"<a@example.test>, {$name} \"y\"", \str_replace(",\r\n ", ', ', HeaderText::line('To', '"é""x"<a@example.test>, "é" "y"', 'utf-8')));
         $this->assertSame("To: {$name}\r\n <a@example.test>,\r\n \"b?=<\" <b@example.test>,\r\n {$name}\r\n \"B\" <c@example.test>", HeaderText::line('To', 'é<a@example.test>, "b?=<" <b@example.test>, é"B" <c@example.test>', 'utf-8'));
     }
 

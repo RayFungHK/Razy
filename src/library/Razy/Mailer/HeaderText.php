@@ -42,7 +42,7 @@ final class HeaderText
         }
         // The parts of a name, in quotes or without them. What stands in front of a comma or at the end is an address
         $value = \preg_replace_callback(
-            '/(?:"((?:[^"\\\]++|\\\.)*+)"(?:[ \t]++(?=<))?|[^ \t",<>][^",<>]*+(*SKIP)(?=["<]))(?=(<)?)/s',
+            '/(?:"((?:[^"\\\]++|\\\.)*+)"(?:[ \t]++(?=<))?|[^ \t",<>][^",<>]*+(*SKIP)(?=["<]))(?=([^ \t,])?)/s',
             static function (array $name) use ($charset): string {
                 if (self::isAscii($name[0])) {
                     return $name[0];

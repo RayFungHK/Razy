@@ -4,8 +4,8 @@
 - `Mailer` wrote the subject, the names of senders and recipients and the names of attached files into the headers of the
   mail as they were. Those headers hold ASCII only, unless both mail servers agree on more. So a mail server could change
   Chinese or accented text to question marks or other characters, or refuse the mail. Now the mail encodes such text
-  (RFC 2047, and RFC 2231 for the names of files), and mail programs show it as it was written. A very long name of a
-  file goes in numbered parts, so that no line becomes longer than allowed.
+  (RFC 2047, and RFC 2231 for the names of files), and mail programs show it as it was written. A very long
+  encoded name of a file goes in numbered parts, so that its line does not become longer than allowed.
 - A name goes encoded with quotes around it and without them. The addresses never change.
 - With a name that is not ASCII, each address of the header gets a line of its own.
 - Half a character, as at the end of a text that a program has cut, goes as the sign for that (U+FFFD). The rest of the text
