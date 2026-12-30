@@ -23,7 +23,7 @@
     <p>Creates a new thread manager with a default <code>maxConcurrency</code> of <code>4</code>.</p>
 
     <h3 id="tm-set-max">setMaxConcurrency(int $maxConcurrency)</h3>
-    <p>Set the maximum number of processes that can run simultaneously. Excess tasks are queued and started automatically when a running thread finishes.</p>
+    <p>Set the maximum number of processes that can run simultaneously. Excess tasks are queued, see <a href="#concurrency-control">Concurrency Control</a>. When you raise the limit, waiting tasks start at once.</p>
     <pre><code><span class="hl-var">$tm</span>-><span class="hl-fn">setMaxConcurrency</span>(<span class="hl-num">8</span>);</code></pre>
 
     <h3 id="tm-spawn">spawn(callable $task, array $options = [])</h3>
@@ -57,15 +57,17 @@
 ]);</code></pre>
 
     <h3 id="tm-await">await(string $id, ?int $timeoutMs = null)</h3>
-    <p>Block until the thread finishes (or times out). Returns the thread result, or <code>null</code> if the thread failed. The timeout is in milliseconds.</p>
+    <p>Block until the thread finishes (or times out). Returns the thread result, or <code>null</code> if the thread failed. The timeout is in milliseconds, and the time in the queue counts. A job that still runs then gets the signal to end (<code>SIGTERM</code>), is killed if it is still there a second later, and its thread fails. A job that still waits in the queue never starts. Use <code>status()</code> to look at a job without stopping it.</p>
+    <p>The signal goes to the program that was started, not to programs that it has started itself. A command that needs the shell (several commands, a pipe, a comment, <code>$(&hellip;)</code>, a variable in front of the program) runs in a shell, and only that gets the signal. Write <code>exec</code> in front of its last program there: <code>cd /data &amp;&amp; exec php job.php</code>. On Windows PHP waits for the output of a process, so there a timeout is noticed late, also that of a thread in the queue, and a running job goes on without its shell.</p>
+    <p>Each result can be fetched once, then the manager forgets the thread. It keeps the others until theirs are fetched, so await every thread in a program that runs for a long time. That includes worker mode, where the manager of a module lives as long as the worker.</p>
     <pre><code><span class="hl-var">$result</span> = <span class="hl-var">$tm</span>-><span class="hl-fn">await</span>(<span class="hl-var">$thread</span>-><span class="hl-fn">getId</span>(), <span class="hl-num">5000</span>); <span class="hl-cmt">// 5 second timeout</span></code></pre>
 
     <h3 id="tm-join-all">joinAll(array $threads, ?int $timeoutMs = null)</h3>
-    <p>Wait for multiple threads to complete. Returns an associative array of <code>[id => result]</code>.</p>
+    <p>Wait for multiple threads to complete, in any order. Returns an associative array of <code>[id => result]</code>. The timeout is for each thread, counted from the moment the one before is done.</p>
     <pre><code><span class="hl-var">$results</span> = <span class="hl-var">$tm</span>-><span class="hl-fn">joinAll</span>([<span class="hl-var">$thread1</span>, <span class="hl-var">$thread2</span>, <span class="hl-var">$thread3</span>], <span class="hl-num">10000</span>);</code></pre>
 
     <h3 id="tm-status">status(string $id) / getThread(string $id)</h3>
-    <p><code>status()</code> returns the current status string of a thread (polls process state first). <code>getThread()</code> returns the <code>Thread</code> object or <code>null</code>.</p>
+    <p><code>status()</code> returns the current status string of a thread. It looks at the processes once and neither waits for them nor stops them, so you can ask again and again while you do something else. On Windows PHP waits for the output of a process, so there a call can last until the job ends, or for a thread in the queue until a running one ends. <code>getThread()</code> returns the <code>Thread</code> object or <code>null</code>.</p>
     <pre><code><span class="hl-var">$status</span> = <span class="hl-var">$tm</span>-><span class="hl-fn">status</span>(<span class="hl-var">$id</span>);      <span class="hl-cmt">// 'pending' | 'running' | 'completed' | 'failed'</span>
 <span class="hl-var">$thread</span> = <span class="hl-var">$tm</span>-><span class="hl-fn">getThread</span>(<span class="hl-var">$id</span>);  <span class="hl-cmt">// Thread | null</span></code></pre>
 
@@ -101,7 +103,7 @@
         <tr><td><code>getError()</code></td><td><code>?Throwable</code></td><td>Exception if the thread failed</td></tr>
         <tr><td><code>getStdout()</code></td><td><code>string</code></td><td>Captured stdout (process mode)</td></tr>
         <tr><td><code>getStderr()</code></td><td><code>string</code></td><td>Captured stderr (process mode)</td></tr>
-        <tr><td><code>getExitCode()</code></td><td><code>?int</code></td><td>Process exit code (<code>null</code> if timeout or inline)</td></tr>
+        <tr><td><code>getExitCode()</code></td><td><code>?int</code></td><td>Process exit code (<code>null</code> if timeout or inline). After an end by a signal it is 128 plus the number of the signal</td></tr>
         <tr><td><code>isFinished()</code></td><td><code>bool</code></td><td><code>true</code> if completed or failed</td></tr>
         <tr><td><code>getMode()</code></td><td><code>string</code></td><td><code>'inline'</code> or <code>'process'</code></td></tr>
         <tr><td><code>getCommand()</code></td><td><code>string</code></td><td>Full command string (process mode)</td></tr>
@@ -175,7 +177,7 @@
 }</code></pre>
 
     <h2 id="concurrency-control">Concurrency Control</h2>
-    <p>The <code>ThreadManager</code> uses a queue system to limit the number of simultaneously running processes. When a new thread is spawned and the running count has reached <code>maxConcurrency</code>, the thread is placed in a pending queue with <code>STATUS_PENDING</code>. As running threads complete and are polled (via <code>await()</code> or <code>joinAll()</code>), the manager drains the queue and starts pending threads automatically.</p>
+    <p>The <code>ThreadManager</code> uses a queue system to limit the number of simultaneously running processes. When a new thread is spawned and the running count has reached <code>maxConcurrency</code>, the thread is placed in a pending queue with <code>STATUS_PENDING</code>. Each call of <code>status()</code>, <code>await()</code>, <code>joinAll()</code> or <code>setMaxConcurrency()</code>, and each new process, gives the free places to the threads that have waited longest, whichever thread the call is about. On Windows a new process looks at no other, and a call only at its own thread, or at a running one when its own waits for a place. Nothing starts between the calls: a thread that still waits when your program ends never runs, and in worker mode it waits until a later request uses the same manager.</p>
     <pre><code><span class="hl-var">$tm</span> = <span class="hl-kw">new</span> <span class="hl-cls">ThreadManager</span>();
 <span class="hl-var">$tm</span>-><span class="hl-fn">setMaxConcurrency</span>(<span class="hl-num">2</span>); <span class="hl-cmt">// Only 2 processes at a time</span>
 

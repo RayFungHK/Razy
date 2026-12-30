@@ -65,6 +65,7 @@
         <tr><td><code>setHeader(string $key, string $value)</code></td><td><code>Mailer</code></td><td>Set a custom MIME header</td></tr>
         <tr><td><code>setProtocol(string $protocol, ?int $port = null)</code></td><td><code>Mailer</code></td><td>Set the security protocol, and the port: without one, the recommended port of the protocol</td></tr>
         <tr><td><code>useLogin(string $username, string $password)</code></td><td><code>Mailer</code></td><td>Set SMTP authentication credentials</td></tr>
+        <tr><td><code>useToken(string $username, string $token)</code></td><td><code>Mailer</code></td><td>Sign in with an access token instead of a password. The last call of both counts</td></tr>
         <tr><td><code>addAttachment(array|string $attachment, string $name = '')</code></td><td><code>Mailer</code></td><td>Attach a file (or array of files)</td></tr>
       </tbody>
     </table>
@@ -77,9 +78,29 @@
        -><span class="hl-fn">setHTML</span>(<span class="hl-str">'&lt;h1&gt;Report&lt;/h1&gt;&lt;p&gt;See attached.&lt;/p&gt;'</span>)
        -><span class="hl-fn">addAttachment</span>(<span class="hl-str">'/reports/monthly.pdf'</span>);</code></pre>
 
+    <h2 id="token">Sign in with a Token</h2>
+    <p>Mail providers switch the sign-in with a password off, Microsoft 365 step by step from the end of January 2027 on. <code>useToken()</code> signs in with an OAuth 2.0 access token (<code>AUTH XOAUTH2</code>). A program without a person gets one with its own ID and secret:</p>
+    <pre><code><span class="hl-kw">use</span> <span class="hl-cls">Razy\Http\HttpClient</span>;
+<span class="hl-kw">use</span> <span class="hl-cls">Razy\Security\OAuth\OAuthConfig</span>;
+<span class="hl-kw">use</span> <span class="hl-cls">Razy\Security\OAuth\Provider\MicrosoftProvider</span>;
+<span class="hl-kw">use</span> <span class="hl-cls">Razy\Security\OAuth\TokenEndpoint</span>;
+
+<span class="hl-var">$token</span> = (<span class="hl-kw">new</span> <span class="hl-cls">TokenEndpoint</span>((<span class="hl-kw">new</span> <span class="hl-cls">HttpClient</span>())-><span class="hl-fn">withoutRedirects</span>()))-><span class="hl-fn">clientCredentials</span>(
+    (<span class="hl-kw">new</span> <span class="hl-cls">MicrosoftProvider</span>(<span class="hl-var">$tenantId</span>))-><span class="hl-fn">tokenUrl</span>(),
+    <span class="hl-kw">new</span> <span class="hl-cls">OAuthConfig</span>(<span class="hl-var">$clientId</span>, <span class="hl-var">$clientSecret</span>, <span class="hl-var">scopes</span>: <span class="hl-str">'https://outlook.office365.com/.default'</span>),
+);
+
+(<span class="hl-kw">new</span> <span class="hl-cls">Mailer</span>(<span class="hl-str">'smtp.office365.com'</span>, <span class="hl-num">587</span>))
+    -><span class="hl-fn">useToken</span>(<span class="hl-str">'sender@example.com'</span>, <span class="hl-var">$token</span>-><span class="hl-var">accessToken</span>)
+    -><span class="hl-fn">from</span>(<span class="hl-str">'sender@example.com'</span>)
+    -><span class="hl-fn">to</span>(<span class="hl-str">'user@example.com'</span>)
+    -><span class="hl-fn">setText</span>(<span class="hl-str">'Hello'</span>)
+    -><span class="hl-fn">send</span>();</code></pre>
+    <p>The request carries the secret, so no redirect may lead it to another address. The token ends after about an hour, so get it right before the mail leaves. One token is enough for many mails. When the server does not take it, <code>send()</code> throws a <code>Razy\Exception\MailerException</code> with the answer of the server, and nothing is sent. A token only goes over an encrypted connection, so <code>SECURE_NONE</code> does not work with it. In Microsoft 365 an administrator first has to <a href="https://learn.microsoft.com/en-us/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth#use-client-credentials-grant-flow-to-authenticate-smtp-imap-and-pop-connections" target="_blank">register the program and give it the mailbox</a>.</p>
+
     <h2 id="sending">Sending</h2>
     <h3>send()</h3>
-    <p>Sends the email synchronously (blocking). Opens a TCP socket to the SMTP server, performs the EHLO/STARTTLS handshake, authenticates, and transmits the message. Returns <code>true</code> on success, and throws a <code>Razy\Exception\MailerException</code> when it cannot connect or the connection is not encrypted as you asked.</p>
+    <p>Sends the email synchronously (blocking). Opens a TCP socket to the SMTP server, performs the EHLO/STARTTLS handshake, authenticates, and transmits the message. Returns <code>true</code> on success, and throws a <code>Razy\Exception\MailerException</code> when it cannot connect, the connection is not encrypted as you asked, or the server does not take the token.</p>
     <pre><code><span class="hl-var">$success</span> = <span class="hl-var">$mailer</span>-><span class="hl-fn">send</span>();
 <span class="hl-kw">if</span> (<span class="hl-var">$success</span>) {
     <span class="hl-fn">echo</span> <span class="hl-str">'Email sent successfully'</span>;
@@ -87,12 +108,12 @@
 
     <h3>sendAsync(ThreadManager $threadManager, ?string $phpBinary = null)</h3>
     <p>Sends the email in a background process via <code>ThreadManager</code>, returning a <code>Thread</code> object immediately. The email payload is serialized to a temp file arranged and executed by a runner script &mdash; fully non-blocking.</p>
-    <p>The payload holds the password. The process removes it when it ends. Wait for the thread, so that the file also goes when the process could not start.</p>
+    <p>The payload holds the password or the token. The process removes it when it ends. Wait for the thread, so that the file also goes when the process could not start.</p>
     <pre><code><span class="hl-var">$thread</span> = <span class="hl-var">$mailer</span>-><span class="hl-fn">sendAsync</span>(<span class="hl-var">$threadManager</span>);
 <span class="hl-cmt">// Continue other work while email sends in background</span></code></pre>
 
     <h3>Mailer::sendPayloadFile(string $payloadPath)</h3>
-    <p>Static method used internally by the async runner. Reconstructs a <code>Mailer</code> instance from a JSON payload file and sends the email. Returns <code>bool</code>.</p>
+    <p>Static method used internally by the async runner. Reconstructs a <code>Mailer</code> instance from the payload file of <code>sendAsync()</code> and sends the email. Returns <code>bool</code>.</p>
 
     <h2 id="complete-example">Complete Example</h2>
     <pre><code><span class="hl-kw">use</span> <span class="hl-cls">Razy\Mailer</span>;

@@ -19,6 +19,8 @@
     <h2 id="overview">Overview</h2>
     <p>The class is provider-agnostic &mdash; configure it with any OAuth 2.0 provider (Google, GitHub, Microsoft, etc.) by setting the authorization and token endpoint URLs. It uses the <strong>Authorization Code Grant</strong> flow with built-in CSRF protection via state tokens.</p>
 
+    <p>A program that signs in for itself, without a person and without a browser, needs none of this: <code>Razy\Security\OAuth\TokenEndpoint::clientCredentials()</code> gets it a token with its own ID and secret. See <a href="mailer.html#token">Mailer</a> for an example.</p>
+
     <h2 id="constructor">Constructor</h2>
     <pre><code><span class="hl-kw">use</span> <span class="hl-cls">Razy\OAuth2</span>;
 
