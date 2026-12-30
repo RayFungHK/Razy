@@ -18,6 +18,7 @@ use Razy\Security\OAuth\OAuthConfig;
 use Razy\Security\OAuth\ProviderInterface;
 use Razy\Security\OAuth\ProviderRegistry;
 use Razy\Security\OAuth\StateSigner;
+use Razy\Security\OAuth\TokenEndpoint;
 use Razy\Security\OAuth\TokenResponse;
 
 /**
@@ -204,6 +205,7 @@ final class StubOAuthProvider implements ProviderInterface
  */
 #[CoversClass(StateSigner::class)]
 #[CoversClass(OAuth2::class)]
+#[CoversClass(TokenEndpoint::class)]
 #[CoversClass(TokenResponse::class)]
 #[CoversClass(ProviderRegistry::class)]
 #[CoversClass(OAuthConfig::class)]
@@ -539,7 +541,7 @@ class OAuth2CoreTest extends TestCase
         $client = new RecordingOAuthClient();
         $flow = new OAuth2($client, $this->signer());
         $provider = new StubOAuthProvider();
-        $config = new OAuthConfig('cid', 'p@ss w0rd', self::REDIRECT, '', true);
+        $config = new OAuthConfig('https://app.example:8443', 'p@ss w0rd+%~', self::REDIRECT, '', true);
 
         ['state' => $state] = $flow->begin($provider, $config);
         $client->queue(new HttpResponse(200, \json_encode(['access_token' => 'tok']), ['content-type' => 'application/json']));
@@ -547,9 +549,94 @@ class OAuth2CoreTest extends TestCase
         $flow->exchange($provider, $config, ['code' => 'x', 'state' => $state]);
 
         $request = $client->requests[0];
-        self::assertSame('Basic ' . \base64_encode('cid:p@ss w0rd'), $request['options']['headers']['Authorization']);
+        // URL-encoded, so nobody takes a colon in the ID for the one between both parts
+        self::assertSame('Basic ' . \base64_encode('https%3A%2F%2Fapp.example%3A8443:p%40ss%20w0rd%2B%25~'), $request['options']['headers']['Authorization']);
         self::assertStringNotContainsString('client_secret', (string) $request['options']['raw_body']);
         self::assertStringNotContainsString('client_id', (string) $request['options']['raw_body']);
+    }
+
+    public function testAProgramGetsATokenForItself(): void
+    {
+        $client = new RecordingOAuthClient();
+        $client->queue(new HttpResponse(200, \json_encode(['access_token' => 'tok', 'expires_in' => 3599]), ['content-type' => 'application/json']));
+
+        $token = (new TokenEndpoint($client))->clientCredentials('https://id.example/token', new OAuthConfig('cid', 'p@ss w0rd', scopes: 'https://mail.example/.default'));
+
+        self::assertSame('tok', $token->accessToken);
+        self::assertSame(['POST', 'https://id.example/token'], [$client->requests[0]['method'], $client->requests[0]['url']]);
+        \parse_str($client->requests[0]['options']['raw_body'], $sent);
+        \ksort($sent);
+        self::assertSame(['client_id' => 'cid', 'client_secret' => 'p@ss w0rd', 'grant_type' => 'client_credentials', 'scope' => 'https://mail.example/.default'], $sent);
+    }
+
+    public function testAScopeIsLeftOutOnlyWhenItIsEmpty(): void
+    {
+        foreach (['0' => 'grant_type=client_credentials&scope=0&client_id=cid', '' => 'grant_type=client_credentials&client_id=cid'] as $scope => $sent) {
+            $client = new RecordingOAuthClient();
+            $client->queue(new HttpResponse(200, \json_encode(['access_token' => 'tok']), ['content-type' => 'application/json']));
+            (new TokenEndpoint($client))->clientCredentials('https://id.example/token', new OAuthConfig('cid', scopes: (string) $scope));
+
+            self::assertSame($sent, $client->requests[0]['options']['raw_body']);
+        }
+    }
+
+    public function testARefusedProgramLearnsWhyWithoutItsSecret(): void
+    {
+        $client = new RecordingOAuthClient();
+        $client->queue(new HttpResponse(401, \json_encode(['error' => 'invalid_client', 'error_description' => 'the secret has ended']), ['content-type' => 'application/json']));
+
+        $ignored = \ini_set('zend.exception_ignore_args', '0');
+
+        try {
+            (new TokenEndpoint($client))->clientCredentials('https://id.example/token', new OAuthConfig('cid', 'made-up secret'));
+            self::fail('A refusal must throw.');
+        } catch (OAuthException $e) {
+            self::assertSame('Token endpoint error "invalid_client": the secret has ended', $e->getMessage());
+            $calls = \array_filter($e->getTrace(), static fn (array $call): bool => ($call['class'] ?? '') === TokenEndpoint::class);
+            self::assertSame(['request', 'clientCredentials'], \array_column($calls, 'function'));
+            self::assertStringNotContainsString('made-up secret', \print_r(\array_column($calls, 'args'), true));
+        } finally {
+            \ini_set('zend.exception_ignore_args', (string) $ignored);
+        }
+    }
+
+    public function testAnythingButATokenIsARefusal(): void
+    {
+        $json = ['content-type' => 'application/json'];
+        foreach ([
+            'http_302' => new HttpResponse(302, (string) \json_encode(['access_token' => 'from elsewhere']), $json + ['location' => 'https://elsewhere.example/']),
+            'bad_code": the code has ended' => new HttpResponse(200, 'error=bad_code&error_description=the+code+has+ended', ['content-type' => 'application/x-www-form-urlencoded']),
+            'http_400' => new HttpResponse(400, (string) \json_encode(['error' => '', 'error_description' => '']), $json),
+        ] as $reason => $answer) {
+            $client = new RecordingOAuthClient();
+            $client->queue($answer);
+
+            try {
+                (new TokenEndpoint($client))->clientCredentials('https://id.example/token', new OAuthConfig('cid', 'made-up secret'));
+                self::fail('A refusal must throw.');
+            } catch (OAuthException $e) {
+                self::assertSame('Token endpoint error "' . $reason . (\str_contains($reason, '"') ? '' : '"'), $e->getMessage());
+                self::assertSame($answer->status(), $e->getCode());
+            }
+        }
+    }
+
+    public function testALifetimeMayBeAnyNumber(): void
+    {
+        $token = static function (string $seconds): TokenResponse {
+            $client = new RecordingOAuthClient();
+            $client->queue(new HttpResponse(200, '{"access_token": "tok", "expires_in": ' . $seconds . '}', ['content-type' => 'application/json']));
+
+            return (new TokenEndpoint($client))->clientCredentials('https://id.example/token', new OAuthConfig('cid'));
+        };
+        foreach ([(string) PHP_INT_MAX, (string) (PHP_INT_MAX - 100), '99999999999999999999', '1e30', '"1e30"', '1e999'] as $seconds) {
+            self::assertSame(PHP_INT_MAX, $token($seconds)->expiresAt, $seconds);
+            self::assertFalse($token($seconds)->hasExpired(), $seconds);
+        }
+        foreach (['0', '-1', '-2000000000', '-1e19', '"-1e30"', '-1e999'] as $seconds) {
+            self::assertSame(0, $token($seconds)->expiresIn, $seconds);
+            self::assertTrue($token($seconds)->hasExpired(), $seconds);
+        }
     }
 
     public function testTokenResponseWithoutAccessTokenFailsLoud(): void

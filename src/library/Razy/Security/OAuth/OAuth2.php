@@ -15,8 +15,6 @@
 namespace Razy\Security\OAuth;
 
 use Razy\Exception\OAuthException;
-use Razy\Http\HttpTransportException;
-use SensitiveParameter;
 
 /**
  * The OAuth 2.0 authorization-code core (OAuth dossier S2).
@@ -169,7 +167,7 @@ final class OAuth2
             'code_verifier' => $verifier,
         ];
 
-        return $this->tokenRequest($provider->tokenUrl(), $params, $config);
+        return (new TokenEndpoint($this->client))->request($provider->tokenUrl(), $params, $config);
     }
 
     /**
@@ -181,59 +179,9 @@ final class OAuth2
             throw new OAuthException('Cannot refresh without a refresh token.');
         }
 
-        return $this->tokenRequest($provider->tokenUrl(), [
+        return (new TokenEndpoint($this->client))->request($provider->tokenUrl(), [
             'grant_type' => 'refresh_token',
             'refresh_token' => $refreshToken,
         ], $config);
-    }
-
-    /**
-     * @param array<string,string> $params form fields (secrets stay out of logs — this method never logs)
-     */
-    private function tokenRequest(#[SensitiveParameter] string $url, array $params, OAuthConfig $config): TokenResponse
-    {
-        $headers = [
-            'Content-Type' => 'application/x-www-form-urlencoded',
-            'Accept' => 'application/json',
-        ];
-
-        if ($config->basicAuth) {
-            // RFC 6749 §2.3.1 — secret in the Basic header, never in the body
-            $headers['Authorization'] = 'Basic ' . \base64_encode($config->clientId . ':' . $config->clientSecret);
-        } else {
-            $params['client_id'] = $config->clientId;
-
-            if ($config->clientSecret !== '') {
-                $params['client_secret'] = $config->clientSecret;
-            }
-        }
-
-        try {
-            $response = $this->client->send('POST', $url, [
-                'headers' => $headers,
-                'raw_body' => \http_build_query($params, '', '&'),
-            ]);
-        } catch (HttpTransportException $e) {
-            throw new OAuthException('Token endpoint unreachable: ' . $e->getMessage(), 0, $e);
-        }
-
-        $data = $response->data(); // Content-Type aware: json OR urlencoded (GitHub's default) — §5 G8
-
-        if ($response->status() >= 400) {
-            $error = \is_array($data) && isset($data['error']) && \is_string($data['error'])
-                ? $data['error']
-                : 'http_' . $response->status();
-            $description = \is_array($data) && isset($data['error_description']) && \is_string($data['error_description'])
-                ? ': ' . $data['error_description']
-                : '';
-
-            throw new OAuthException('Token endpoint error "' . $error . '"' . $description, $response->status());
-        }
-
-        if (!\is_array($data) || !isset($data['access_token']) || !\is_string($data['access_token']) || $data['access_token'] === '') {
-            throw new OAuthException('Token response carries no access_token.');
-        }
-
-        return TokenResponse::fromArray($data);
     }
 }
