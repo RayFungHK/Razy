@@ -37,7 +37,7 @@ final class HeaderText
         if (self::isAscii($value)) {
             return $header . ': ' . $value;
         }
-        if (!\in_array(\strtolower($header), self::ADDRESSES, true)) {
+        if (!\in_array(\preg_replace('/^resent-/', '', \strtolower($header)), self::ADDRESSES, true)) {
             return $header . ': ' . self::encodedWords($value, $charset);
         }
         // The parts of a name, in quotes or without them. What stands in front of a comma or at the end is an address
