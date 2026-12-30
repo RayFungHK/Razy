@@ -49,6 +49,13 @@ final class ThreadManagerTest extends TestCase
         yield 'after a while' => [100];
     }
 
+    /** @return iterable<string, array{?string}> */
+    public static function ids(): iterable
+    {
+        yield 'an ID as it comes' => [null];
+        yield 'an ID of digits only' => ['1234567890123456'];
+    }
+
     /** @return iterable<string, array{Closure(ThreadManager): Thread}> Jobs that tell their number and then last for half a minute */
     public static function longJobs(): iterable
     {
@@ -262,7 +269,8 @@ final class ThreadManagerTest extends TestCase
         $this->assertSame(0.0, $second->getStartedAt(), 'It started, although its time was over.');
     }
 
-    public function testAThreadWhoseTimeRunsOutWhileOthersStartDoesNotGetAFreePlace(): void
+    #[DataProvider('ids')]
+    public function testAThreadWhoseTimeRunsOutWhileOthersStartDoesNotGetAFreePlace(?string $id): void
     {
         $threads = new ThreadManager();
         $threads->setMaxConcurrency(2);
@@ -270,6 +278,14 @@ final class ThreadManagerTest extends TestCase
         // PHP complains about the list when it starts this job, and the application takes its time over that
         $threads->spawnPHPFile('echo "slow";', null, ['env' => ['NAME' => ['a list is no value']]]);
         $last = $threads->spawnPHPFile('echo "last";');
+        if ($id !== null) {
+            $last = (function (string $old) use ($id): Thread {
+                $this->queue[$id] = $this->queue[$old];
+                unset($this->queue[$old], $this->threads[$old]);
+
+                return $this->threads[$id] = new Thread($id);
+            })->call($threads, $last->getId());
+        }
         $this->endBehindTheBackOfTheManager(...$running);
         \set_error_handler(static function (): bool {
             \usleep(100000);

@@ -411,7 +411,7 @@ class ThreadManager
         }
 
         while ($this->queue && \count($this->running) < $this->maxConcurrency) {
-            $id = \array_key_first($this->queue);
+            $id = (string) \array_key_first($this->queue); // PHP makes a number of an ID that has digits only
             $spec = $this->queue[$id];
             unset($this->queue[$id]);
             if ($thread?->getId() === $id && \microtime(true) >= $end) {
