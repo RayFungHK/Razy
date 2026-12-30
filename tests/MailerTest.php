@@ -179,9 +179,28 @@ final class MailerTest extends TestCase
         $this->assertStringContainsString(self::PASSWORD, (string) \file_get_contents($payload));
 
         $threads->await($thread->getId(), 10000);
-        \unlink($script);
         $this->assertSame(Thread::STATUS_FAILED, $thread->getStatus());
         $this->assertFileDoesNotExist($payload);
+        $this->assertFileDoesNotExist($script);
+    }
+
+    public function testBackgroundMailThatIsStoppedLeavesNoPasswordBehind(): void
+    {
+        if (PHP_OS_FAMILY === 'Windows') {
+            $this->markTestSkipped('PHP waits for the output of a process on Windows, so the process ends before it is stopped.');
+        }
+        // A server that never answers, so the process still waits when it is stopped
+        $server = \stream_socket_server('tcp://127.0.0.1:0');
+        $port = (int) \substr((string) \strrchr((string) \stream_socket_get_name($server, false), ':'), 1);
+        $threads = new ThreadManager();
+        $thread = (new Mailer('127.0.0.1', $port, 30, 30))->useLogin('made-up name', self::PASSWORD)->sendAsync($threads);
+        \preg_match_all('#([\'"])(.+?)\1#', $thread->getCommand(), $files);
+        [$script, $payload] = $files[2];
+
+        $this->assertNull($threads->await($thread->getId(), 0));
+        $this->assertSame('Thread timeout.', $thread->getError()?->getMessage());
+        $this->assertFileDoesNotExist($payload);
+        $this->assertFileDoesNotExist($script);
     }
 
     #[DataProvider('refusals')]
@@ -201,10 +220,10 @@ final class MailerTest extends TestCase
 
         (new Mailer('127.0.0.1'))->useLogin('made-up name', self::PASSWORD)->sendAsync($threads);
         [$script, $payload] = $files;
-        \unlink($script);
-        $this->assertSame($queued, \is_file($payload));
+        $this->assertSame([$queued, $queued], [\is_file($payload), \is_file($script)]);
         $thread->fail(new Error('Failed to start thread process.'));
         $this->assertFileDoesNotExist($payload);
+        $this->assertFileDoesNotExist($script);
     }
 
     /** A mail for a server that behaves in this way. A test that trusts its certificate needs a process of its own. */

@@ -86,8 +86,8 @@ class Thread
     /** @var string The shell command executed (process mode only) */
     private string $command = '';
 
-    /** @var string|null Path to temp file to clean up when thread finishes */
-    private ?string $tempFile = null;
+    /** @var string[] Paths of the temp files to clean up when the thread finishes */
+    private array $tempFiles = [];
 
     /** @var int Maximum combined stdout+stderr buffer size in bytes (default 10 MB) */
     private int $maxOutputSize = 10485760;
@@ -363,13 +363,16 @@ class Thread
     }
 
     /**
-     * Set the path of a temporary file to clean up when the thread finishes.
+     * Set the paths of the temporary files to clean up when the thread finishes, or now if it has finished already.
      *
-     * @param string $path Absolute path to the temp file
+     * @param string ...$paths Absolute paths to the temp files
      */
-    public function setTempFile(string $path): void
+    public function setTempFile(string ...$paths): void
     {
-        $this->tempFile = $path;
+        $this->tempFiles = $paths;
+        if ($this->isFinished()) {
+            $this->cleanupTempFile();
+        }
     }
 
     /**
@@ -379,17 +382,19 @@ class Thread
      */
     public function getTempFile(): ?string
     {
-        return $this->tempFile;
+        return $this->tempFiles[0] ?? null;
     }
 
     /**
-     * Delete the temporary file if one was registered.
+     * Delete the temporary files that were registered.
      */
     public function cleanupTempFile(): void
     {
-        if ($this->tempFile !== null && \is_file($this->tempFile)) {
-            @\unlink($this->tempFile);
+        foreach ($this->tempFiles as $path) {
+            if (\is_file($path)) {
+                @\unlink($path);
+            }
         }
-        $this->tempFile = null;
+        $this->tempFiles = [];
     }
 }

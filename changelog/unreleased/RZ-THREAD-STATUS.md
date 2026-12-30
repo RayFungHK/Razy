@@ -15,9 +15,4 @@
 
 ## Not covered
 - On Windows PHP waits for the output of a process, so there `status()` can last until the process ends.
-- A timeout only stops the process that was started. On Debian and Ubuntu that is the shell in between, and the job goes
-  on without it. Write `exec` in front of the command of `spawnProcessCommand()`, then the job itself gets the signal.
-- A thread that waits in the queue starts when `status()`, `await()` or `joinAll()` sees that a running one has ended,
-  but not after a timeout. Asking for the waiting thread alone does not help while no place is free: `status()` stays
-  `pending`, and `await()` comes back at once with `null`. Ask for all threads, or use `joinAll()` in the order in which
-  they were started.
+- A job that went on after its timeout, and jobs that got lost in the queue: see [RZ-THREAD-JOBS](RZ-THREAD-JOBS.md).

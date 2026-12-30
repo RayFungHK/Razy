@@ -446,11 +446,8 @@ class Mailer
         $runnerPath = $this->writeRunnerFile();
         $payloadPath = $this->writePayloadFile($this->buildPayload());
         $thread = $threadManager->spawnProcessCommand($phpBinary ?? PHP_BINARY, [$runnerPath, $payloadPath]);
-        // The process removes the payload, which holds the password. This is for one that cannot start or is stopped
-        $thread->setTempFile($payloadPath);
-        if ($thread->isFinished()) {
-            $thread->cleanupTempFile();
-        }
+        // The process removes both files, and the payload holds the password. This is for one that cannot start or is stopped
+        $thread->setTempFile($payloadPath, $runnerPath);
 
         return $thread;
     }

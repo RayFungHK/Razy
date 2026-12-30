@@ -68,11 +68,28 @@ class ThreadManager
     ];
 
     /**
-     * @var array<string, Thread> All managed threads indexed by ID
+     * One program: its name or path, which may be quoted, then arguments and redirections such as "2>&1".
+     * What separates commands (; & | parentheses, a line break) may only stand in quotes. A line with a comment, or with
+     * another expansion than $NAME and ${NAME}, is left to the shell, because a quote may have no meaning in there.
      */
+    private const ONE_PROGRAM = <<<'REGEX'
+        %^[ \t]*(?|((?:~[\w.-]*/)?[\w./][\w./+~@:,-]*)|'([\w./+~][^']*)'|"([\w./+~][^"$`\\]*)")(?!\S)
+        (?:[<>]&|[^;&|()\n'"\\`$#]|(?<![\s<>&])\#|(?<name>\$(?:\w|\{\w+}))|'[^']*'|"(?:[^"\\`$]|(?&name)|\\.)*+"|\\.)*+$%Dsx
+        REGEX;
+
+    /** What a shell does itself. Some of these exist as programs too, but behave differently there */
+    private const SHELL_WORDS = '. alias bg bind break builtin caller case cd chdir command compgen complete compopt continue coproc declare dirs disown do done echo '
+        . 'elif else enable esac eval exec exit export false fc fg fi for function getopts hash help history if in jobs kill let local logout mapfile popd print printf '
+        . 'pushd pwd read readarray readonly return select set shift shopt source suspend test then time times trap true type typeset ulimit umask unalias unset until '
+        . 'wait whence while';
+
+    /** @var array<string, Thread> All threads by ID whose result nobody has fetched yet */
     private array $threads = [];
 
-    /** @var array Queued thread specs waiting for a concurrency slot */
+    /** @var array<string, Thread> Those of them whose process has not ended yet, as far as somebody has looked */
+    private array $running = [];
+
+    /** @var array<string, array{command: string, program: bool, cwd: ?string, env: ?array}> Processes by thread ID that wait for a place, the oldest first */
     private array $queue = [];
 
     /** @var int Maximum number of concurrent process-mode threads */
@@ -227,8 +244,8 @@ class ThreadManager
     /**
      * Spawn a process-mode thread with a shell command and arguments.
      *
-     * If the concurrency limit is reached, the thread is queued and
-     * will be started once a running process completes.
+     * If the concurrency limit is reached, the thread is queued. It starts when this manager is called again after
+     * a running process has ended: with a new thread, or with status(), await(), joinAll() or setMaxConcurrency().
      *
      * @param string $command The shell command to execute
      * @param array $args Command-line arguments
@@ -239,29 +256,25 @@ class ThreadManager
     public function spawnProcessCommand(string $command, array $args = [], array $options = []): Thread
     {
         $id = \bin2hex(\random_bytes(8));
-        $thread = new Thread($id);
-        $this->threads[$id] = $thread;
-
-        $spec = [
+        $this->queue[$id] = [
             'command' => $this->buildCommand($command, $args),
+            'program' => $this->isProgram($command),
             'cwd' => $options['cwd'] ?? null,
             'env' => $this->filterEnv($options['env'] ?? null),
         ];
+        $this->threads[$id] = $thread = new Thread($id);
+        $this->advance();
 
-        // If concurrency limit reached, queue the thread for later execution
-        if ($this->countRunningProcesses() >= $this->maxConcurrency) {
-            $this->queue[] = ['thread' => $thread, 'spec' => $spec];
-            return $thread;
-        }
-
-        $this->startProcess($thread, $spec);
         return $thread;
     }
 
     /**
      * Wait for a thread to complete and return its result.
      *
-     * Polls the process (if process mode) until it finishes. When the timeout expires, it stops the process.
+     * Polls the process (if process mode) until it finishes. When the timeout expires, it stops the process. The time in
+     * the queue counts, and a thread that still waits there when the timeout expires never starts.
+     *
+     * The result can be fetched once, then the manager forgets the thread. It keeps the others until theirs are fetched.
      *
      * @param string $id Thread identifier
      * @param int|null $timeoutMs Timeout in milliseconds, or null for no timeout
@@ -277,21 +290,15 @@ class ThreadManager
             throw new InvalidArgumentException('Thread not found: ' . $id);
         }
 
-        // Drain queued threads to fill available concurrency slots
-        $this->drainQueue();
-
-        if ($thread->getMode() === Thread::MODE_PROCESS) {
-            $this->pollProcess($thread, $timeoutMs);
+        $end = $timeoutMs === null ? INF : \microtime(true) + $timeoutMs / 1000;
+        $this->advance($thread, $end);
+        while (isset($this->running[$id]) || isset($this->queue[$id])) {
+            \usleep(10000);
+            $this->advance($thread, $end);
         }
+        unset($this->threads[$id]);
 
-        // Prune completed threads to prevent unbounded memory growth
-        $this->pruneCompleted();
-
-        if ($thread->getStatus() === Thread::STATUS_FAILED) {
-            return null;
-        }
-
-        return $thread->getResult();
+        return $thread->getStatus() === Thread::STATUS_FAILED ? null : $thread->getResult();
     }
 
     /**
@@ -314,7 +321,7 @@ class ThreadManager
     }
 
     /**
-     * Get the current status of a thread. This looks at a process once, and neither waits for it nor stops it.
+     * Get the current status of a thread. This looks at the processes once, and neither waits for them nor stops them.
      *
      * @param string $id Thread identifier
      *
@@ -329,21 +336,20 @@ class ThreadManager
             throw new InvalidArgumentException('Thread not found: ' . $id);
         }
 
-        if ($thread->getMode() === Thread::MODE_PROCESS) {
-            $this->checkProcess($thread);
-        }
+        $this->advance($thread);
 
         return $thread->getStatus();
     }
 
     /**
-     * Set the maximum number of concurrent process-mode threads.
+     * Set the maximum number of concurrent process-mode threads. When it is raised, waiting threads start at once.
      *
      * @param int $maxConcurrency Must be >= 1
      */
     public function setMaxConcurrency(int $maxConcurrency): void
     {
         $this->maxConcurrency = \max(1, $maxConcurrency);
+        $this->advance();
     }
 
     /**
@@ -383,46 +389,37 @@ class ThreadManager
     }
 
     /**
-     * Count how many threads are currently running in process mode.
+     * Look at the running processes once: read their output, finish the threads whose process has ended, and start waiting threads
+     * in the free places, the oldest first.
      *
-     * @return int
+     * @param Thread|null $thread The thread somebody asks for
+     * @param float $end The time from which on this thread is stopped if it still runs or waits after the look
      */
-    private function countRunningProcesses(): int
+    private function advance(?Thread $thread = null, float $end = INF): void
     {
-        $count = 0;
-        foreach ($this->threads as $thread) {
-            if ($thread->getMode() === Thread::MODE_PROCESS && $thread->getStatus() === Thread::STATUS_RUNNING) {
-                $count++;
+        $waits = $thread?->getStatus() === Thread::STATUS_PENDING && \microtime(true) < $end;
+        foreach ($this->running as $running) {
+            // On Windows PHP waits for the output of a process, so there look no further than needed: at the thread itself, or for one free place
+            if (PHP_OS_FAMILY !== 'Windows' || $running === $thread || ($waits && \count($this->running) >= $this->maxConcurrency)) {
+                $this->checkProcess($running);
             }
         }
 
-        return $count;
-    }
-
-    /**
-     * Remove completed/failed threads from the internal map to prevent unbounded memory growth.
-     * Keeps only threads that are still pending or running.
-     */
-    private function pruneCompleted(): void
-    {
-        foreach ($this->threads as $id => $thread) {
-            $status = $thread->getStatus();
-            if ($status === Thread::STATUS_COMPLETED || $status === Thread::STATUS_FAILED) {
-                unset($this->threads[$id]);
-            }
+        // Before the free places are given away, because a thread must not start any more when its time is over
+        if ($thread && \microtime(true) >= $end && (isset($this->running[$thread->getId()]) || isset($this->queue[$thread->getId()]))) {
+            $this->terminateProcess($thread);
         }
-    }
 
-    /**
-     * Start queued threads until the concurrency limit is reached.
-     */
-    private function drainQueue(): void
-    {
-        while ($this->queue && $this->countRunningProcesses() < $this->maxConcurrency) {
-            $item = \array_shift($this->queue);
-            $thread = $item['thread'];
-            $spec = $item['spec'];
-            $this->startProcess($thread, $spec);
+        while ($this->queue && \count($this->running) < $this->maxConcurrency) {
+            $id = (string) \array_key_first($this->queue); // PHP makes a number of an ID that has digits only
+            $spec = $this->queue[$id];
+            unset($this->queue[$id]);
+            if ($thread?->getId() === $id && \microtime(true) >= $end) {
+                // The start of older ones has used up its time
+                $this->terminateProcess($thread);
+            } else {
+                $this->startProcess($this->threads[$id], $spec);
+            }
         }
     }
 
@@ -432,7 +429,7 @@ class ThreadManager
      * Sets up stdin/stdout/stderr pipes with non-blocking I/O.
      *
      * @param Thread $thread The thread to start
-     * @param array $spec Process specification with 'command', 'cwd', 'env'
+     * @param array $spec Process specification with 'command', 'program', 'cwd', 'env'
      */
     private function startProcess(Thread $thread, array $spec): void
     {
@@ -448,7 +445,14 @@ class ThreadManager
             2 => ['pipe', 'w'],
         ];
 
-        $process = \proc_open($spec['command'], $descriptors, $pipes, $spec['cwd'], $spec['env']);
+        try {
+            // PHP starts a shell for the command, and only that would get the signal of a timeout. "exec" puts the program in its place
+            $process = \proc_open(($spec['program'] ? 'exec ' : '') . $spec['command'], $descriptors, $pipes, $spec['cwd'], $spec['env']);
+        } catch (Throwable $error) {
+            // PHP complained and the application makes exceptions of that. Somebody may be asking for another thread now, so only this one fails
+            $thread->fail($error);
+            return;
+        }
         if (!\is_resource($process)) {
             $thread->fail(new Error('Failed to start thread process.'));
             return;
@@ -460,47 +464,23 @@ class ThreadManager
         }
 
         $thread->markProcess($process, $pipes, $spec['command']);
+        $this->running[$thread->getId()] = $thread;
     }
 
     /**
-     * Check a process thread every 10ms until it finishes, or stop it when the timeout expires.
-     *
-     * @param Thread $thread The process-mode thread to poll
-     * @param int|null $timeoutMs Timeout in milliseconds, or null for no timeout
-     */
-    private function pollProcess(Thread $thread, ?int $timeoutMs): void
-    {
-        $start = \microtime(true);
-
-        while (!$this->checkProcess($thread)) {
-            if ($timeoutMs !== null && (\microtime(true) - $start) * 1000 >= $timeoutMs) {
-                $this->terminateProcess($thread);
-                return;
-            }
-
-            \usleep(10000);
-        }
-    }
-
-    /**
-     * Look at a process thread once: read its output, and finish the thread when the process has ended.
+     * Look at a running process once: read its output, and finish the thread when the process has ended.
      *
      * @param Thread $thread The process-mode thread to check
-     *
-     * @return bool Whether the thread is finished
      */
-    private function checkProcess(Thread $thread): bool
+    private function checkProcess(Thread $thread): void
     {
-        if (!$thread->isFinished()) {
-            $this->collectProcessOutput($thread);
-            $status = $this->getProcessStatus($thread);
-            if ($status !== null && !$status['running']) {
-                $this->finalizeProcess($thread, $status);
-                $this->drainQueue();
-            }
+        $this->collectProcessOutput($thread);
+        $status = $this->getProcessStatus($thread);
+        if ($status !== null && !$status['running']) {
+            // A shell around the program would tell the end by a signal as 128 and its number
+            $exitCode = $status['signaled'] ? 128 + $status['termsig'] : $status['exitcode'];
+            $this->finalizeProcess($thread, $exitCode, $exitCode === 0 ? null : 'Thread process failed with exit code ' . $exitCode . '.');
         }
-
-        return $thread->isFinished();
     }
 
     /**
@@ -543,18 +523,18 @@ class ThreadManager
     }
 
     /**
-     * Finalize a completed process: collect remaining output, close pipes,
+     * Finalize a process that has ended or is stopped: collect remaining output, close pipes,
      * clean up temp files, and resolve/fail.
      *
-     * @param Thread $thread The completed thread
-     * @param array $status Process status from proc_get_status
+     * @param Thread $thread The thread of the process
+     * @param int|null $exitCode Its exit code, or null after a timeout
+     * @param string|null $error Why it failed, or null if it did not
      */
-    private function finalizeProcess(Thread $thread, array $status): void
+    private function finalizeProcess(Thread $thread, ?int $exitCode, ?string $error): void
     {
         $this->collectProcessOutput($thread);
         $this->closePipes($thread);
         $thread->cleanupTempFile();
-        $exitCode = $status['exitcode'] ?? null;
         $thread->setExitCode($exitCode);
 
         $result = [
@@ -564,8 +544,8 @@ class ThreadManager
             'command' => $thread->getCommand(),
         ];
 
-        if ($exitCode !== 0) {
-            $thread->fail(new Error('Thread process failed with exit code ' . $exitCode . '.'));
+        if ($error !== null) {
+            $thread->fail(new Error($error));
             $thread->setResult($result);
             return;
         }
@@ -574,28 +554,28 @@ class ThreadManager
     }
 
     /**
-     * Terminate a running process (e.g., on timeout) and mark the thread as failed.
+     * Stop a thread because of a timeout: take it out of the queue or end its process, and mark it as failed.
      *
-     * @param Thread $thread The thread to terminate
+     * @param Thread $thread The thread to stop
      */
     private function terminateProcess(Thread $thread): void
     {
+        unset($this->queue[$thread->getId()]);
         $process = $thread->getProcess();
         if ($process && \is_resource($process)) {
             \proc_terminate($process);
+            // The job may ignore this signal, and closing the process waits for its end. After a second it gets the signal that ends it in any case.
+            // Until then somebody has to read, or a job with much to tell would never get to its cleaning up
+            for ($wait = 100; $wait > 0 && \proc_get_status($process)['running']; --$wait) {
+                $this->collectProcessOutput($thread);
+                \usleep(10000);
+            }
+            if ($wait === 0) {
+                \proc_terminate($process, 9);
+            }
         }
 
-        $this->collectProcessOutput($thread);
-        $this->closePipes($thread);
-        $thread->cleanupTempFile();
-        $thread->setExitCode(null);
-        $thread->setResult([
-            'stdout' => $thread->getStdout(),
-            'stderr' => $thread->getStderr(),
-            'exit_code' => null,
-            'command' => $thread->getCommand(),
-        ]);
-        $thread->fail(new Error('Thread timeout.'));
+        $this->finalizeProcess($thread, null, 'Thread timeout.');
     }
 
     /**
@@ -617,6 +597,7 @@ class ThreadManager
         }
 
         $thread->clearProcess();
+        unset($this->running[$thread->getId()]);
     }
 
     /**
@@ -657,6 +638,21 @@ class ThreadManager
         }, $args);
 
         return $command . ' ' . \implode(' ', $escaped);
+    }
+
+    /**
+     * Tell whether a command is one program, which can take the place of the shell that PHP starts for it. For several commands,
+     * a variable in front of the program or a command of the shell itself, the shell has to stay.
+     *
+     * @param string $command The command without the arguments that buildCommand() escapes
+     *
+     * @return bool
+     */
+    private function isProgram(string $command): bool
+    {
+        return PHP_OS_FAMILY !== 'Windows'
+            && \preg_match(self::ONE_PROGRAM, $command, $match) === 1
+            && !\in_array($match[1], \explode(' ', self::SHELL_WORDS), true);
     }
 
     /**
