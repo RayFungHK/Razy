@@ -13,6 +13,7 @@ use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Razy\Exception\MailerException;
 use Razy\Mailer;
+use Razy\Mailer\HeaderText;
 use Razy\Thread;
 use Razy\ThreadManager;
 use ReflectionParameter;
@@ -23,6 +24,7 @@ use SensitiveParameter;
  * Mailer against a mail server on this machine (fixtures/smtp/server.php) with a certificate of its own.
  */
 #[CoversClass(Mailer::class)]
+#[CoversClass(HeaderText::class)]
 #[RequiresPhpExtension('openssl')]
 final class MailerTest extends TestCase
 {
@@ -389,6 +391,111 @@ final class MailerTest extends TestCase
     }
 
     /** A mail for a server that behaves in this way. A test that trusts its certificate needs a process of its own. */
+    #[RunInSeparateProcess]
+    public function testTextOfEveryLanguageArrivesReadable(): void
+    {
+        $subject = '2026 年度通知：示範貿易有限公司的合約已經呈交，請於三個工作天內核對 😀 – Größe';
+        $file = $this->folder . '/list.csv';
+        \file_put_contents($file, 'a,b');
+        $sent = $this->mailer('fine', true)->setCharset("utf-8\r\n")->from("from@example.test\r\n", '示範公司的寄件部門 "HK" \\')->to('one@example.test', '陳大文')->to('two@example.test', 'Chan, "Tai" Man')
+            ->to('three@example.test')->cc('four@example.test', 'Zoë')->replyTo('five@example.test', 'Plain')
+            ->setHeader('X-Report', '每月')->setHeader('X-Plain', 'monthly')->setSubject($subject)->addAttachment($file, '名單 (1).csv')->send();
+
+        $this->assertTrue($sent);
+        $lines = \str_replace('TLS ', '', $this->got());
+        $this->assertSame([], \preg_grep('/[\x80-\xff]/', $lines), 'A mail server takes ASCII only.');
+        $headers = \array_slice($lines, (int) \array_search('DATA', $lines, true) + 1);
+        $headers = \array_slice($headers, 0, (int) \array_search('', $headers, true));
+        $this->assertLessThanOrEqual(76, \max(\array_map('strlen', \preg_grep('/=\?/', $headers) ?: [''])));
+        $read = \iconv_mime_decode_headers(\implode("\n", $headers), 0, 'UTF-8');
+        $this->assertIsArray($read);
+        $this->assertSame($subject, $read['Subject']);
+        // The address stands on the next line. PHP leaves out the space there, mail programs read the address by itself
+        $this->assertSame('示範公司的寄件部門 "HK" \<from@example.test>', $read['From']);
+        $this->assertSame('"To" <to@example.test>, 陳大文<one@example.test>, "Chan, \"Tai\" Man" <two@example.test>, three@example.test', $read['To']);
+        $this->assertSame('Zoë<four@example.test>', $read['Cc']);
+        $this->assertContains('MAIL FROM: <from@example.test>', $lines);
+        $this->assertSame('每月', $read['X-Report']);
+        $this->assertContains('X-Plain: monthly', $headers);
+        $this->assertContains('Reply-To: "Plain" <five@example.test>', $headers);
+        $this->assertContains("Content-Disposition: attachment; filename*=utf-8''" . \rawurlencode('名單 (1).csv'), $lines);
+    }
+
+    public function testEachAddressGetsALine(): void
+    {
+        $line = HeaderText::line('To', \implode(', ', [
+            '"陳大文" <a@example.test>', '"B, b?= <" <b@example.test>', 'c@example.test', "\t李 四 \t<d@example.test>", 'Plain E  <e@example.test>', '"é"  <f@example.test>', '<g@example.test>',
+        ]), 'utf-8');
+
+        $this->assertSame([
+            'To: =?utf-8?B?' . \base64_encode('陳大文') . '?=', ' <a@example.test>,', ' "B, b?= <" <b@example.test>,', ' c@example.test,',
+            " \t=?utf-8?B?" . \base64_encode('李 四') . '?=', ' <d@example.test>,', ' Plain E  <e@example.test>,', ' =?utf-8?B?w6k=?=', ' <f@example.test>,', ' <g@example.test>',
+        ], \explode("\r\n", $line));
+    }
+
+    public function testALongNameArrivesWhole(): void
+    {
+        $name = \str_repeat('示範, "公司" ', 2000);
+        $plain = '"' . \str_repeat('C, ', 20000) . '" <c@example.test>';
+        $line = HeaderText::line('To', '"' . \addslashes($name) . '" <a@example.test>, 陳 "B" <b@example.test>, ' . $plain . ', d@example.test', 'utf-8');
+
+        $this->assertStringEndsWith("\r\n <a@example.test>,\r\n =?utf-8?B?" . \base64_encode('陳') . "?=\r\n \"B\" <b@example.test>,\r\n {$plain},\r\n d@example.test", $line);
+        $this->assertStringStartsWith('To: ' . $name . '<a@example.test>, 陳"B" <b@example.test>, "C, C, ', \iconv_mime_decode($line, 0, 'UTF-8'));
+        // Text without an address stays as it is
+        $this->assertSame('To: ' . \str_repeat('陳 ', 50000), HeaderText::line('To', \str_repeat('陳 ', 50000), 'utf-8'));
+    }
+
+    public function testASpaceStandsBehindAnEncodedName(): void
+    {
+        $name = '=?utf-8?B?' . \base64_encode('é') . '?=';
+        $this->assertSame("Sender: {$name}\r\n <a@example.test>", HeaderText::line('Sender', '"é"<a@example.test>', 'utf-8'));
+        $this->assertSame("Sender: {$name}", HeaderText::line('Sender', '"é"', 'utf-8'), 'Nothing follows');
+        $this->assertSame("Resent-From: {$name}\r\n <a@example.test>", HeaderText::line('Resent-From', '"é" <a@example.test>', 'utf-8'));
+        $this->assertSame("To: {$name}\r\n \"x\"<a@example.test>, {$name} \"y\"", \str_replace(",\r\n ", ', ', HeaderText::line('To', '"é""x"<a@example.test>, "é" "y"', 'utf-8')));
+        $this->assertSame("To: {$name}\r\n <a@example.test>,\r\n \"b?=<\" <b@example.test>,\r\n {$name}\r\n \"B\" <c@example.test>", HeaderText::line('To', 'é<a@example.test>, "b?=<" <b@example.test>, é"B" <c@example.test>', 'utf-8'));
+    }
+
+    public function testTheNameOfAFileFitsTheLinesOfAMail(): void
+    {
+        // The longest one that stays whole, in 800 characters, and one more
+        $name = \str_repeat('界', 87) . 'abc.pdf';
+        $this->assertSame("filename*=utf-8''" . \rawurlencode($name . 'xyz'), HeaderText::parameter('filename', $name . 'xyz', 'utf-8'));
+        foreach ([$name . 'xyz1', \str_repeat('界 % ', 400) . '.pdf'] as $long) {
+            $text = '';
+            foreach (\explode(";\r\n ", HeaderText::parameter('filename', $long, 'utf-8')) as $number => $line) {
+                $this->assertLessThanOrEqual(998, \strlen('Content-Disposition: attachment; ' . $line));
+                $this->assertMatchesRegularExpression('/^filename\*' . $number . '\*=(?:%[0-9A-F]{2}|[^%])+$/D', $line);
+                $text .= \explode('=', $line, 2)[1];
+            }
+            $this->assertGreaterThan(0, $number);
+            $this->assertSame("utf-8''" . \rawurlencode($long), $text);
+        }
+    }
+
+    public function testHalfACharacterDoesNotSpoilTheOthers(): void
+    {
+        $line = HeaderText::line('Subject', \substr('示範通知：合約已經呈交，請於三個工作天內核對', 0, -1), 'utf-8');
+
+        $this->assertSame('示範通知：合約已經呈交，請於三個工作天內核' . "\u{FFFD}", \iconv_mime_decode(\substr($line, 9), 0, 'UTF-8'));
+        $this->assertLessThanOrEqual(76, \max(\array_map('strlen', \explode("\r\n", $line))));
+    }
+
+    public function testHeadersInAsciiStayAsTheyAre(): void
+    {
+        foreach (['Subject' => '=?UTF-8?B?56S6?= done by the caller', 'To' => '"A, B" <a@example.test>, "C" <c@example.test>', 'X-Tab' => "a\tb"] as $header => $value) {
+            $this->assertSame($header . ': ' . $value, HeaderText::line($header, $value, 'utf-8'));
+        }
+        $this->assertSame('name="report (1).pdf"', HeaderText::parameter('name', 'report (1).pdf', 'utf-8'));
+    }
+
+    public function testTextInAnotherCharsetIsNotCut(): void
+    {
+        // The bytes of the second one would also be text in UTF-8, with other characters
+        foreach (['big5' => (string) \iconv('UTF-8', 'BIG5', '示範貿易有限公司的合約已經呈交'), 'gbk' => \str_repeat('你好', 10)] as $charset => $text) {
+            $this->assertSame('Subject: =?' . $charset . '?B?' . \base64_encode($text) . '?=', HeaderText::line('Subject', $text, $charset));
+        }
+    }
+
     private function mailer(string $mode, bool $trusted = false): Mailer
     {
         $certificate = $this->folder . '/certificate.pem';

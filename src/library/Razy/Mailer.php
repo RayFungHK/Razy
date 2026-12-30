@@ -242,7 +242,7 @@ class Mailer
      */
     public function from(string $address, string $name = ''): self
     {
-        $this->from = [$address, $name];
+        $this->from = [\str_replace(["\r", "\n"], '', $address), $name];
 
         return $this;
     }
@@ -287,7 +287,7 @@ class Mailer
      */
     public function setCharset(string $charset): self
     {
-        $this->charset = $charset;
+        $this->charset = \str_replace(["\r", "\n"], '', $charset);
 
         return $this;
     }
@@ -595,7 +595,7 @@ class Mailer
         // Build the final header string from all accumulated headers
         $headers = '';
         foreach ($this->headers as $header => $value) {
-            $headers .= $header . ': ' . $value . self::CRLF;
+            $headers .= Mailer\HeaderText::line($header, $value, $this->charset) . self::CRLF;
         }
 
         return $headers;
@@ -641,7 +641,7 @@ class Mailer
         if (!empty($this->attachments)) {
             foreach ($this->attachments as $attachment => $filename) {
                 $contents = \file_get_contents($attachment);
-                $type = \mime_content_type($attachment);
+                $type = \function_exists('mime_content_type') ? \mime_content_type($attachment) : false;
 
                 if (!$type) {
                     $type = 'application/octet-stream';
@@ -650,8 +650,8 @@ class Mailer
                 $message .= '--' . $boundary . self::CRLF;
                 // Sanitize filename for MIME headers to prevent header injection
                 $safeFilename = \str_replace(['"', "\r", "\n", '\\'], '', $filename);
-                $message .= 'Content-Type: ' . $type . '; name="' . $safeFilename . '"' . self::CRLF;
-                $message .= 'Content-Disposition: attachment; filename="' . $safeFilename . '"' . self::CRLF;
+                $message .= 'Content-Type: ' . $type . '; ' . Mailer\HeaderText::parameter('name', $safeFilename, $this->charset) . self::CRLF;
+                $message .= 'Content-Disposition: attachment; ' . Mailer\HeaderText::parameter('filename', $safeFilename, $this->charset) . self::CRLF;
                 $message .= 'Content-Transfer-Encoding: base64' . self::CRLF . self::CRLF;
                 $message .= \chunk_split(\base64_encode($contents)) . self::CRLF;
             }

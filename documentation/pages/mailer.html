@@ -69,6 +69,7 @@
         <tr><td><code>addAttachment(array|string $attachment, string $name = '')</code></td><td><code>Mailer</code></td><td>Attach a file (or array of files)</td></tr>
       </tbody>
     </table>
+    <p>The subject, the names and the names of attached files take text of every language. The mail encodes them as ASCII (RFC 2047 and RFC 2231), which mail servers and mail programs understand. Text that you have encoded yourself stays as it is.</p>
     <p>All composition methods return <code>$this</code>, enabling fluent chaining:</p>
     <pre><code><span class="hl-var">$mailer</span>-><span class="hl-fn">from</span>(<span class="hl-str">'noreply@example.com'</span>, <span class="hl-str">'My App'</span>)
        -><span class="hl-fn">to</span>(<span class="hl-str">'user@example.com'</span>, <span class="hl-str">'John Doe'</span>)
