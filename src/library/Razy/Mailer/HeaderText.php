@@ -42,16 +42,16 @@ final class HeaderText
         }
         // The parts of a name, in quotes or without them. What stands in front of a comma or at the end is an address
         $value = \preg_replace_callback(
-            '/"((?:[^"\\\]++|\\\.)*+)"(?:[ \t]++(?=<))?|[^ \t",<>][^",<>]*+(*SKIP)(?=["<])/s',
+            '/(?:"((?:[^"\\\]++|\\\.)*+)"(?:[ \t]++(?=<))?|[^ \t",<>][^",<>]*+(*SKIP)(?=["<]))(?=(<)?)/s',
             static function (array $name) use ($charset): string {
                 if (self::isAscii($name[0])) {
                     return $name[0];
                 }
 
-                $text = \rtrim($name[0], " \t");
+                // What follows gets a line of its own, as a space has to stand behind an encoded word
+                $quoted = $name[0][0] === '"';
 
-                // The address behind it gets a line of its own
-                return self::encodedWords(isset($name[1]) ? \stripslashes($name[1]) : $text, $charset) . ($text === $name[0] ? '' : "\r\n ");
+                return self::encodedWords($quoted ? \stripslashes($name[1]) : \rtrim($name[0], " \t"), $charset) . ($quoted && !isset($name[2]) ? '' : "\r\n ");
             },
             $value,
         ) ?? $value;
@@ -61,11 +61,21 @@ final class HeaderText
     }
 
     /**
-     * One parameter of a header, such as `filename="report.pdf"`.
+     * One parameter of a header, such as `filename="report.pdf"`. A long one goes in numbered parts, each on a line of its
+     * own (RFC 2231), because a line may have 998 characters. A shorter one stays whole: not every mail program joins parts.
      */
     public static function parameter(string $name, string $value, string $charset): string
     {
-        return self::isAscii($value) ? $name . '="' . $value . '"' : $name . '*=' . $charset . "''" . \rawurlencode($value);
+        if (self::isAscii($value)) {
+            return $name . '="' . $value . '"';
+        }
+        $text = $charset . "''" . \rawurlencode($value);
+        if (\strlen($text) <= 800) {
+            return $name . '*=' . $text;
+        }
+        \preg_match_all('/(?:%..|[^%]){1,250}/', $text, $parts);
+
+        return \implode(";\r\n ", \array_map(static fn (int $part, string $piece): string => "{$name}*{$part}*={$piece}", \array_keys($parts[0]), $parts[0]));
     }
 
     /**

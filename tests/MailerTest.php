@@ -445,6 +445,31 @@ final class MailerTest extends TestCase
         $this->assertSame('To: ' . \str_repeat('陳 ', 50000), HeaderText::line('To', \str_repeat('陳 ', 50000), 'utf-8'));
     }
 
+    public function testASpaceStandsBehindAnEncodedName(): void
+    {
+        $name = '=?utf-8?B?' . \base64_encode('é') . '?=';
+        $this->assertSame("Sender: {$name}\r\n <a@example.test>", HeaderText::line('Sender', '"é"<a@example.test>', 'utf-8'));
+        $this->assertSame("Sender: {$name}", HeaderText::line('Sender', '"é"', 'utf-8'), 'Nothing follows');
+        $this->assertSame("To: {$name}\r\n <a@example.test>,\r\n \"b?=<\" <b@example.test>,\r\n {$name}\r\n \"B\" <c@example.test>", HeaderText::line('To', 'é<a@example.test>, "b?=<" <b@example.test>, é"B" <c@example.test>', 'utf-8'));
+    }
+
+    public function testTheNameOfAFileFitsTheLinesOfAMail(): void
+    {
+        // The longest one that stays whole, in 800 characters, and one more
+        $name = \str_repeat('界', 87) . 'abc.pdf';
+        $this->assertSame("filename*=utf-8''" . \rawurlencode($name . 'xyz'), HeaderText::parameter('filename', $name . 'xyz', 'utf-8'));
+        foreach ([$name . 'xyz1', \str_repeat('界 % ', 400) . '.pdf'] as $long) {
+            $text = '';
+            foreach (\explode(";\r\n ", HeaderText::parameter('filename', $long, 'utf-8')) as $number => $line) {
+                $this->assertLessThanOrEqual(998, \strlen('Content-Disposition: attachment; ' . $line));
+                $this->assertMatchesRegularExpression('/^filename\*' . $number . '\*=(?:%[0-9A-F]{2}|[^%])+$/D', $line);
+                $text .= \explode('=', $line, 2)[1];
+            }
+            $this->assertGreaterThan(0, $number);
+            $this->assertSame("utf-8''" . \rawurlencode($long), $text);
+        }
+    }
+
     public function testHalfACharacterDoesNotSpoilTheOthers(): void
     {
         $line = HeaderText::line('Subject', \substr('示範通知：合約已經呈交，請於三個工作天內核對', 0, -1), 'utf-8');
